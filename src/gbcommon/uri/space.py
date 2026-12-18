@@ -340,6 +340,11 @@ class SpaceURI(URI):
         cls._thread_local.catalogue_step_templates = {}
 
     @classmethod
+    def current_catalogues(cls):
+        """The ``CataloguePool`` in force on this thread, or None."""
+        return getattr(cls._thread_local, "catalogues", None)
+
+    @classmethod
     def catalogue_lineage(cls, uristr: str) -> Optional[Dict]:
         """The origin recorded when ``uristr`` last resolved from a catalogue.
 

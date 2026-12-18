@@ -37,6 +37,11 @@ from gbserver.api.utils import (
 )
 from gbserver.buildrunner.validation import BuildValidation
 from gbserver.buildwatcher.buildwatcher import BuildWatcher
+from gbserver.catalogue import (
+    CatalogueError,
+    archive_step_overrides,
+    refuse_unless_development_server,
+)
 from gbserver.spaces.db_space import is_db_uri
 from gbserver.storage.artifact_registration import ArtifactRegistration
 from gbserver.storage.build_storage import IStoredBuildStorage
@@ -323,6 +328,7 @@ def submit_build(request: Request, req: BuildSubmitRequest) -> BuildSubmitRespon
     )
 
     _confirm_build_archive_within_limits(req.build_archive)
+    _confirm_step_overrides_allowed(req.build_archive)
 
     stored_build = StoredBuild.create(
         name=req.name,
@@ -372,6 +378,32 @@ def _confirm_build_archive_within_limits(build_archive: str) -> None:
     except ArchiveLimitError as e:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(e)
+        ) from e
+
+
+def _confirm_step_overrides_allowed(build_archive: str) -> None:
+    """Refuse a build archive carrying ``--with-step`` overrides on a production server.
+
+    Overrides serve unreleased, unsigned steps; only a development server
+    accepts them.  The build directory is checked again when the build is
+    made, for archives this check cannot read (a tar).
+
+    Args:
+        build_archive: The base64-encoded archive from the request.
+
+    Raises:
+        HTTPException: (400) if the archive holds step overrides the server
+            refuses, or an overrides file that cannot be read.
+    """
+    try:
+        raw = base64.b64decode(build_archive)
+    except (binascii.Error, ValueError):
+        return
+    try:
+        refuse_unless_development_server(archive_step_overrides(raw))
+    except CatalogueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)
         ) from e
 
 
@@ -487,6 +519,7 @@ def validate_build(request: Request, req: BuildValidateRequest) -> JSONResponse:
             )
 
     _confirm_build_archive_within_limits(req.build_archive)
+    _confirm_step_overrides_allowed(req.build_archive)
     if req.space_uri and is_db_uri(req.space_uri):
         # db:// names a registered space's snapshot; that goes through
         # space_name, whose membership is checked, not a raw URI.

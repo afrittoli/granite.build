@@ -86,6 +86,8 @@ class OpenCatalogue:
             empty for a live ``file://`` catalogue.
         record_source: A short description of the record source that was used
             (``""`` when none was).
+        commit: The commit the tree was fetched at, for a development pin
+            (the resolved branch head, or the pinned commit); empty otherwise.
     """
 
     entry: CatalogueEntry
@@ -95,11 +97,17 @@ class OpenCatalogue:
     errors: Tuple[str, ...] = field(default=())
     verification: str = field(default="")
     record_source: str = field(default="")
+    commit: str = field(default="")
+
+    @property
+    def live(self) -> bool:
+        """Whether this is a live ``file://`` catalogue, read at every lookup."""
+        return self.record is None
 
     @property
     def unreleased(self) -> bool:
-        """Whether this is a live, unsigned ``file://`` catalogue."""
-        return self.record is None
+        """Whether this catalogue is served unsigned: ``file://`` or a development pin."""
+        return self.record is None or self.signer == UNRELEASED
 
     def majors(self, name: str) -> List[int]:
         """The majors of step ``name`` this catalogue has, ascending."""
@@ -294,7 +302,52 @@ class CatalogueResolver:
                 entry.version,
                 entry.commit,
             )
+        if entry.is_development_pin:
+            return self._open_development_pin(entry)
         return self._open_git(entry)
+
+    def _open_development_pin(self, entry: CatalogueEntry) -> OpenCatalogue:
+        """Open a branch pin, or a commit pinned without a version.
+
+        The host allowlist, the credential and the store scope apply as for a
+        release pin.  A branch is resolved to its head commit; that commit is
+        fetched into the store like a pinned one.  No record source is read
+        and no signature is checked: the tree itself is the record, and
+        lineage names the signer ``unreleased``.
+        """
+
+        def fail(reason: str, commit: str = "") -> CatalogueError:
+            what = f"branch {entry.branch!r}: " if entry.branch else ""
+            return CatalogueError(entry.name, what + reason, "", commit or entry.commit)
+
+        if not self.settings.development_server:
+            raise fail(
+                "branch and unreleased commit pins are accepted only by a "
+                "development server"
+            )
+        host = catalogue_host(entry.uri)
+        allowed = {h.lower() for h in self.settings.catalogue_allowed_hosts}
+        if host not in allowed:
+            raise fail(f"host {host or '(none)'!r} is not in catalogue_allowed_hosts")
+        store = self.store()
+        scope = self._scope(entry)
+        credential = self._credential(entry)
+        commit = entry.commit
+        if entry.branch:
+            try:
+                commit = store.resolve_branch(entry.uri, entry.branch, credential)
+            except FetchError as exc:
+                raise fail(f"cannot resolve the branch head: {exc}") from exc
+        try:
+            store.fetch(entry.uri, commit, scope, credential)
+        except FetchError as exc:
+            raise fail(f"cannot fetch: {exc}", commit) from exc
+        root = store.tree_dir(entry.uri, commit, scope)
+        try:
+            record = build_release_record(root, commit)
+        except ReleaseError as exc:
+            raise fail(f"cannot read the catalogue tree: {exc}", commit) from exc
+        return OpenCatalogue(entry, root, record, UNRELEASED, commit=commit)
 
     def _open_file(self, entry: CatalogueEntry) -> OpenCatalogue:
         if not self.settings.development_server:

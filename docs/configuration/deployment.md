@@ -41,7 +41,7 @@ Nothing deployment-specific is built into the code: a shared server sets its own
 | `catalogue_trusted_signers` | (YAML only) | none | List of `{name, public_key_file, catalogues}`: signers whose release signatures are trusted. `catalogues` lists the catalogue URIs the signer may sign; empty means any. |
 | `catalogue_record_sources` | (YAML only) | none | List of `{uri, sources}`: where the release record of the catalogue at `uri` is read from. See below. |
 | `catalogue_policy` | `GBSERVER_CATALOGUE_POLICY` | `fail` | `fail`; `warn` to log and record a verification failure in lineage and continue; `off` to fetch the pinned commit and verify nothing. |
-| `development_server` | `GBSERVER_DEVELOPMENT_SERVER` | `false` | Accept unsigned `file://` catalogues, read live. |
+| `development_server` | `GBSERVER_DEVELOPMENT_SERVER` | `false` | Accept unsigned `file://` catalogues, branch pins and `--with-step` overrides. See [Development catalogue pins](#development-catalogue-pins). |
 | `build_update` / `build_events` | `GBSERVER_BUILD_UPDATE` / `GBSERVER_BUILD_EVENTS` | `true` / `true` | Capabilities advertised to clients. |
 | `public_space_lh_subnamespace` | (YAML only) | `public` | Lakehouse namespace of the public space (removed with Lakehouse). |
 
@@ -111,6 +111,35 @@ repo's default branch, and a warning is logged.
 
 Build-runner pods receive the server's resolved settings in `GBSERVER_DEPLOYMENT_CONFIG_JSON`, so they
 need no separate configuration.
+
+## Development catalogue pins
+
+A server with `development_server: true` also accepts pins that serve steps nobody released. Use
+them to try a catalogue change before it is released.
+
+- A `file://` catalogue: a working tree on the server's machine, read again at every step lookup.
+- A **branch pin**: a `catalogues:` entry with `branch:` and no `version` or `commit`
+  (`gb catalogue add space.yaml acme --uri git+https://... --branch my-change`). The server reads
+  the branch head once per build, so every step of a build comes from the same commit, and fetches
+  that commit into the store like a release commit. The host allowlist and `credential` apply as
+  for a release pin. `gb catalogue update` refuses a branch pin; `gb catalogue add --version`
+  replaces it with a release pin.
+- A **per-build override**: `gb build start --with-step <step-name>=<catalogue-uri>` (repeatable)
+  makes `space://steps/<step-name>` resolve from that catalogue for this build only, before the
+  space's `catalogues:` list, and leaves every other step alone. The catalogue URI is a
+  `file:///abs/path` working tree, or a `git+...` URI ending in `@<branch>` or `@<40-hex commit>`.
+  The overrides travel in the build archive, so a restart of the build uses them again. A step the
+  override catalogue does not have fails the build.
+
+No record source is read and no signature is checked for these pins. Lineage records
+`signer: unreleased`, an empty `version`, the commit that was served (none for `file://`), the
+`branch` of a branch pin, and `override: true` for a `--with-step` override.
+
+A server with `development_server: false` refuses all of them: a space with a branch pin fails to
+load, and a build carrying `--with-step` overrides is refused when it is submitted, validated or
+created. The error names the catalogue and the reason. A production build must run steps whose
+content a trusted signer released, so that its lineage names a verified release; a branch head or
+a working tree is neither released nor signed, and can change between two runs of the same build.
 
 ## Server mode (`GBSERVER_MODE`)
 

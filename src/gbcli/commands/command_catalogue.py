@@ -882,9 +882,9 @@ def fetch(
 )
 @click.option(
     "--records",
-    required=True,
     metavar="GIT_URI",
-    help="The records repo holding <version>.json and <version>.sig.",
+    help="The records repo holding <version>.json and <version>.sig "
+    "(required unless --branch is given).",
 )
 @click.option(
     "--version",
@@ -902,8 +902,19 @@ def fetch(
     metavar="SECRET_NAME",
     help="The space secret holding the git token of a private catalogue.",
 )
-def add(space_yaml, name, uri, records, version, trusts, credential):
-    """Pin catalogue NAME in SPACE_YAML from its release records."""
+@click.option(
+    "--branch",
+    metavar="BRANCH",
+    help="Follow BRANCH of the catalogue, unreleased and unverified (a "
+    "development pin, refused by production servers).",
+)
+def add(space_yaml, name, uri, records, version, trusts, credential, branch):
+    """Pin catalogue NAME in SPACE_YAML from its release records, or to a branch.
+
+    NAME may already be pinned to a branch: the new pin replaces it.
+    """
+    from gbcommon.catalogue.overrides import is_valid_branch
+
     if not _NAME_RE.fullmatch(name):
         _fail(f"invalid catalogue name {name!r}")
     if credential and not _CREDENTIAL_RE.fullmatch(credential):
@@ -911,24 +922,47 @@ def add(space_yaml, name, uri, records, version, trusts, credential):
             f"--credential must be an env-var-like name ([A-Z_][A-Z0-9_]*), "
             f"got {credential!r}"
         )
+    if branch is not None:
+        if records or version or trusts:
+            _fail(
+                "--branch pins no release: do not give --records, --version or --trust"
+            )
+        if not is_valid_branch(branch):
+            _fail(f"invalid branch name {branch!r}")
+    elif not records:
+        _fail("--records is required unless --branch is given")
     path = Path(space_yaml)
     text, entries = _read_space(path)
-    if any(entry.get("name") == name for entry in entries):
+    index = next(
+        (i for i, entry in enumerate(entries) if entry.get("name") == name), None
+    )
+    if index is not None and not entries[index].get("branch"):
         _fail(
             f"catalogue {name!r} is already pinned in {path}; "
             f"use 'gb catalogue update' to move it"
         )
-    selected = _select_version(records, version)
-    record, signer = _fetch_release(records, selected, trusts)
-    entry = {
-        "name": name,
-        "uri": uri,
-        "version": record.version,
-        "commit": record.commit,
-    }
+    if branch is not None:
+        entry = {"name": name, "uri": uri, "branch": branch}
+        record = signer = None
+    else:
+        selected = _select_version(records, version)
+        record, signer = _fetch_release(records, selected, trusts)
+        entry = {
+            "name": name,
+            "uri": uri,
+            "version": record.version,
+            "commit": record.commit,
+        }
     if credential:
         entry["credential"] = credential
-    new_entries = [*entries, entry]
+    elif index is not None and entries[index].get("credential"):
+        # Moving a branch pin keeps the catalogue's credential.
+        entry["credential"] = entries[index]["credential"]
+    new_entries = list(entries)
+    if index is None:
+        new_entries.append(entry)
+    else:
+        new_entries[index] = entry
     _validate_entries(new_entries, path)
     _write_space(
         path,
@@ -936,6 +970,12 @@ def add(space_yaml, name, uri, records, version, trusts, credential):
             path, text, _replace_catalogues(text, new_entries), new_entries
         ),
     )
+    if record is None:
+        click.echo(
+            f"added {name} branch {branch} (development pin: unreleased, "
+            "unverified, refused by production servers)"
+        )
+        return
     click.echo(
         f"added {name} {record.version} ({record.commit}) "
         f"{_verification_suffix(signer)}"
@@ -949,9 +989,8 @@ def add(space_yaml, name, uri, records, version, trusts, credential):
 @click.argument("name")
 @click.option(
     "--records",
-    required=True,
     metavar="GIT_URI",
-    help="The records repo holding <version>.json and <version>.sig.",
+    help="The records repo holding <version>.json and <version>.sig (required).",
 )
 @click.option(
     "--version",
@@ -978,6 +1017,15 @@ def update(space_yaml, name, records, version, trusts):
             f"use 'gb catalogue add' to add it"
         )
     old_entry = entries[index]
+    if old_entry.get("branch"):
+        _fail(
+            f"catalogue {name!r} is pinned to branch {old_entry['branch']!r}, "
+            f"not a release; use 'gb catalogue add {space_yaml} {name} "
+            f"--uri {old_entry.get('uri', '<uri>')} --records <records> "
+            f"--version <version>' to move it to a release"
+        )
+    if not records:
+        _fail("--records is required")
     old_version = str(old_entry.get("version") or "")
     old_commit = str(old_entry.get("commit") or "")
     selected = _select_version(records, version)

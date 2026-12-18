@@ -525,6 +525,13 @@ def init(
     default="static",
     help=f"The type of validation to perform, one of {ALLOWED_VAL_TYPES} . Default is 'static'",
 )
+@click.option(
+    "--with-step",
+    "with_steps",
+    multiple=True,
+    metavar="STEP=CATALOGUE_URI",
+    help="For this build only, resolve space://steps/STEP from CATALOGUE_URI: a file:///abs/path working tree, or git+...@<branch> or git+...@<commit>. Repeat for more steps. Accepted only by a development server.",
+)
 @common_options
 def start(
     ctx,
@@ -544,6 +551,7 @@ def start(
     skip_version_check,
     quiet: bool,
     validation_type: str,
+    with_steps: tuple[str, ...] = (),
 ):
     """Start a build. Specify targets to run as arguments. If no target is specified, all targets in build.yaml are executed."""
     if format == "json":
@@ -635,6 +643,7 @@ def start(
                 normalized_tags,
                 callback=echo_callback,
                 validation_type=validation_type,
+                with_steps=with_steps,
             )
 
         else:
@@ -754,6 +763,7 @@ def start(
                     normalized_tags,
                     callback=update_bar,
                     validation_type=validation_type,
+                    with_steps=with_steps,
                 )
 
         if requested_build_url:

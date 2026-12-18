@@ -207,7 +207,8 @@ class GBServerDeploymentSettings(BaseModel):
     tree is served as released by nobody."""
 
     development_server: bool = False
-    """A development server accepts ``file://`` catalogues (unsigned, read live)."""
+    """A development server accepts ``file://`` catalogues (unsigned, read live),
+    ``branch:`` pins and ``gb build start --with-step`` overrides (unsigned)."""
 
     # Capabilities advertised to clients (they gate which APIs the CLI uses).
     build_update: bool = True

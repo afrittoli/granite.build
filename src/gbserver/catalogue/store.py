@@ -320,6 +320,41 @@ class CatalogueStore:
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
+    def resolve_branch(
+        self, uri: str, branch: str, credential: Optional[GitToken] = None
+    ) -> str:
+        """The commit at the head of ``branch`` of the catalogue at ``uri``.
+
+        Read with ``git ls-remote``, through the same URL and credential
+        attempts as :meth:`fetch`.
+
+        Args:
+            uri: The catalogue uri (``git+https``, ``git+ssh`` or ``git+file``).
+            branch: The branch name.
+            credential: As for :meth:`fetch`.
+
+        Returns:
+            The head commit, 40 lowercase hex.
+
+        Raises:
+            FetchError: If the repo cannot be reached or has no such branch.
+        """
+        self.root.mkdir(parents=True, exist_ok=True)
+        ref = f"refs/heads/{branch}"
+        errors = []
+        for label, url, env in _fetch_urls(uri, credential):
+            try:
+                out = _run_git(["ls-remote", "--", url, ref], self.root, env)
+            except FetchError as exc:
+                errors.append(f"{label}: {exc}")
+                continue
+            for line in out.decode("utf-8", "replace").splitlines():
+                commit, _, name = line.partition("\t")
+                if name.strip() == ref and len(commit) == 40:
+                    return commit.lower()
+            raise FetchError(f"no branch {branch!r} at {uri}")
+        raise FetchError("; ".join(errors) or "no way to reach the catalogue")
+
     @staticmethod
     def _fetch_from(url: str, env: Mapping[str, str], work: Path, commit: str) -> None:
         _run_git(["init", "-q", "."], work, {})

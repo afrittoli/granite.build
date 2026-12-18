@@ -27,6 +27,7 @@ class CatalogueHit:
 
     catalogue: OpenCatalogue
     step: StepRecord
+    override: bool = False
 
     @property
     def step_dir(self) -> Path:
@@ -38,11 +39,14 @@ class CatalogueHit:
 
         Returns:
             Catalogue name, uri, version, commit, step name, major, content
-            hash and signer (``unreleased`` for a live catalogue), whether the
-            catalogue is ``public`` or ``private``, the verification outcome
-            (``verified``, ``failed`` or ``off``) and the record source used,
-            plus ``verification_errors`` when verification failed under
-            ``warn``.
+            hash and signer (``unreleased`` for a live catalogue or a
+            development pin), whether the catalogue is ``public`` or
+            ``private``, the verification outcome (``verified``, ``failed``
+            or ``off``) and the record source used, plus
+            ``verification_errors`` when verification failed under ``warn``.
+            A development pin records an empty version and the commit it was
+            served at; a branch pin adds ``branch``; a ``--with-step``
+            override adds ``override: true``.
         """
         entry = self.catalogue.entry
         unreleased = self.catalogue.unreleased
@@ -51,7 +55,7 @@ class CatalogueHit:
             "uri": scrub_url_credentials(entry.uri),
             "access": "private" if entry.is_private else "public",
             "version": "" if unreleased else entry.version,
-            "commit": "" if unreleased else entry.commit,
+            "commit": self.catalogue.commit if unreleased else entry.commit,
             "step": self.step.name,
             "major": self.step.major,
             "content_hash": self.step.content_hash,
@@ -60,26 +64,62 @@ class CatalogueHit:
         }
         if not unreleased:
             record["verification"] = self.catalogue.verification
+        if entry.branch:
+            record["branch"] = entry.branch
+        if self.override:
+            record["override"] = True
         if self.catalogue.errors:
             record["verification_errors"] = list(self.catalogue.errors)
         return record
 
 
 class CataloguePool:
-    """The ordered ``catalogues:`` of one space."""
+    """The ordered ``catalogues:`` of one space, and a build's step overrides.
+
+    A pool lives as long as the space it was made for (one build run, or one
+    validation); a catalogue is opened once per pool, so a branch pin's head
+    is resolved once per build and every step of the build sees the same
+    commit.
+    """
 
     def __init__(
-        self, entries: List[CatalogueEntry], resolver: CatalogueResolver
+        self,
+        entries: List[CatalogueEntry],
+        resolver: CatalogueResolver,
+        overrides: Optional[Dict[str, CatalogueEntry]] = None,
     ) -> None:
         """Create the pool; nothing is fetched until the first lookup.
 
         Args:
             entries: The pins, in the space's order.
             resolver: Opens the pins.
+            overrides: Step name to the catalogue that step resolves from in
+                this build, consulted before ``entries`` for that step only.
         """
         self.entries = list(entries)
         self.resolver = resolver
-        self._opened: Dict[str, OpenCatalogue] = {}
+        self.overrides: Dict[str, CatalogueEntry] = dict(overrides or {})
+        self._opened: Dict[CatalogueEntry, OpenCatalogue] = {}
+
+    def with_overrides(self, overrides: Dict[str, CatalogueEntry]) -> "CataloguePool":
+        """A pool over the same pins and resolver, with ``overrides`` added.
+
+        The new pool shares this pool's opened catalogues, so a pin opened by
+        either is not opened again.
+        """
+        pool = CataloguePool(
+            self.entries, self.resolver, {**self.overrides, **overrides}
+        )
+        pool._opened = self._opened
+        return pool
+
+    def without_overrides(self) -> "CataloguePool":
+        """A pool over the same pins and resolver, without step overrides."""
+        if not self.overrides:
+            return self
+        pool = CataloguePool(self.entries, self.resolver)
+        pool._opened = self._opened
+        return pool
 
     def validate(self) -> None:
         """Open every pinned catalogue now.
@@ -89,16 +129,38 @@ class CataloguePool:
         """
         for entry in self.entries:
             self._open(entry)
+        for entry in self.overrides.values():
+            self._open(entry)
 
     def _open(self, entry: CatalogueEntry) -> OpenCatalogue:
-        cached = self._opened.get(entry.name)
+        cached = self._opened.get(entry)
         if cached is not None:
             return cached
         opened = self.resolver.open(entry)
         # A live catalogue is read again at every resolution.
-        if not opened.unreleased:
-            self._opened[entry.name] = opened
+        if not opened.live:
+            self._opened[entry] = opened
         return opened
+
+    def _lookup_override(
+        self, entry: CatalogueEntry, name: str, major: Optional[int]
+    ) -> CatalogueHit:
+        opened = self._open(entry)
+        step = opened.find_step(name, major)
+        if step is None:
+            majors = opened.majors(name)
+            have = f"it has majors {majors}" if majors else "it has no such step"
+            raise CatalogueError(
+                entry.name,
+                f"--with-step {name}={entry.uri}"
+                + (f"@{entry.branch or entry.commit}" if not entry.is_file else "")
+                + f": step {name}"
+                + (f"@{major}" if major is not None else "")
+                + f" is not in the override catalogue; {have}",
+                "",
+                opened.commit,
+            )
+        return CatalogueHit(opened, step, override=True)
 
     def lookup(self, name: str, major: Optional[int] = None) -> Optional[CatalogueHit]:
         """Find step ``name`` (at ``major``, else its highest) in the pinned catalogues.
@@ -115,6 +177,9 @@ class CataloguePool:
             CatalogueError: If a catalogue cannot be opened, or some catalogue
                 has the step but not at the requested major.
         """
+        override = self.overrides.get(name)
+        if override is not None:
+            return self._lookup_override(override, name, major)
         known_majors: Dict[str, List[int]] = {}
         holder: Optional[CatalogueEntry] = None
         for entry in self.entries:
