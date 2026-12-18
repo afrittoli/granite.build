@@ -102,7 +102,7 @@ main() {
   # 1. Build and commit the signed release record in the records repository.
   release_dir="$TMP_DIR/release"
   mkdir -p "$release_dir"
-  log "signing release record for $name $version (commit $head) with $key"
+  log "signing release record for $name $version (commit $head) with ${key#"$DEMO_DIR/"}"
   gb_cli catalogue release "$work" \
     --commit "$head" \
     --key "$key" \
