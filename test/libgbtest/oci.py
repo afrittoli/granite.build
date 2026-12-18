@@ -26,7 +26,7 @@ import base64
 import hashlib
 import json
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -52,12 +52,30 @@ class FakeResponse:
         headers: dict[str, str] | None = None,
     ) -> None:
         self.status_code = status_code
-        self.content = content
+        self._content = content
+        self._content_consumed = False
         self.headers = requests.structures.CaseInsensitiveDict(headers or {})
+        # Bytes handed out by iter_content, to check that a streamed read
+        # stopped early.
+        self.bytes_streamed = 0
+        self.closed = False
+
+    @property
+    def content(self) -> bytes:
+        return self._content
 
     @property
     def text(self) -> str:
-        return self.content.decode("utf-8", "replace")
+        return self._content.decode("utf-8", "replace")
+
+    def iter_content(self, chunk_size: int = 1) -> Iterator[bytes]:
+        for start in range(0, len(self._content), chunk_size):
+            chunk = self._content[start : start + chunk_size]
+            self.bytes_streamed += len(chunk)
+            yield chunk
+
+    def close(self) -> None:
+        self.closed = True
 
 
 def _digest(data: bytes) -> str:
@@ -109,6 +127,8 @@ class FakeRegistry:
         self.tokens: dict[str, set[tuple[str, str]]] = {}
         # (method, url, headers) of every request routed here.
         self.log: list[tuple[str, str, dict[str, str]]] = []
+        # The response to each logged request, in the same order.
+        self.responses: list[FakeResponse] = []
 
     # -- hosts ---------------------------------------------------------------
 
@@ -153,10 +173,13 @@ class FakeRegistry:
         self.log.append((method, url, dict(headers)))
         parts = urlsplit(url)
         if self.blob_host and url.startswith(self.blob_host + "/"):
-            return self._blob_host(method, parts.path)
-        if url.startswith(self.realm + "/"):
-            return self._token(parts, headers)
-        return self._registry(method, url, headers, data)
+            response = self._blob_host(method, parts.path)
+        elif url.startswith(self.realm + "/"):
+            response = self._token(parts, headers)
+        else:
+            response = self._registry(method, url, headers, data)
+        self.responses.append(response)
+        return response
 
     # -- auth ----------------------------------------------------------------
 

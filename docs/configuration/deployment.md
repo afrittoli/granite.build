@@ -54,12 +54,17 @@ catalogue's own URI is refused. Every source's host must be in `catalogue_allowe
 
 Python index and OCI registry requests send credentials only to the index or registry itself. A
 redirect or a wheel link to another host is followed without them. A registry that answers with an
-OCI `Bearer` challenge is asked for a token at the challenge's realm. When a request is given a list
-of allowed hosts, redirect, wheel-link and realm hosts must be in it too. A wheel pinned by sha256 must match that digest. Index entries that advertise a different
-`#sha256=` are skipped. Release records and approvals can be attached to an OCI artifact as
-OCI 1.1 referrers. Registries without the referrers API are read through the `sha256-<hex>` tag. The
-publishing commands refuse public services (pypi.org, files.pythonhosted.org, docker.io, ghcr.io,
-quay.io, gcr.io, public.ecr.aws, mcr.microsoft.com and their subdomains).
+OCI `Bearer` challenge is asked for a token at the challenge's realm, with the user name and password
+when they are set; a bare token is never sent to a realm. When a request is given a list of allowed
+hosts, redirect, wheel-link and realm hosts must be in it too. Set `catalogue_allowed_hosts`
+whenever catalogue credentials are configured, so a realm or redirect cannot lead to an unexpected
+host. URLs with a backslash, whitespace, a control character or user information are refused.
+Downloads stop as soon as they exceed the size the manifest declares; referrer manifests and layers
+are limited to 1 MiB. A wheel pinned by sha256 must match that digest. Index entries that advertise
+a different `#sha256=` are skipped. Release records and approvals can be attached to an OCI artifact
+as OCI 1.1 referrers. Registries without the referrers API are read through the `sha256-<hex>` tag.
+The publishing commands refuse public services (pypi.org, files.pythonhosted.org, docker.io,
+ghcr.io, quay.io, gcr.io, public.ecr.aws, mcr.microsoft.com and their subdomains).
 
 ```yaml
 catalogue_allowed_hosts: [github.com, registry.example.com]

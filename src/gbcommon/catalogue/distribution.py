@@ -56,6 +56,8 @@ from urllib.parse import (
 )
 
 import requests
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
+from urllib3.util import parse_url
 
 from gbcommon.catalogue.contenthash import DEFAULT_EXCLUDES
 from gbcommon.catalogue.release import ReleaseRecord
@@ -74,6 +76,12 @@ INDEX_MEDIA_TYPE = "application/vnd.oci.image.index.v1+json"
 EMPTY_MEDIA_TYPE = "application/vnd.oci.empty.v1+json"
 _EMPTY_CONFIG = b"{}"
 REFERRER_LAYER_LIMIT = 1024 * 1024
+# Upper bounds for bodies read whole: manifests (the OCI distribution spec
+# asks registries to accept at least 4 MiB), referrer indexes and tokens.
+MANIFEST_LIMIT = 4 * 1024 * 1024
+REFERRER_INDEX_LIMIT = 1024 * 1024
+_TOKEN_LIMIT = 64 * 1024
+_READ_CHUNK = 64 * 1024
 MAX_REFERRERS = 16
 
 # Public indexes and registries.  Publishing commands refuse these hosts and
@@ -138,9 +146,9 @@ class HttpAccess:
     or registry), never to a host a redirect or a link leads to.  A ``Basic``
     challenge is answered with ``username`` and ``password``.  An OCI
     ``Bearer`` challenge is answered by fetching a token from the challenge's
-    realm, with basic auth when ``username`` is set, with ``bearer`` when only
-    that is set, and anonymously otherwise.  A non-empty ``bearer`` is also
-    sent with the first request to the service.
+    realm, with basic auth when ``username`` is set and anonymously
+    otherwise; ``bearer`` is never sent to a realm.  A non-empty ``bearer``
+    is sent with the first request to the service.
 
     Attributes:
         username: Basic-auth user name.
@@ -173,6 +181,28 @@ class HttpAccess:
 # URLs and HTTP
 
 
+def _target(url: str) -> tuple[str, str, int | None]:
+    """Return the scheme, host and port that ``requests`` would connect to.
+
+    The URL is prepared the way :mod:`requests` prepares it and parsed with
+    :func:`urllib3.util.parse_url`, the parser that picks the connection.
+    :func:`urllib.parse.urlsplit` can name a different host for the same
+    string (for example around a backslash), so every host decision in this
+    module goes through this function.
+
+    Raises:
+        DistributionError: If ``requests`` cannot prepare the URL.
+    """
+    try:
+        prepared = requests.Request("GET", url).prepare().url or ""
+        parsed = parse_url(prepared)
+    except (requests.RequestException, ValueError, Urllib3HTTPError) as exc:
+        raise DistributionError(f"invalid URL {url!r}: {exc}") from exc
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.host or "").lower().strip("[]").rstrip(".")
+    return scheme, host, parsed.port or _default_port(scheme)
+
+
 def _validate_url(url: str) -> str:
     """Return ``url`` if it is HTTPS or plain HTTP on the local host.
 
@@ -183,19 +213,32 @@ def _validate_url(url: str) -> str:
         The URL unchanged.
 
     Raises:
-        DistributionError: If the URL has no host, uses a scheme other than
+        DistributionError: If the URL holds a backslash, whitespace or a
+            control character, carries user information, has no host, uses a scheme other than
             HTTP(S), or uses plain HTTP for a non-local host.
     """
     if not isinstance(url, str) or not url:
         raise DistributionError("a target URL is required")
+    if any(
+        char == "\\" or char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F
+        for char in url
+    ):
+        raise DistributionError(
+            f"refusing URL {url!r}: backslashes, whitespace and control "
+            "characters are not allowed"
+        )
     try:
-        parts = urlsplit(url)
-        host = (parts.hostname or "").lower()
+        has_userinfo = "@" in urlsplit(url).netloc
     except ValueError as exc:
         raise DistributionError(f"invalid URL {url!r}: {exc}") from exc
-    if parts.scheme == "https" and host:
+    if has_userinfo:
+        raise DistributionError(
+            f"refusing URL {url!r}: user information is not allowed in a URL"
+        )
+    scheme, host, _port = _target(url)
+    if scheme == "https" and host:
         return url
-    if parts.scheme == "http" and host in _LOCAL_HTTP_HOSTS:
+    if scheme == "http" and host in _LOCAL_HTTP_HOSTS:
         return url
     raise DistributionError(
         f"refusing URL {url!r}: plain HTTP is only allowed for localhost "
@@ -204,10 +247,10 @@ def _validate_url(url: str) -> str:
 
 
 def _url_host(url: str) -> str:
-    """Return the lower-cased host name of ``url``, or ``""``."""
+    """Return the lower-cased host ``requests`` would connect to, or ``""``."""
     try:
-        return (urlsplit(url).hostname or "").lower()
-    except ValueError:
+        return _target(url)[1]
+    except DistributionError:
         return ""
 
 
@@ -223,7 +266,7 @@ def _refuse_public_target(url: str) -> None:
     """
     if not isinstance(url, str):
         return
-    host = _url_host(url.strip()).rstrip(".")
+    host = _url_host(url.strip())
     for service in PUBLIC_SERVICES:
         if host == service or host.endswith(f".{service}"):
             raise DistributionError(f"refusing to publish to public service {host}")
@@ -240,12 +283,11 @@ def _check_host(access: HttpAccess, url: str, what: str) -> None:
 
 def _service_key(url: str) -> str:
     """Return ``scheme://host:port`` for ``url``, the key of cached tokens."""
-    parts = urlsplit(url)
     try:
-        port = parts.port or _default_port(parts.scheme)
-    except ValueError:
-        port = None
-    return f"{parts.scheme}://{(parts.hostname or '').lower()}:{port}"
+        scheme, host, port = _target(url)
+    except DistributionError:
+        return ""
+    return f"{scheme}://{host}:{port}"
 
 
 def _basic_authorization(access: HttpAccess) -> str:
@@ -318,11 +360,13 @@ def _send(
     follow_redirects: bool,
     headers: dict[str, str],
     kwargs: dict[str, Any],
+    max_bytes: int | None = None,
 ) -> tuple[requests.Response, str]:
     """Send one request, following redirects when asked.
 
     ``authorization`` is sent only while the URL belongs to the same service
-    as ``origin``.
+    as ``origin``.  With ``max_bytes``, the final body is streamed and the
+    request fails as soon as it exceeds that many bytes.
 
     Returns:
         The final response and the URL it came from.
@@ -339,9 +383,18 @@ def _send(
                 hop_headers = dict(headers)
                 if authorization and _same_service(origin, url):
                     hop_headers["Authorization"] = authorization
-                response = session.request(method, url, headers=hop_headers, **kwargs)
+                response = session.request(
+                    method,
+                    url,
+                    headers=hop_headers,
+                    stream=max_bytes is not None,
+                    **kwargs,
+                )
                 if not 300 <= response.status_code < 400:
+                    if max_bytes is not None:
+                        _read_limited(response, max_bytes, method, url)
                     break
+                response.close()
                 location = response.headers.get("Location", "")
                 if not follow_redirects:
                     raise DistributionError(
@@ -369,6 +422,27 @@ def _send(
     return response, url
 
 
+def _read_limited(
+    response: requests.Response, max_bytes: int, method: str, url: str
+) -> None:
+    """Read a streamed body, stopping once it exceeds ``max_bytes``."""
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        for chunk in response.iter_content(chunk_size=_READ_CHUNK):
+            total += len(chunk)
+            if total > max_bytes:
+                raise DistributionError(
+                    f"{method} {url}: response is larger than {max_bytes} bytes"
+                )
+            chunks.append(chunk)
+    finally:
+        if total > max_bytes:
+            response.close()
+    response._content = b"".join(chunks)
+    response._content_consumed = True
+
+
 def _fetch_token(
     realm: str,
     service: str,
@@ -393,12 +467,9 @@ def _fetch_token(
     if scope:
         query.append(("scope", scope))
     url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
-    if access.username:
-        authorization = _basic_authorization(access)
-    elif access.bearer:
-        authorization = f"Bearer {access.bearer}"
-    else:
-        authorization = ""
+    # A static bearer is never sent to a realm: the realm may be another
+    # host, and the token was issued for the registry.
+    authorization = _basic_authorization(access) if access.username else ""
     response, _final = _send(
         "GET",
         url,
@@ -412,6 +483,7 @@ def _fetch_token(
             "allow_redirects": False,
             "auth": _no_netrc_auth,
         },
+        max_bytes=_TOKEN_LIMIT,
     )
     host = _url_host(url)
     if response.status_code != 200:
@@ -467,6 +539,7 @@ def _request(
     scope: str = "",
     credential_origin: str = "",
     preemptive_basic: bool = False,
+    max_bytes: int | None = None,
     **kwargs: Any,
 ) -> requests.Response:
     """Make one HTTP request with a timeout, rejecting redirects by default.
@@ -488,6 +561,7 @@ def _request(
         credential_origin: The URL whose service receives credentials;
             defaults to ``url``.
         preemptive_basic: Send basic auth with the first request.
+        max_bytes: Stream the body and fail once it exceeds this many bytes.
         kwargs: Passed to :meth:`requests.Session.request`.
 
     Returns:
@@ -529,6 +603,7 @@ def _request(
             follow_redirects=follow_redirects,
             headers=headers,
             kwargs=kwargs,
+            max_bytes=max_bytes,
         )
         if response.status_code == 401 and _same_service(origin, final_url):
             authorization = _answer_challenge(response, access, origin, scope, answered)
@@ -592,19 +667,15 @@ def _same_service(base: str, url: str) -> bool:
     match scheme, host and port exactly, so an upload location cannot send
     release content to a third party.
     """
-    left = urlsplit(base)
-    right = urlsplit(url)
-    if left.scheme != right.scheme:
-        return False
     try:
-        left_port = left.port or _default_port(left.scheme)
-        right_port = right.port or _default_port(right.scheme)
-    except ValueError:
+        left_scheme, left_host, left_port = _target(base)
+        right_scheme, right_host, right_port = _target(url)
+    except DistributionError:
         return False
-    if left_port != right_port:
+    if left_scheme != right_scheme or left_port != right_port:
         return False
-    left_host = (left.hostname or "").lower()
-    right_host = (right.hostname or "").lower()
+    if not left_host:
+        return False
     if left_host == right_host:
         return True
     return left_host in _LOCAL_HTTP_HOSTS and right_host in _LOCAL_HTTP_HOSTS
@@ -1559,7 +1630,11 @@ def _fetch_blob(
     access: HttpAccess | None = None,
     scope: str = "",
 ) -> bytes:
-    """Download a blob and verify its size and digest."""
+    """Download a blob and verify its size and digest.
+
+    The body is streamed and the download stops once it exceeds the
+    descriptor's size.
+    """
     digest = descriptor["digest"]
     response = _request(
         "GET",
@@ -1567,6 +1642,7 @@ def _fetch_blob(
         follow_redirects=True,
         access=access,
         scope=scope or _pull_scope(repository),
+        max_bytes=descriptor["size"],
     )
     data = response.content
     if len(data) != descriptor["size"]:
@@ -1646,8 +1722,13 @@ def _get_manifest(
     *,
     access: HttpAccess | None = None,
     scope: str = "",
+    max_bytes: int = MANIFEST_LIMIT,
 ) -> tuple[bytes, dict[str, Any], str]:
-    """Fetch a manifest and verify it when ``reference`` is a digest."""
+    """Fetch a manifest and verify it when ``reference`` is a digest.
+
+    The body is streamed and the request fails once it exceeds
+    ``max_bytes``.
+    """
     reference_path = _reference_path(reference)
     response = _request(
         "GET",
@@ -1655,6 +1736,7 @@ def _get_manifest(
         headers={"Accept": MANIFEST_MEDIA_TYPE},
         access=access,
         scope=scope or _pull_scope(repository),
+        max_bytes=max_bytes,
     )
     data = response.content
     if _DIGEST_RE.fullmatch(reference) and _digest(data) != reference:
@@ -1909,23 +1991,39 @@ def _copy_manifest(
     *,
     src_access: HttpAccess,
     dst_access: HttpAccess,
+    descriptor: dict[str, Any] | None = None,
+    blob_limit: int | None = None,
 ) -> tuple[bytes, dict[str, Any], str]:
-    """Copy a manifest's blobs to the destination and return the manifest."""
+    """Copy a manifest's blobs to the destination and return the manifest.
+
+    With ``descriptor``, the manifest may not exceed its declared size.  With
+    ``blob_limit``, a blob whose descriptor is larger is refused before it is
+    downloaded.  Every blob download stops at its descriptor's size.
+    """
+    max_bytes = MANIFEST_LIMIT
+    if descriptor is not None:
+        max_bytes = min(max_bytes, descriptor["size"])
     manifest_bytes, manifest, media_type = _get_manifest(
-        src_base, src_repository, reference, access=src_access
+        src_base,
+        src_repository,
+        reference,
+        access=src_access,
+        max_bytes=max_bytes,
     )
     descriptors = _manifest_descriptors(manifest)
+    if blob_limit is not None:
+        for item in descriptors:
+            if item["size"] > blob_limit:
+                raise DistributionError(
+                    f"manifest {reference}: blob {item['digest']} is larger "
+                    f"than {blob_limit} bytes"
+                )
     blobs = [
-        (
-            descriptor,
-            _fetch_blob(src_base, src_repository, descriptor, access=src_access),
-        )
-        for descriptor in descriptors
+        (item, _fetch_blob(src_base, src_repository, item, access=src_access))
+        for item in descriptors
     ]
-    for descriptor, data in blobs:
-        _ensure_blob(
-            dst_base, dst_repository, descriptor["digest"], data, access=dst_access
-        )
+    for item, data in blobs:
+        _ensure_blob(dst_base, dst_repository, item["digest"], data, access=dst_access)
     return manifest_bytes, manifest, media_type
 
 
@@ -2001,6 +2099,8 @@ def copy_oci(
                 dst_repository,
                 src_access=src_access,
                 dst_access=dst_access,
+                descriptor=descriptor,
+                blob_limit=REFERRER_LAYER_LIMIT,
             )
             response = _put_manifest_reference(
                 dst_base,
@@ -2073,6 +2173,7 @@ def _list_referrers(
         headers={"Accept": INDEX_MEDIA_TYPE},
         access=access,
         scope=scope,
+        max_bytes=REFERRER_INDEX_LIMIT,
     )
     where = f"referrers of {digest}"
     if response.status_code == 404:
@@ -2084,6 +2185,7 @@ def _list_referrers(
             headers={"Accept": INDEX_MEDIA_TYPE},
             access=access,
             scope=scope,
+            max_bytes=REFERRER_INDEX_LIMIT,
         )
         if response.status_code == 404:
             return []
@@ -2174,10 +2276,12 @@ def pull_referrer(
     if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
         raise DistributionError(f"invalid sha256 digest {digest!r}")
     manifest_bytes, manifest, _media_type = _get_manifest(
-        base, repository_path, digest, access=access
+        base,
+        repository_path,
+        digest,
+        access=access,
+        max_bytes=REFERRER_LAYER_LIMIT,
     )
-    if len(manifest_bytes) > REFERRER_LAYER_LIMIT:
-        raise DistributionError(f"referrer {digest}: manifest is larger than 1 MiB")
     if artifact_type and manifest.get("artifactType") != artifact_type:
         raise DistributionError(
             f"referrer {digest}: artifactType is "
@@ -2224,6 +2328,7 @@ def _add_to_referrers_tag(
         headers={"Accept": INDEX_MEDIA_TYPE},
         access=access,
         scope=_push_scope(repository),
+        max_bytes=REFERRER_INDEX_LIMIT,
     )
     manifests: list[Any] = []
     if response.status_code == 200:

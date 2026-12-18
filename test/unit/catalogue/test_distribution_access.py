@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from libgbtest.oci import FakeRegistry, serve
+from libgbtest.oci import FakeRegistry, FakeResponse, serve
 from libgbtest.pypi import PyPIServer
 
 import gbcommon.catalogue.distribution as distribution
@@ -759,6 +759,305 @@ def test_copy_oci_without_referrers_copies_only_the_artifact(
         )
         == []
     )
+
+
+# ---------------------------------------------------------------------------
+# URL parsing: decisions use the host requests connects to
+
+
+class _CannedSession:
+    """A ``requests.Session`` stand-in answering from a list of responses."""
+
+    def __init__(self, responses: list[FakeResponse]) -> None:
+        self.responses = list(responses)
+        self.sent: list[tuple[str, dict[str, str]]] = []
+        self.trust_env = False
+
+    def __enter__(self) -> _CannedSession:
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+    def request(self, method: str, url: str, **kwargs: object) -> FakeResponse:
+        headers = kwargs.get("headers") or {}
+        assert isinstance(headers, dict)
+        self.sent.append((url, dict(headers)))
+        return self.responses.pop(0)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://evil.example\\@pypi.org/x",
+        "https://registry.example/v2/\tx",
+        "https://registry.example/v2/ x",
+        "https://registry.example/v2/\nx",
+        "https://registry.example/v2/\x00x",
+        "https://registry.example/v2/\x7fx",
+        "https://registry.example　/v2/",
+    ],
+)
+def test_urls_with_backslash_whitespace_or_control_characters_are_refused(
+    url: str,
+) -> None:
+    with pytest.raises(DistributionError, match="are not allowed"):
+        distribution._validate_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://user:pw@registry.example/v2/", "https://user@registry.example/v2/"],
+)
+def test_urls_with_user_information_are_refused(url: str) -> None:
+    with pytest.raises(DistributionError, match="user information"):
+        distribution._validate_url(url)
+
+
+def test_url_host_is_the_host_requests_connects_to() -> None:
+    # urlsplit reads pypi.org here; requests connects to evil.example.
+    assert distribution._url_host("https://evil.example\\@pypi.org/x") == (
+        "evil.example"
+    )
+    assert not distribution._same_service(
+        "https://pypi.org", "https://evil.example\\@pypi.org/x"
+    )
+
+
+def test_redirect_with_a_backslash_is_refused_before_it_is_followed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _CannedSession(
+        [
+            FakeResponse(
+                302,
+                headers={"Location": "http://127.0.0.1:9\\@localhost:8/blob"},
+            ),
+            FakeResponse(200, b"leaked"),
+        ]
+    )
+    monkeypatch.setattr(distribution.requests, "Session", lambda: session)
+
+    with pytest.raises(DistributionError, match="are not allowed"):
+        distribution._request(
+            "GET",
+            "http://localhost:8/v2/x",
+            follow_redirects=True,
+            access=HttpAccess(bearer="t0ken", allowed_hosts=frozenset({"localhost"})),
+        )
+
+    assert [url for url, _headers in session.sent] == ["http://localhost:8/v2/x"]
+
+
+def test_token_realm_with_a_backslash_is_refused(
+    release: _Release, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = FakeRegistry(
+        auth="bearer",
+        username="ci",
+        password="s3cret",
+        realm="https://auth.example\\@registry.example",
+    )
+    serve(monkeypatch, registry)
+
+    with pytest.raises(DistributionError, match="invalid token realm"):
+        push_oci(
+            release.layout(),
+            _REGISTRY,
+            "acme/eval",
+            "1.2.0",
+            access=HttpAccess(
+                username="ci",
+                password="s3cret",
+                allowed_hosts=frozenset({"registry.example"}),
+            ),
+        )
+
+    assert not [url for _m, url, _h in registry.log if "/token" in url]
+
+
+def test_wheel_link_with_a_backslash_is_refused(wheel: Path, tmp_path: Path) -> None:
+    with PyPIServer(tmp_path / "files") as other:
+        link = (
+            f"http://127.0.0.1:{other.url.rsplit(':', 1)[1]}\\@localhost:1/{wheel.name}"
+        )
+        with PyPIServer(tmp_path / "empty", extra_links={_PACKAGE: [link]}) as index:
+            with pytest.raises(DistributionError, match="are not allowed"):
+                fetch_wheel(
+                    index.simple_url,
+                    _PACKAGE,
+                    "1.2.0",
+                    tmp_path / "fetched",
+                    access=HttpAccess(bearer="t0ken"),
+                )
+
+    assert other.requests == []
+
+
+@pytest.mark.parametrize(
+    ("location", "match"),
+    [
+        ("https://registry.example\\@evil.example/upload", "are not allowed"),
+        ("https://evil.example\\@registry.example/upload", "are not allowed"),
+        ("//evil.example/upload", "does not belong"),
+    ],
+)
+def test_upload_location_must_be_the_same_service(location: str, match: str) -> None:
+    with pytest.raises(DistributionError, match=match):
+        distribution._upload_url(
+            "https://registry.example", location, "sha256:" + "0" * 64
+        )
+
+
+def test_public_guard_uses_the_host_requests_connects_to(
+    wheel: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_request(*args: object, **kwargs: object) -> None:
+        raise AssertionError("_request must not be called")
+
+    monkeypatch.setattr(distribution, "_request", no_request)
+    url = "https://upload.pypi.org\\@internal.example/legacy/"
+
+    with pytest.raises(DistributionError, match="public service upload.pypi.org"):
+        publish_wheel(wheel, url, "u", "p")
+
+
+# ---------------------------------------------------------------------------
+# Bounded reads
+
+
+def test_blob_download_stops_at_the_descriptor_size(
+    release: _Release, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = FakeRegistry()
+    serve(monkeypatch, registry)
+    digest = push_oci(release.layout(), _REGISTRY, "acme/eval", "1.2.0")
+    manifest = json.loads(registry.manifests[("acme/eval", digest)])
+    tree = manifest["layers"][0]
+    registry.blobs[tree["digest"]] = b"x" * (8 * 1024 * 1024)
+
+    with pytest.raises(DistributionError, match=f"larger than {tree['size']} bytes"):
+        pull_oci(_REGISTRY, "acme/eval", digest, tmp_path / "pull")
+
+    oversized = registry.responses[-1]
+    assert oversized.closed
+    assert oversized.bytes_streamed <= tree["size"] + distribution._READ_CHUNK
+
+
+def test_referrer_manifest_is_capped(
+    release: _Release, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = FakeRegistry()
+    serve(monkeypatch, registry)
+    _digest, record_ref, _approval_ref = _push_with_referrers(release)
+    registry.manifests[("acme/eval", record_ref)] = b" " * (4 * 1024 * 1024)
+
+    with pytest.raises(DistributionError, match="larger than 1048576 bytes"):
+        pull_referrer(_REGISTRY, "acme/eval", record_ref)
+
+    assert registry.responses[-1].bytes_streamed <= (
+        1024 * 1024 + distribution._READ_CHUNK
+    )
+
+
+def test_referrers_tag_index_is_capped(
+    release: _Release, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = FakeRegistry(referrers_api=False)
+    serve(monkeypatch, registry)
+    digest = push_oci(release.layout(), _REGISTRY, "acme/eval", "1.2.0")
+    tag = f"sha256-{digest.split(':', 1)[1]}"
+    registry.manifests[("acme/eval", tag)] = b" " * (4 * 1024 * 1024)
+
+    with pytest.raises(DistributionError, match="larger than 1048576 bytes"):
+        list_referrers(_REGISTRY, "acme/eval", digest, RECORD_MEDIA_TYPE)
+
+
+def test_copy_oci_refuses_a_referrer_with_a_large_layer_before_download(
+    release: _Release, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = FakeRegistry("https://source.example")
+    mirror = FakeRegistry("https://mirror.example", realm="https://auth.mirror.example")
+    serve(monkeypatch, source, mirror)
+    digest = push_oci(release.layout(), "https://source.example", "acme/eval", "1.2.0")
+    big = b"x" * (2 * 1024 * 1024)
+    big_digest = "sha256:" + hashlib.sha256(big).hexdigest()
+    source.blobs[big_digest] = big
+    source.blobs["sha256:" + hashlib.sha256(b"{}").hexdigest()] = b"{}"
+    referrer = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": distribution.MANIFEST_MEDIA_TYPE,
+            "artifactType": RECORD_MEDIA_TYPE,
+            "config": {
+                "mediaType": distribution.EMPTY_MEDIA_TYPE,
+                "digest": "sha256:" + hashlib.sha256(b"{}").hexdigest(),
+                "size": 2,
+            },
+            "layers": [
+                {
+                    "mediaType": RECORD_MEDIA_TYPE,
+                    "digest": big_digest,
+                    "size": len(big),
+                },
+                {
+                    "mediaType": distribution.SIGNATURE_MEDIA_TYPE,
+                    "digest": big_digest,
+                    "size": len(big),
+                },
+            ],
+            "subject": {
+                "mediaType": distribution.MANIFEST_MEDIA_TYPE,
+                "digest": digest,
+                "size": len(source.manifests[("acme/eval", digest)]),
+            },
+        }
+    ).encode()
+    referrer_digest = "sha256:" + hashlib.sha256(referrer).hexdigest()
+    source.manifests[("acme/eval", referrer_digest)] = referrer
+
+    with pytest.raises(DistributionError, match="larger than 1048576 bytes"):
+        copy_oci(
+            "https://source.example",
+            "acme/eval",
+            digest,
+            "https://mirror.example",
+            "mirror/eval",
+            "1.2.0",
+            referrers=True,
+        )
+
+    assert not [url for _m, url, _h in source.log if url.endswith(big_digest)]
+
+
+def test_static_bearer_is_not_sent_to_the_token_realm(
+    release: _Release, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = FakeRegistry(
+        auth="bearer", username="ci", password="s3cret", anonymous_pull=True
+    )
+    serve(monkeypatch, registry)
+    digest = push_oci(
+        release.layout(),
+        _REGISTRY,
+        "acme/eval",
+        "1.2.0",
+        access=HttpAccess(username="ci", password="s3cret"),
+    )
+    registry.log.clear()
+
+    pull_oci(
+        _REGISTRY,
+        "acme/eval",
+        digest,
+        tmp_path / "pull",
+        access=HttpAccess(bearer="t0ken"),
+    )
+
+    token_requests = registry.requests_to("https://auth.example/")
+    assert token_requests
+    assert not _authorization_headers(token_requests)
+    assert "Bearer t0ken" in _authorization_headers(registry.requests_to(_REGISTRY))
 
 
 # ---------------------------------------------------------------------------
