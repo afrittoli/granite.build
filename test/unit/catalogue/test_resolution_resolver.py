@@ -98,7 +98,8 @@ def test_git_catalogue_is_fetched_verified_and_stored(tmp_path):
     opened = _open(tmp_path, released)
     assert opened.signer == "acme-ci" and not opened.errors and not opened.unreleased
     assert (
-        opened.root == tmp_path / "store" / uri_digest(released.uri) / released.commit
+        opened.root
+        == tmp_path / "store" / "shared" / uri_digest(released.uri) / released.commit
     )
     assert (opened.root / "catalogue.yaml").is_file()
     assert not (opened.root / ".git").exists()

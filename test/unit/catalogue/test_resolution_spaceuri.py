@@ -294,6 +294,7 @@ def test_released_git_catalogue_resolves_through_space_uri(tmp_path):
     assert lineage == {
         "catalogue": "acme-eval",
         "uri": released.uri,
+        "access": "public",
         "version": released.version,
         "commit": released.commit,
         "step": "eval/toy-accuracy",

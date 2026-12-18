@@ -68,6 +68,31 @@ catalogue_record_sources:
         uri: git+https://github.com/acme/eval-steps-releases
 ```
 
+A catalogue is **public** unless its `space.yaml` entry names a `credential`: the server fetches it
+with its own service token for the catalogue's host, or anonymously, and the fetched tree is stored
+under the `shared` scope, where every space reuses it. A **private** catalogue entry names a space
+secret (`credential: ACME_TOKEN` — an env-var-like name) that holds a git token for the catalogue's
+host. That secret is the *only* credential used for the catalogue: the server never falls back to
+its service token, a host-wide `GIT_TOKEN_<HOST>` secret, or anonymous access, and the fetched tree
+is stored under that space's own scope, invisible to other spaces — another space pinning the same
+URI and commit fetches its own copy with its own credential. A missing secret is an error naming
+the catalogue and the secret's name. The `credential` field is ignored for `file://` catalogues and
+does not apply to record sources.
+
+```yaml
+# space.yaml
+catalogues:
+  - name: eval-steps
+    uri: git+https://github.com/acme/eval-steps
+    version: 1.2.0
+    commit: 0123456789abcdef0123456789abcdef01234567
+  - name: partner-steps          # a private catalogue
+    uri: git+https://partner.example.com/steps
+    version: 2.0.0
+    commit: fedcba9876543210fedcba9876543210fedcba98
+    credential: PARTNER_GIT_TOKEN   # a space secret holding the token
+```
+
 With the Helm chart, set these under `deploymentSettings:` in your values file
 (see [`k8s/chart/values.yaml`](../../k8s/chart/values.yaml)). A blank env var counts as unset.
 

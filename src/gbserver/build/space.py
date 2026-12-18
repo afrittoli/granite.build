@@ -336,10 +336,16 @@ class Space:
             return
         entries = parse_catalogue_entries(listed)
         # Only the space's own secrets: a user's must never fetch a catalogue.
+        # The space's name scopes the store of the trees its private
+        # catalogues fetch, so no other space reads them.
         SpaceURI.set_catalogues(
             CataloguePool(
                 entries,
-                CatalogueResolver(settings, secrets=self.space_only_secrets),
+                CatalogueResolver(
+                    settings,
+                    secrets=self.space_only_secrets,
+                    space_name=self.space_config.name,
+                ),
             )
         )
 

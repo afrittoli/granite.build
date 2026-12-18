@@ -18,7 +18,7 @@ from gbserver.catalogue.settings import (
     catalogue_settings,
     override_catalogue_settings,
 )
-from gbserver.catalogue.store import CatalogueStore
+from gbserver.catalogue.store import CatalogueStore, SHARED_SCOPE, space_scope
 
 __all__ = [
     "CatalogueEntry",
@@ -28,7 +28,9 @@ __all__ = [
     "CatalogueResolver",
     "CatalogueStore",
     "OpenCatalogue",
+    "SHARED_SCOPE",
     "catalogue_settings",
     "override_catalogue_settings",
     "parse_catalogue_entries",
+    "space_scope",
 ]

@@ -14,6 +14,7 @@ from gbserver.catalogue.errors import CatalogueError
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 _VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+_CREDENTIAL_RE = re.compile(r"[A-Z_][A-Z0-9_]*")
 
 
 class CatalogueEntry(BaseModel):
@@ -26,6 +27,9 @@ class CatalogueEntry(BaseModel):
         version: The pinned release version, ``x.y.z``.  Ignored for ``file://``.
         commit: The pinned release commit, 40 lowercase hex.  Ignored for
             ``file://``.
+        credential: The name of a space secret holding the git token of a
+            private catalogue, an env-var-like name (``ACME_TOKEN``).  Empty
+            for a public catalogue.  Ignored for ``file://``.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -34,6 +38,7 @@ class CatalogueEntry(BaseModel):
     uri: str
     version: str = ""
     commit: str = ""
+    credential: str = ""
 
     @field_validator("name")
     @classmethod
@@ -56,10 +61,25 @@ class CatalogueEntry(BaseModel):
             raise ValueError("commit must be 40 lowercase hex characters")
         return value
 
+    @field_validator("credential")
+    @classmethod
+    def _check_credential(cls, value: str) -> str:
+        if value and not _CREDENTIAL_RE.fullmatch(value):
+            raise ValueError(
+                f"credential must be an env-var-like name ([A-Z_][A-Z0-9_]*), "
+                f"got {value!r}"
+            )
+        return value
+
     @property
     def is_file(self) -> bool:
         """Whether this is a ``file://`` (development, live) catalogue."""
         return self.uri.startswith("file:")
+
+    @property
+    def is_private(self) -> bool:
+        """Whether this catalogue is fetched with the space's own credential."""
+        return not self.is_file and bool(self.credential)
 
 
 def parse_catalogue_entries(raw: Optional[List[Any]]) -> List[CatalogueEntry]:

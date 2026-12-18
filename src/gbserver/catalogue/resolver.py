@@ -36,11 +36,13 @@ from gbserver.catalogue.config import CatalogueEntry
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.settings import catalogue_settings
 from gbserver.catalogue.store import (
+    SHARED_SCOPE,
     CatalogueStore,
     FetchError,
     NoRecord,
     catalogue_host,
     fetch_git_record,
+    space_scope,
 )
 from gbserver.types.deployment import (
     GBServerDeploymentSettings,
@@ -49,6 +51,7 @@ from gbserver.types.deployment import (
     PypiRecordSource,
     RecordSource,
 )
+from gbserver.utils.git_auth import GitToken
 from gbserver.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -174,16 +177,21 @@ class CatalogueResolver:
         self,
         settings: Optional[GBServerDeploymentSettings] = None,
         secrets: Optional[Mapping[str, str]] = None,
+        space_name: str = "",
     ) -> None:
         """Create a resolver.
 
         Args:
             settings: The server settings; the server's own when None.
-            secrets: The space's secrets for git credentials.  Must not hold a
-                user's secrets.
+            secrets: The space's secrets, for a private catalogue's
+                ``credential``.  Must not hold a user's secrets.
+            space_name: The space whose catalogues are resolved; the trees it
+                fetches with its own credential are stored under a scope of
+                its own, used by no other space.
         """
         self._settings = settings
         self._secrets = secrets or {}
+        self._space_name = space_name or ""
 
     @property
     def settings(self) -> GBServerDeploymentSettings:
@@ -223,6 +231,45 @@ class CatalogueResolver:
             if config.uri == entry.uri:
                 return list(config.sources)
         return []
+
+    def _scope(self, entry: CatalogueEntry) -> str:
+        """The store scope the catalogue's trees live under.
+
+        A public catalogue's trees are shared by every space; a private one's
+        are kept under this space's own scope, read by no other space.
+        """
+        if entry.is_private:
+            if not self._space_name:
+                # Without a space name every space would share one scope.
+                raise CatalogueError(
+                    entry.name,
+                    "a private catalogue needs the space's name to scope its store",
+                    entry.version,
+                    entry.commit,
+                )
+            return space_scope(self._space_name)
+        return SHARED_SCOPE
+
+    def _credential(self, entry: CatalogueEntry) -> Optional[GitToken]:
+        """The token of a private catalogue's credential secret, or None.
+
+        Raises:
+            CatalogueError: If the entry names a credential the space does not
+                have.  The error names the catalogue and the secret's name,
+                never the secret's value.
+        """
+        if not entry.credential:
+            return None
+        value = self._secrets.get(entry.credential, "")
+        if not value:
+            raise CatalogueError(
+                entry.name,
+                f"the space has no secret {entry.credential!r} for the "
+                "catalogue's 'credential'",
+                entry.version,
+                entry.commit,
+            )
+        return GitToken(label=f"secret:{entry.credential}", token=value)
 
     def open(self, entry: CatalogueEntry) -> OpenCatalogue:
         """Open a pinned catalogue.
@@ -285,11 +332,13 @@ class CatalogueResolver:
                     "catalogue_allowed_hosts"
                 )
         store = self.store()
+        scope = self._scope(entry)
+        credential = self._credential(entry)
         try:
-            store.fetch(entry.uri, entry.commit, self._secrets)
+            store.fetch(entry.uri, entry.commit, scope, credential)
         except FetchError as exc:
             raise fail(f"cannot fetch: {exc}") from exc
-        root = store.tree_dir(entry.uri, entry.commit)
+        root = store.tree_dir(entry.uri, entry.commit, scope)
         if policy == "off":
             # Nothing is fetched or verified: the tree is the record.
             try:
@@ -300,7 +349,7 @@ class CatalogueResolver:
         signers = self._signers(entry)
         fingerprint = _signers_fingerprint(signers)
         sources_fingerprint = _sources_fingerprint(sources)
-        result = store.read_result(entry.uri, entry.commit, entry.version)
+        result = store.read_result(entry.uri, entry.commit, entry.version, scope)
         if (
             result is None
             or result.get("signers") != fingerprint
@@ -310,7 +359,9 @@ class CatalogueResolver:
             result["signers"] = fingerprint
             result["sources"] = sources_fingerprint
             if keep:
-                store.write_result(entry.uri, entry.commit, entry.version, result)
+                store.write_result(
+                    entry.uri, entry.commit, entry.version, result, scope
+                )
         errors = tuple(result.get("errors") or ())
         if errors and self.settings.catalogue_policy != "warn":
             raise fail("; ".join(errors))
@@ -446,9 +497,9 @@ class CatalogueResolver:
     ) -> Tuple[bytes, str]:
         """Fetch ``(record json, signature)`` for the pin from one source."""
         if isinstance(source, GitRecordSource):
-            return fetch_git_record(
-                source.uri, source.path, entry.version, self._secrets
-            )
+            # The public credential rule: a catalogue's ``credential`` never
+            # applies to its record sources.
+            return fetch_git_record(source.uri, source.path, entry.version)
         work = Path(tempfile.mkdtemp(prefix="gb-record-"))
         try:
             if isinstance(source, OciRecordSource):

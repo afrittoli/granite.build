@@ -38,16 +38,18 @@ class CatalogueHit:
 
         Returns:
             Catalogue name, uri, version, commit, step name, major, content
-            hash and signer (``unreleased`` for a live catalogue), the
-            verification outcome (``verified``, ``failed`` or ``off``) and the
-            record source used, plus ``verification_errors`` when verification
-            failed under ``warn``.
+            hash and signer (``unreleased`` for a live catalogue), whether the
+            catalogue is ``public`` or ``private``, the verification outcome
+            (``verified``, ``failed`` or ``off``) and the record source used,
+            plus ``verification_errors`` when verification failed under
+            ``warn``.
         """
         entry = self.catalogue.entry
         unreleased = self.catalogue.unreleased
         record: Dict[str, Any] = {
             "catalogue": entry.name,
             "uri": scrub_url_credentials(entry.uri),
+            "access": "private" if entry.is_private else "public",
             "version": "" if unreleased else entry.version,
             "commit": "" if unreleased else entry.commit,
             "step": self.step.name,

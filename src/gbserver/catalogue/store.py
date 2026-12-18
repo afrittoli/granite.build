@@ -6,12 +6,15 @@
 
 Layout, for a catalogue uri and a pinned commit::
 
-    <store>/<sha256 of uri>/<commit>/                 the tree (no .git)
-    <store>/<sha256 of uri>/<commit>.meta/<version>.result.json  verification
+    <store>/<scope>/<sha256 of uri>/<commit>/                 the tree (no .git)
+    <store>/<scope>/<sha256 of uri>/<commit>.meta/<version>.result.json
 
-Nothing is fetched twice: a later resolution of the same (uri, commit) reads
-the store without touching the network.  Release records are no longer read
-from the catalogue repo: they are fetched from the configured record sources
+``scope`` separates who may read a tree: ``shared`` for the trees of public
+catalogues (every space), ``space-<hash>`` for the trees a space fetched with
+its own credential (that space only).  Nothing is fetched twice within a
+scope: a later resolution of the same (uri, commit) reads the store without
+touching the network.  Release records are no longer read from the catalogue
+repo: they are fetched from the configured record sources
 (:func:`fetch_git_record` for the git ones) each time a pin is verified.
 """
 
@@ -26,10 +29,11 @@ from typing import Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 from gbserver.utils.git_auth import (
+    GitToken,
     GitTransport,
     get_git_transport,
-    get_token_candidates,
     git_auth_env,
+    service_token,
 )
 from gbserver.utils.logger import get_logger
 
@@ -37,6 +41,9 @@ logger = get_logger(__name__)
 
 #: ``git+file`` catalogues count as this host for the allowlist.
 LOCAL_HOST = "localhost"
+
+#: The store scope of a public catalogue's trees: shared by every space.
+SHARED_SCOPE = "shared"
 
 _GIT_TIMEOUT_SECONDS = 300
 
@@ -60,6 +67,15 @@ def catalogue_host(uri: str) -> str:
 def uri_digest(uri: str) -> str:
     """The sha256 of a catalogue uri, hex."""
     return hashlib.sha256(uri.encode("utf-8")).hexdigest()
+
+
+def space_scope(space_name: str) -> str:
+    """The store scope of a space's privately-fetched catalogue trees.
+
+    ``space-<sha256(space name)[:16]>``, so the dir name holds no space name.
+    """
+    digest = hashlib.sha256((space_name or "").encode("utf-8")).hexdigest()
+    return f"space-{digest[:16]}"
 
 
 def _run_git(args: List[str], cwd: Path, env: Mapping[str, str]) -> bytes:
@@ -91,11 +107,18 @@ def _run_git(args: List[str], cwd: Path, env: Mapping[str, str]) -> bytes:
     return done.stdout
 
 
-def _fetch_urls(uri: str, secrets: Optional[Mapping[str, str]]) -> List[Tuple]:
+def _fetch_urls(uri: str, credential: Optional[GitToken] = None) -> List[Tuple]:
     """``(label, url, env)`` attempts, in order, to fetch from ``uri``.
 
-    The credentials are the server's service tokens and the space's own
-    secrets; ``secrets`` must not hold a user's.
+    A public catalogue (``credential`` None) is fetched with the service
+    token for its host, else anonymously; a space's secrets are never used
+    for it.  A private catalogue passes the token of its ``credential``
+    secret: only that token is tried, never the service token, a host-wide
+    secret or anonymous.
+
+    Args:
+        uri: The catalogue or records repo uri.
+        credential: The token of a private catalogue's credential secret.
     """
     parsed = urlparse(uri)
     path = parsed.path
@@ -107,7 +130,12 @@ def _fetch_urls(uri: str, secrets: Optional[Mapping[str, str]]) -> List[Tuple]:
     attempts: List[Tuple] = []
 
     def https_attempts() -> None:
-        for token in [*get_token_candidates(host, secrets), None]:
+        if credential is not None:
+            tokens: List[Optional[GitToken]] = [credential]
+        else:
+            service = service_token(host)
+            tokens = ([service] if service else []) + [None]
+        for token in tokens:
             attempts.append(
                 (
                     token.label if token else "anonymous",
@@ -131,23 +159,19 @@ def _fetch_urls(uri: str, secrets: Optional[Mapping[str, str]]) -> List[Tuple]:
     return attempts
 
 
-def fetch_git_record(
-    uri: str,
-    path: str,
-    version: str,
-    secrets: Optional[Mapping[str, str]] = None,
-) -> Tuple[bytes, str]:
+def fetch_git_record(uri: str, path: str, version: str) -> Tuple[bytes, str]:
     """Fetch ``(record json, signature)`` for ``version`` from a records repo.
 
     The repo holds only release records; both files are read at the tip of its
-    default branch, from a depth-1 fetch of ``HEAD``, with the same URL and
-    credential handling as a catalogue fetch.
+    default branch, from a depth-1 fetch of ``HEAD``, with the same URL
+    handling as a catalogue fetch and the public credential rule: the service
+    token for the host, else anonymous.  A catalogue's ``credential`` never
+    applies to a record source.
 
     Args:
         uri: The records repo uri (``git+https``, ``git+ssh`` or ``git+file``).
         path: The directory holding the records inside the repo ("" for root).
         version: The pinned version.
-        secrets: The space's own secrets, for git credentials.
 
     Returns:
         The record's JSON bytes and its base64 signature text.
@@ -160,7 +184,7 @@ def fetch_git_record(
     work = Path(tempfile.mkdtemp(prefix="gb-records-"))
     try:
         errors: List[str] = []
-        for label, url, env in _fetch_urls(uri, secrets):
+        for label, url, env in _fetch_urls(uri):
             try:
                 _run_git(["init", "-q", "."], work, {})
                 _run_git(
@@ -193,42 +217,51 @@ def fetch_git_record(
 
 
 class CatalogueStore:
-    """Fetched catalogue commits, kept by (uri, commit)."""
+    """Fetched catalogue commits, kept by (scope, uri, commit)."""
 
     def __init__(self, root: Path) -> None:
         """Create the store at ``root`` (made on first use)."""
         self.root = Path(root)
 
-    def _base(self, uri: str) -> Path:
-        return self.root / uri_digest(uri)
+    def _base(self, uri: str, scope: str = SHARED_SCOPE) -> Path:
+        return self.root / scope / uri_digest(uri)
 
-    def tree_dir(self, uri: str, commit: str) -> Path:
-        """The directory holding the tree of ``commit``."""
-        return self._base(uri) / commit
+    def tree_dir(self, uri: str, commit: str, scope: str = SHARED_SCOPE) -> Path:
+        """The directory holding the tree of ``commit`` under ``scope``."""
+        return self._base(uri, scope) / commit
 
-    def meta_dir(self, uri: str, commit: str) -> Path:
+    def meta_dir(self, uri: str, commit: str, scope: str = SHARED_SCOPE) -> Path:
         """The directory holding records and verification results of ``commit``."""
-        return self._base(uri) / f"{commit}.meta"
+        return self._base(uri, scope) / f"{commit}.meta"
 
-    def has_tree(self, uri: str, commit: str) -> bool:
-        """Whether the tree of ``commit`` is in the store."""
-        return self.tree_dir(uri, commit).is_dir()
+    def has_tree(self, uri: str, commit: str, scope: str = SHARED_SCOPE) -> bool:
+        """Whether the tree of ``commit`` is in the store under ``scope``."""
+        return self.tree_dir(uri, commit, scope).is_dir()
 
-    def read_result(self, uri: str, commit: str, version: str) -> Optional[Dict]:
-        """The stored verification result of ``version``, or None."""
+    def read_result(
+        self, uri: str, commit: str, version: str, scope: str = SHARED_SCOPE
+    ) -> Optional[Dict]:
+        """The stored verification result of ``version`` under ``scope``, or None."""
         try:
             data = json.loads(
-                (self.meta_dir(uri, commit) / f"{version}.result.json").read_text(
-                    encoding="utf-8"
-                )
+                (
+                    self.meta_dir(uri, commit, scope) / f"{version}.result.json"
+                ).read_text(encoding="utf-8")
             )
         except (OSError, ValueError):
             return None
         return data if isinstance(data, dict) else None
 
-    def write_result(self, uri: str, commit: str, version: str, result: Dict) -> None:
+    def write_result(
+        self,
+        uri: str,
+        commit: str,
+        version: str,
+        result: Dict,
+        scope: str = SHARED_SCOPE,
+    ) -> None:
         """Keep a verification result next to the tree (atomically)."""
-        meta = self.meta_dir(uri, commit)
+        meta = self.meta_dir(uri, commit, scope)
         meta.mkdir(parents=True, exist_ok=True)
         self._atomic_write(meta / f"{version}.result.json", json.dumps(result).encode())
 
@@ -247,9 +280,10 @@ class CatalogueStore:
         self,
         uri: str,
         commit: str,
-        secrets: Optional[Mapping[str, str]] = None,
+        scope: str = SHARED_SCOPE,
+        credential: Optional[GitToken] = None,
     ) -> None:
-        """Fetch the tree of ``commit`` if it is missing.
+        """Fetch the tree of ``commit`` if it is missing under ``scope``.
 
         The tree is a shallow fetch of exactly ``commit``; release records are
         not part of the catalogue repo and are fetched from the configured
@@ -258,19 +292,21 @@ class CatalogueStore:
         Args:
             uri: The catalogue uri (``git+https``, ``git+ssh`` or ``git+file``).
             commit: The pinned commit.
-            secrets: The space's own secrets, for git credentials.
+            scope: The store scope (``shared``, or a space's own scope).
+            credential: The token of a private catalogue's credential secret;
+                None for the public rule (service token, then anonymous).
 
         Raises:
             FetchError: If the commit cannot be fetched.
         """
-        if self.has_tree(uri, commit):
+        if self.has_tree(uri, commit, scope):
             return
-        base = self._base(uri)
+        base = self._base(uri, scope)
         base.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(dir=base, prefix=".fetch-"))
         try:
             errors = []
-            for label, url, env in _fetch_urls(uri, secrets):
+            for label, url, env in _fetch_urls(uri, credential):
                 try:
                     self._fetch_from(url, env, work, commit)
                 except FetchError as exc:
@@ -278,7 +314,7 @@ class CatalogueStore:
                     shutil.rmtree(work, ignore_errors=True)
                     work.mkdir()
                     continue
-                self._install(uri, commit, work)
+                self._install(uri, commit, work, scope)
                 return
             raise FetchError("; ".join(errors) or "no way to fetch")
         finally:
@@ -293,11 +329,11 @@ class CatalogueStore:
         if head != commit:
             raise FetchError(f"fetched {head}, not the pinned commit")
 
-    def _install(self, uri: str, commit: str, work: Path) -> None:
+    def _install(self, uri: str, commit: str, work: Path, scope: str) -> None:
         shutil.rmtree(work / ".git", ignore_errors=True)
         try:
-            os.rename(work, self.tree_dir(uri, commit))
+            os.rename(work, self.tree_dir(uri, commit, scope))
         except OSError:
             # Another process installed the same commit first: keep theirs.
-            if not self.has_tree(uri, commit):
+            if not self.has_tree(uri, commit, scope):
                 raise
