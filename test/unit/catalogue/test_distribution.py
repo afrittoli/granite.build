@@ -12,7 +12,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import shutil
 import stat
 import tarfile
@@ -24,6 +23,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import requests
 import yaml
+from libgbtest.oci import FakeRegistry as _FakeRegistry
+from libgbtest.oci import FakeResponse as _Response
 
 import gbcommon.catalogue.distribution as distribution
 from gbcommon.catalogue.distribution import (
@@ -159,24 +160,6 @@ def _regular(name: str, data: bytes = b"x") -> tuple[tarfile.TarInfo, bytes]:
     return info, data
 
 
-class _Response:
-    """The slice of ``requests.Response`` used by the distribution module."""
-
-    def __init__(
-        self,
-        status_code: int,
-        content: bytes = b"",
-        headers: dict[str, str] | None = None,
-    ) -> None:
-        self.status_code = status_code
-        self.content = content
-        self.headers = headers or {}
-
-    @property
-    def text(self) -> str:
-        return self.content.decode("utf-8", "replace")
-
-
 def _requests_response(
     status_code: int,
     content: bytes = b"",
@@ -211,85 +194,6 @@ class _FakeSession:
     def request(self, method: str, url: str, **kwargs: object) -> _Response:
         self.urls.append(url)
         return self.responses.pop(0)
-
-
-class _FakeRegistry:
-    """A dict-backed OCI registry speaking the distribution API."""
-
-    def __init__(self) -> None:
-        self.blobs: dict[str, bytes] = {}
-        self.manifests: dict[tuple[str, str], bytes] = {}
-        self.uploads: dict[str, bytes] = {}
-
-    def __call__(
-        self,
-        method: str,
-        url: str,
-        *,
-        allowed: tuple[int, ...] = (200,),
-        **kwargs: object,
-    ) -> _Response:
-        parts = urlsplit(url)
-        path = parts.path
-        if method == "HEAD":
-            match = re.fullmatch(r"/v2/(.+)/blobs/(sha256:[0-9a-f]{64})", path)
-            if not match:
-                raise DistributionError(f"unexpected HEAD {url}")
-            digest = match.group(2)
-            return _Response(200 if digest in self.blobs else 404)
-        if method == "POST":
-            match = re.fullmatch(r"/v2/(.+)/blobs/uploads/", path)
-            if not match:
-                raise DistributionError(f"unexpected POST {url}")
-            return _Response(
-                202,
-                headers={"Location": f"/v2/{match.group(1)}/blobs/uploads/upload-1"},
-            )
-        if method == "PUT" and "/blobs/uploads/" in path:
-            digest = parse_qs(parts.query).get("digest", [""])[0]
-            if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-                raise DistributionError(f"bad upload digest {digest!r}")
-            data = kwargs.get("data", b"")
-            assert isinstance(data, bytes)
-            self.blobs[digest] = data
-            return _Response(201)
-        if method == "PUT":
-            match = re.fullmatch(r"/v2/(.+)/manifests/([^/]+)", path)
-            if not match:
-                raise DistributionError(f"unexpected PUT {url}")
-            repo, reference = match.group(1), match.group(2)
-            data = kwargs.get("data", b"")
-            assert isinstance(data, bytes)
-            digest = "sha256:" + hashlib.sha256(data).hexdigest()
-            self.manifests[(repo, reference)] = data
-            self.manifests[(repo, digest)] = data
-            return _Response(201)
-        if method == "GET" and "/blobs/" in path:
-            match = re.fullmatch(r"/v2/(.+)/blobs/(sha256:[0-9a-f]{64})", path)
-            if not match:
-                raise DistributionError(f"unexpected GET {url}")
-            digest = match.group(2)
-            if digest not in self.blobs:
-                raise DistributionError(f"404 for {url}")
-            return _Response(200, self.blobs[digest])
-        if method == "GET":
-            match = re.fullmatch(r"/v2/(.+)/manifests/([^/]+)", path)
-            if not match:
-                raise DistributionError(f"unexpected GET {url}")
-            key = (match.group(1), match.group(2))
-            if key not in self.manifests:
-                raise DistributionError(f"404 for {url}")
-            data = self.manifests[key]
-            digest = "sha256:" + hashlib.sha256(data).hexdigest()
-            return _Response(
-                200,
-                data,
-                headers={
-                    "Content-Type": MANIFEST_MEDIA_TYPE,
-                    "Docker-Content-Digest": digest,
-                },
-            )
-        raise DistributionError(f"unexpected {method} {url}")
 
 
 def _manifest_for(registry: _FakeRegistry, repo: str, reference: str) -> dict:
@@ -603,7 +507,10 @@ def test_publish_wheel_uses_legacy_upload_fields(
     assert fields["pyversion"] == "py3"
     assert fields["metadata_version"] == "2.1"
     assert fields["sha256_digest"] == hashlib.sha256(wheel.read_bytes()).hexdigest()
-    assert captured["auth"] == ("demo", "demo")
+    access = captured["access"]
+    assert isinstance(access, distribution.HttpAccess)
+    assert (access.username, access.password) == ("demo", "demo")
+    assert captured["preemptive_basic"] is True
     files = captured["files"]
     assert isinstance(files, dict)
     assert files["content"][0] == wheel.name

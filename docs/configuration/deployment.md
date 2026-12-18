@@ -52,6 +52,15 @@ Python package of that version on a simple index, or a git repo that holds only 
 (`<path>/<version>.json` and `.sig` at the tip of its default branch). A git source with the
 catalogue's own URI is refused. Every source's host must be in `catalogue_allowed_hosts`.
 
+Python index and OCI registry requests send credentials only to the index or registry itself. A
+redirect or a wheel link to another host is followed without them. A registry that answers with an
+OCI `Bearer` challenge is asked for a token at the challenge's realm. When a request is given a list
+of allowed hosts, redirect, wheel-link and realm hosts must be in it too. A wheel pinned by sha256 must match that digest. Index entries that advertise a different
+`#sha256=` are skipped. Release records and approvals can be attached to an OCI artifact as
+OCI 1.1 referrers. Registries without the referrers API are read through the `sha256-<hex>` tag. The
+publishing commands refuse public services (pypi.org, files.pythonhosted.org, docker.io, ghcr.io,
+quay.io, gcr.io, public.ecr.aws, mcr.microsoft.com and their subdomains).
+
 ```yaml
 catalogue_allowed_hosts: [github.com, registry.example.com]
 catalogue_trusted_signers:

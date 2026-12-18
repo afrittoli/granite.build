@@ -18,7 +18,10 @@ HTTP is only accepted for ``localhost`` and ``127.0.0.1``.
 
 Proxies and CA bundles come from the environment (``HTTP_PROXY``,
 ``HTTPS_PROXY``, ``NO_PROXY``, ``REQUESTS_CA_BUNDLE`` and ``SSL_CERT_FILE``);
-``~/.netrc`` credentials are never used.
+``~/.netrc`` credentials are never used.  Credentials come only from an
+:class:`HttpAccess`, go only to the service the caller named, and are dropped
+when a redirect leaves it.  Nothing here publishes to a public index or
+registry (see :func:`_refuse_public_target`).
 """
 
 from __future__ import annotations
@@ -37,7 +40,7 @@ import stat
 import tarfile
 import zipfile
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email.parser import BytesParser
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -66,6 +69,29 @@ CONFIG_MEDIA_TYPE = "application/vnd.granite-build.catalogue.config.v1+json"
 TREE_MEDIA_TYPE = "application/vnd.granite-build.catalogue.tree.v1.tar+gzip"
 RECORD_MEDIA_TYPE = "application/vnd.granite-build.catalogue.release.v1+json"
 SIGNATURE_MEDIA_TYPE = "application/vnd.granite-build.catalogue.signature.v1"
+APPROVAL_MEDIA_TYPE = "application/vnd.granite-build.catalogue.approval.v1+json"
+INDEX_MEDIA_TYPE = "application/vnd.oci.image.index.v1+json"
+EMPTY_MEDIA_TYPE = "application/vnd.oci.empty.v1+json"
+_EMPTY_CONFIG = b"{}"
+REFERRER_LAYER_LIMIT = 1024 * 1024
+MAX_REFERRERS = 16
+
+# Public indexes and registries.  Publishing commands refuse these hosts and
+# their subdomains, so a test or a demo cannot push a release to them.
+PUBLIC_SERVICES = (
+    "pypi.org",
+    "upload.pypi.org",
+    "test.pypi.org",
+    "files.pythonhosted.org",
+    "docker.io",
+    "registry-1.docker.io",
+    "index.docker.io",
+    "ghcr.io",
+    "quay.io",
+    "gcr.io",
+    "public.ecr.aws",
+    "mcr.microsoft.com",
+)
 
 _LOCAL_HTTP_HOSTS = frozenset({"localhost", "127.0.0.1"})
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
@@ -104,6 +130,45 @@ class _TreeFile:
     size: int
 
 
+@dataclass(frozen=True)
+class HttpAccess:
+    """Credentials and host limits for the HTTP requests of one channel.
+
+    Credentials are sent only to the service a function was given (the index
+    or registry), never to a host a redirect or a link leads to.  A ``Basic``
+    challenge is answered with ``username`` and ``password``.  An OCI
+    ``Bearer`` challenge is answered by fetching a token from the challenge's
+    realm, with basic auth when ``username`` is set, with ``bearer`` when only
+    that is set, and anonymously otherwise.  A non-empty ``bearer`` is also
+    sent with the first request to the service.
+
+    Attributes:
+        username: Basic-auth user name.
+        password: Basic-auth password.
+        bearer: A token sent as ``Authorization: Bearer``.
+        allowed_hosts: When set, every host contacted (the service, redirect
+            targets, wheel download hosts and token realms) must be in it.
+    """
+
+    username: str = ""
+    password: str = field(default="", repr=False)
+    bearer: str = field(default="", repr=False)
+    allowed_hosts: frozenset[str] | None = None
+    # Registry tokens obtained from a Bearer challenge, keyed by service and
+    # scope.  Excluded from comparison, hashing and repr.
+    _tokens: dict[tuple[str, str], str] = field(
+        default_factory=dict, compare=False, hash=False, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        if self.allowed_hosts is not None:
+            object.__setattr__(
+                self,
+                "allowed_hosts",
+                frozenset(host.lower() for host in self.allowed_hosts),
+            )
+
+
 # ---------------------------------------------------------------------------
 # URLs and HTTP
 
@@ -138,6 +203,91 @@ def _validate_url(url: str) -> str:
     )
 
 
+def _url_host(url: str) -> str:
+    """Return the lower-cased host name of ``url``, or ``""``."""
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _refuse_public_target(url: str) -> None:
+    """Refuse a publishing destination on a public index or registry.
+
+    Args:
+        url: The upload URL or registry base URL.
+
+    Raises:
+        DistributionError: If the URL's host is one of
+            :data:`PUBLIC_SERVICES` or a subdomain of one.
+    """
+    if not isinstance(url, str):
+        return
+    host = _url_host(url.strip()).rstrip(".")
+    for service in PUBLIC_SERVICES:
+        if host == service or host.endswith(f".{service}"):
+            raise DistributionError(f"refusing to publish to public service {host}")
+
+
+def _check_host(access: HttpAccess, url: str, what: str) -> None:
+    """Refuse ``url`` when ``access`` limits hosts and its host is not listed."""
+    if access.allowed_hosts is None:
+        return
+    host = _url_host(url)
+    if host not in access.allowed_hosts:
+        raise DistributionError(f"{what} {host or '(none)'} is not allowed")
+
+
+def _service_key(url: str) -> str:
+    """Return ``scheme://host:port`` for ``url``, the key of cached tokens."""
+    parts = urlsplit(url)
+    try:
+        port = parts.port or _default_port(parts.scheme)
+    except ValueError:
+        port = None
+    return f"{parts.scheme}://{(parts.hostname or '').lower()}:{port}"
+
+
+def _basic_authorization(access: HttpAccess) -> str:
+    """Return the ``Authorization`` value for basic auth."""
+    raw = f"{access.username}:{access.password}".encode("utf-8")
+    return f"Basic {base64.b64encode(raw).decode('ascii')}"
+
+
+_CHALLENGE_SCHEME_RE = re.compile(r"\s*([A-Za-z][A-Za-z0-9._~+/-]*)(?:\s+|$)")
+_CHALLENGE_PARAM_RE = re.compile(
+    r'\s*([A-Za-z0-9_.-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,]*))\s*(?:,|$)'
+)
+
+
+def _parse_challenge(header: str) -> tuple[str, dict[str, str]]:
+    """Parse the first challenge of a ``WWW-Authenticate`` header.
+
+    Returns:
+        The lower-cased scheme and its parameters; ``("", {})`` when the
+        header cannot be parsed.
+    """
+    match = _CHALLENGE_SCHEME_RE.match(header or "")
+    if not match:
+        return "", {}
+    scheme = match.group(1).lower()
+    params: dict[str, str] = {}
+    rest = header[match.end() :]
+    position = 0
+    while position < len(rest):
+        param = _CHALLENGE_PARAM_RE.match(rest, position)
+        if not param or param.end() == position:
+            break
+        quoted, bare = param.group(2), param.group(3)
+        if quoted is not None:
+            value = re.sub(r"\\(.)", r"\1", quoted)
+        else:
+            value = bare or ""
+        params[param.group(1).lower()] = value
+        position = param.end()
+    return scheme, params
+
+
 def _no_netrc_auth(request: Any) -> Any:
     """Return ``request`` unchanged, keeping ``requests`` out of ``~/.netrc``.
 
@@ -158,40 +308,25 @@ def _ignore_redirects(*args: Any, **kwargs: Any) -> Any:
     return iter(())
 
 
-def _request(
+def _send(
     method: str,
     url: str,
     *,
-    allowed: Sequence[int] = (200,),
-    follow_redirects: bool = False,
-    **kwargs: Any,
-) -> requests.Response:
-    """Make one HTTP request with a timeout, rejecting redirects by default.
+    origin: str,
+    authorization: str,
+    access: HttpAccess,
+    follow_redirects: bool,
+    headers: dict[str, str],
+    kwargs: dict[str, Any],
+) -> tuple[requests.Response, str]:
+    """Send one request, following redirects when asked.
 
-    Proxies and CA bundles come from the environment.  Every request carries
-    an explicit ``auth`` so ``~/.netrc`` is never consulted.
-
-    Args:
-        method: HTTP method.
-        url: Target URL; validated by :func:`_validate_url`.
-        allowed: HTTP status codes that are not errors for this call.
-        follow_redirects: Follow up to :data:`_MAX_REDIRECTS` redirects, after
-            validating each ``Location`` with :func:`_validate_url`.
-        kwargs: Passed to :meth:`requests.Session.request`.
+    ``authorization`` is sent only while the URL belongs to the same service
+    as ``origin``.
 
     Returns:
-        The final response.
-
-    Raises:
-        DistributionError: On a URL policy violation, a transport error, a
-            refused or invalid redirect, too many redirects, or a status code
-            outside ``allowed``.
+        The final response and the URL it came from.
     """
-    _validate_url(url)
-    kwargs.setdefault("timeout", HTTP_TIMEOUT)
-    kwargs.setdefault("allow_redirects", False)
-    if not kwargs.get("auth"):
-        kwargs["auth"] = _no_netrc_auth
     try:
         with requests.Session() as session:
             # Keep proxy and CA bundle configuration from the environment.
@@ -201,7 +336,10 @@ def _request(
             session.trust_env = True
             session.resolve_redirects = _ignore_redirects  # type: ignore[method-assign]
             for redirect in range(_MAX_REDIRECTS + 1):
-                response = session.request(method, url, **kwargs)
+                hop_headers = dict(headers)
+                if authorization and _same_service(origin, url):
+                    hop_headers["Authorization"] = authorization
+                response = session.request(method, url, headers=hop_headers, **kwargs)
                 if not 300 <= response.status_code < 400:
                     break
                 location = response.headers.get("Location", "")
@@ -225,12 +363,182 @@ def _request(
                         f"{location!r}: {exc}"
                     ) from exc
                 _validate_url(url)
+                _check_host(access, url, "redirect to host")
     except requests.RequestException as exc:
         raise DistributionError(f"{method} {url} failed: {exc}") from exc
+    return response, url
+
+
+def _fetch_token(
+    realm: str,
+    service: str,
+    scope: str,
+    access: HttpAccess,
+) -> str:
+    """Fetch a registry token from a ``Bearer`` challenge's realm.
+
+    Raises:
+        DistributionError: If the realm is not an allowed URL, the token
+            service refuses the request, or the response holds no token.
+    """
+    try:
+        _validate_url(realm)
+    except DistributionError as exc:
+        raise DistributionError(f"invalid token realm: {exc}") from exc
+    _check_host(access, realm, "token realm host")
+    parts = urlsplit(realm)
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    if service:
+        query.append(("service", service))
+    if scope:
+        query.append(("scope", scope))
+    url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+    if access.username:
+        authorization = _basic_authorization(access)
+    elif access.bearer:
+        authorization = f"Bearer {access.bearer}"
+    else:
+        authorization = ""
+    response, _final = _send(
+        "GET",
+        url,
+        origin=url,
+        authorization=authorization,
+        access=access,
+        follow_redirects=False,
+        headers={},
+        kwargs={
+            "timeout": HTTP_TIMEOUT,
+            "allow_redirects": False,
+            "auth": _no_netrc_auth,
+        },
+    )
+    host = _url_host(url)
+    if response.status_code != 200:
+        # The body is not echoed: a token service may reflect credentials.
+        raise DistributionError(
+            f"token request to {host} failed: HTTP {response.status_code}"
+        )
+    try:
+        body = json.loads(response.content)
+    except ValueError as exc:
+        raise DistributionError(f"token response from {host} is not JSON") from exc
+    token = None
+    if isinstance(body, dict):
+        token = body.get("token") or body.get("access_token")
+    if not isinstance(token, str) or not token:
+        raise DistributionError(f"token response from {host} holds no token")
+    return token
+
+
+def _answer_challenge(
+    response: requests.Response,
+    access: HttpAccess,
+    origin: str,
+    scope: str,
+    answered: set[str],
+) -> str:
+    """Return a new ``Authorization`` value for a 401, or ``""`` to give up.
+
+    Each challenge scheme is answered at most once per request.
+    """
+    scheme, params = _parse_challenge(response.headers.get("WWW-Authenticate", ""))
+    if scheme == "bearer" and "bearer" not in answered and params.get("realm"):
+        answered.add("bearer")
+        token_scope = scope or params.get("scope", "")
+        token = _fetch_token(
+            params["realm"], params.get("service", ""), token_scope, access
+        )
+        access._tokens[(_service_key(origin), token_scope)] = token
+        return f"Bearer {token}"
+    if scheme == "basic" and "basic" not in answered and access.username:
+        answered.add("basic")
+        return _basic_authorization(access)
+    return ""
+
+
+def _request(
+    method: str,
+    url: str,
+    *,
+    allowed: Sequence[int] = (200,),
+    follow_redirects: bool = False,
+    access: HttpAccess | None = None,
+    scope: str = "",
+    credential_origin: str = "",
+    preemptive_basic: bool = False,
+    **kwargs: Any,
+) -> requests.Response:
+    """Make one HTTP request with a timeout, rejecting redirects by default.
+
+    Proxies and CA bundles come from the environment.  Every request carries
+    an explicit ``auth`` so ``~/.netrc`` is never consulted; credentials are
+    set as an ``Authorization`` header, and only for the credential origin's
+    service.  A 401 from that service is answered once per challenge scheme
+    (see :class:`HttpAccess`).
+
+    Args:
+        method: HTTP method.
+        url: Target URL; validated by :func:`_validate_url`.
+        allowed: HTTP status codes that are not errors for this call.
+        follow_redirects: Follow up to :data:`_MAX_REDIRECTS` redirects, after
+            validating each ``Location`` with :func:`_validate_url`.
+        access: Credentials and host limits; anonymous when omitted.
+        scope: OCI token scope, e.g. ``repository:acme/eval:pull``.
+        credential_origin: The URL whose service receives credentials;
+            defaults to ``url``.
+        preemptive_basic: Send basic auth with the first request.
+        kwargs: Passed to :meth:`requests.Session.request`.
+
+    Returns:
+        The final response.
+
+    Raises:
+        DistributionError: On a URL policy violation, a host that ``access``
+            does not allow, a transport error, a refused or invalid redirect,
+            too many redirects, or a status code outside ``allowed``.
+    """
+    _validate_url(url)
+    access = access if access is not None else HttpAccess()
+    _check_host(access, url, "host")
+    origin = credential_origin or url
+    kwargs.setdefault("timeout", HTTP_TIMEOUT)
+    kwargs.setdefault("allow_redirects", False)
+    # Credentials travel only as the Authorization header set by _send.
+    kwargs["auth"] = _no_netrc_auth
+    headers = dict(kwargs.pop("headers", None) or {})
+
+    answered: set[str] = set()
+    authorization = ""
+    cached = access._tokens.get((_service_key(origin), scope))
+    if cached:
+        authorization = f"Bearer {cached}"
+    elif access.bearer:
+        authorization = f"Bearer {access.bearer}"
+    elif preemptive_basic and access.username:
+        authorization = _basic_authorization(access)
+        answered.add("basic")
+
+    while True:
+        response, final_url = _send(
+            method,
+            url,
+            origin=origin,
+            authorization=authorization,
+            access=access,
+            follow_redirects=follow_redirects,
+            headers=headers,
+            kwargs=kwargs,
+        )
+        if response.status_code == 401 and _same_service(origin, final_url):
+            authorization = _answer_challenge(response, access, origin, scope, answered)
+            if authorization:
+                continue
+        break
     if response.status_code not in allowed:
         detail = response.text[:500] if response.content else ""
         raise DistributionError(
-            f"{method} {url}: HTTP {response.status_code}: {detail}"
+            f"{method} {final_url}: HTTP {response.status_code}: {detail}"
         )
     return response
 
@@ -757,21 +1065,33 @@ def _wheel_metadata(wheel: Path) -> tuple[str, str]:
 def publish_wheel(
     wheel: Path,
     upload_url: str,
-    username: str,
-    password: str,
+    username: str = "",
+    password: str = "",
+    *,
+    access: HttpAccess | None = None,
 ) -> None:
     """Upload a wheel through the legacy PyPI upload API.
+
+    Basic auth is sent with the upload request, as upload clients do.
 
     Args:
         wheel: The wheel to upload.
         upload_url: The index's upload endpoint.
-        username: Basic-auth user name.
-        password: Basic-auth password.
+        username: Basic-auth user name; overrides ``access.username``.
+        password: Basic-auth password; used with ``username``.
+        access: Credentials and host limits.
 
     Raises:
-        DistributionError: If the URL is not allowed, the wheel is malformed,
-            or the index rejects the upload.
+        DistributionError: If the URL is a public index or not allowed, the
+            wheel is malformed, or the index rejects the upload.
     """
+    _refuse_public_target(upload_url)
+    if username:
+        access = HttpAccess(
+            username=username,
+            password=password,
+            allowed_hosts=access.allowed_hosts if access else None,
+        )
     wheel = Path(wheel)
     name, version = _wheel_metadata(wheel)
     try:
@@ -800,7 +1120,8 @@ def publish_wheel(
                 "application/octet-stream",
             )
         },
-        auth=(username, password),
+        access=access,
+        preemptive_basic=True,
     )
 
 
@@ -834,37 +1155,72 @@ def _wheel_distribution_name(package: str) -> str:
     return _normalise_package_name(package).replace("-", "_")
 
 
+def _normalise_sha256(value: str, what: str) -> str:
+    """Return the lower-case hex of a ``sha256:<hex>`` or bare hex digest."""
+    if not isinstance(value, str):
+        raise DistributionError(f"{what} must be a sha256 hex digest")
+    hex_value = value.lower()
+    if hex_value.startswith("sha256:"):
+        hex_value = hex_value[len("sha256:") :]
+    if not re.fullmatch(r"[0-9a-f]{64}", hex_value):
+        raise DistributionError(f"{what} must be a sha256 hex digest: {value!r}")
+    return hex_value
+
+
+def _fragment_sha256(fragment: str) -> str:
+    """Return the lower-cased ``sha256=`` value of a URL fragment, or ``""``."""
+    for part in fragment.split("&"):
+        if part.startswith("sha256="):
+            return part[len("sha256=") :].lower()
+    return ""
+
+
 def fetch_wheel(
     simple_url: str,
     package: str,
     version: str,
     dest_dir: Path,
+    *,
+    expected_sha256: str = "",
+    access: HttpAccess | None = None,
 ) -> Path:
     """Download a wheel for ``package`` and ``version`` from a simple index.
+
+    Credentials in ``access`` go to the index's own service only; a wheel
+    link or redirect to another host is fetched without them.
 
     Args:
         simple_url: Base URL of the PEP 503 simple index.
         package: The distribution name, e.g. ``gb-catalogue-acme-eval``.
         version: The exact version to fetch.
         dest_dir: Directory to write the downloaded wheel into.
+        expected_sha256: The pinned sha256 of the wheel, ``sha256:<hex>`` or
+            bare hex.  Links whose ``#sha256=`` fragment names another digest
+            are skipped, and the downloaded bytes must match.
+        access: Credentials and host limits.
 
     Returns:
         The path of the downloaded wheel.
 
     Raises:
         DistributionError: If the URL is not allowed, the index has no
-            matching wheel, the download fails, or the ``#sha256=`` fragment
-            does not match the content.
+            matching wheel, the download fails, the ``#sha256=`` fragment
+            does not match the content, or the content does not match
+            ``expected_sha256``.
     """
     if not isinstance(package, str) or not package:
         raise DistributionError("a package name is required")
     if not isinstance(version, str) or not version:
         raise DistributionError("a package version is required")
+    pinned = (
+        _normalise_sha256(expected_sha256, "expected_sha256") if expected_sha256 else ""
+    )
+    access = access if access is not None else HttpAccess()
     normalised = _normalise_package_name(package)
     page_url = f"{simple_url.rstrip('/')}/{quote(normalised)}"
     if not page_url.endswith("/"):
         page_url += "/"
-    response = _request("GET", page_url)
+    response = _request("GET", page_url, access=access)
     parser = _LinkParser()
     try:
         parser.feed(response.text)
@@ -875,32 +1231,45 @@ def fetch_wheel(
         f"{_wheel_distribution_name(package)}-{version}-py3-none-any.whl"
     )
     matches: list[str] = []
+    skipped = 0
     for href in parser.hrefs:
         url = urljoin(page_url, href)
         filename = unquote(urlsplit(url).path.rsplit("/", 1)[-1])
-        if filename == expected_filename:
-            matches.append(url)
+        if filename != expected_filename:
+            continue
+        fragment_hash = _fragment_sha256(urlsplit(url).fragment)
+        if pinned and fragment_hash and fragment_hash != pinned:
+            skipped += 1
+            continue
+        matches.append(url)
     if not matches:
+        if skipped:
+            raise DistributionError(
+                f"no wheel for {package} {version} at {page_url} has the "
+                f"pinned sha256 {pinned}"
+            )
         raise DistributionError(f"no wheel for {package} {version} at {page_url}")
 
     download_url = matches[0]
     parts = urlsplit(download_url)
-    fragment = parts.fragment
     # Fragments are client-side only; do not send them on the request line.
     fetch_url = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
-    downloaded = _request("GET", fetch_url, follow_redirects=True)
-    expected_hash = ""
-    for part in fragment.split("&"):
-        if part.startswith("sha256="):
-            expected_hash = part[len("sha256=") :]
-            break
-    if expected_hash:
-        actual_hash = hashlib.sha256(downloaded.content).hexdigest()
-        if actual_hash != expected_hash.lower():
-            raise DistributionError(
-                f"sha256 mismatch for {download_url}: "
-                f"expected {expected_hash}, got {actual_hash}"
-            )
+    downloaded = _request(
+        "GET",
+        fetch_url,
+        follow_redirects=True,
+        access=access,
+        credential_origin=page_url,
+    )
+    actual_hash = hashlib.sha256(downloaded.content).hexdigest()
+    expected_hash = _fragment_sha256(parts.fragment)
+    if expected_hash and actual_hash != expected_hash:
+        raise DistributionError(
+            f"sha256 mismatch for {download_url}: "
+            f"expected {expected_hash}, got {actual_hash}"
+        )
+    if pinned and actual_hash != pinned:
+        raise DistributionError(f"wheel sha256 is {actual_hash}, pinned {pinned}")
 
     filename = unquote(parts.path.rsplit("/", 1)[-1])
     if not filename or filename in {".", ".."} or "/" in filename or "\\" in filename:
@@ -1011,18 +1380,25 @@ def build_oci_layout(
     record_json: bytes,
     signature: str,
     out_dir: Path,
+    *,
+    tree_only: bool = False,
 ) -> Path:
     """Write an OCI image layout holding a catalogue release.
 
     The manifest has an empty-ish config blob describing the release and three
     layers: the deterministic tree tar+gzip, the signed record bytes, and the
-    base64 signature.
+    base64 signature.  A tree-only artifact has the tree layer alone; its
+    record and signature are published as a release referrer
+    (:func:`push_referrer` with :data:`RECORD_MEDIA_TYPE`).
 
     Args:
         root: The catalogue root directory.
-        record_json: The exact canonical JSON bytes that were signed.
-        signature: The base64 signature over ``record_json``.
+        record_json: The exact canonical JSON bytes that were signed.  A
+            tree-only artifact uses it only for the config blob.
+        signature: The base64 signature over ``record_json``; ignored for a
+            tree-only artifact.
         out_dir: Directory to write the OCI layout into.
+        tree_only: Write the tree layer only.
 
     Returns:
         ``out_dir``.
@@ -1032,11 +1408,12 @@ def build_oci_layout(
     """
     record = _parse_record(record_json)
     config = _config_bytes(record)
-    layers = [
-        (TREE_MEDIA_TYPE, _tree_tar_gz(Path(root))),
-        (RECORD_MEDIA_TYPE, bytes(record_json)),
-        (SIGNATURE_MEDIA_TYPE, _signature_bytes(signature)),
-    ]
+    layers = [(TREE_MEDIA_TYPE, _tree_tar_gz(Path(root)))]
+    if not tree_only:
+        layers += [
+            (RECORD_MEDIA_TYPE, bytes(record_json)),
+            (SIGNATURE_MEDIA_TYPE, _signature_bytes(signature)),
+        ]
     manifest = {
         "schemaVersion": 2,
         "mediaType": MANIFEST_MEDIA_TYPE,
@@ -1059,7 +1436,7 @@ def build_oci_layout(
 
     index = {
         "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "mediaType": INDEX_MEDIA_TYPE,
         "manifests": [
             {
                 "mediaType": MANIFEST_MEDIA_TYPE,
@@ -1159,10 +1536,28 @@ def _manifest_url(base: str, repository: str, reference: str) -> str:
     return f"{base}/v2/{repository}/manifests/{reference}"
 
 
+def _pull_scope(repository: str) -> str:
+    """Return the OCI token scope for reading ``repository``."""
+    return f"repository:{repository}:pull"
+
+
+def _push_scope(repository: str) -> str:
+    """Return the OCI token scope for writing ``repository``."""
+    return f"repository:{repository}:pull,push"
+
+
+def _referrers_tag(digest: str) -> str:
+    """Return the fallback referrers tag of a manifest digest."""
+    return f"sha256-{digest.split(':', 1)[1]}"
+
+
 def _fetch_blob(
     base: str,
     repository: str,
     descriptor: dict[str, Any],
+    *,
+    access: HttpAccess | None = None,
+    scope: str = "",
 ) -> bytes:
     """Download a blob and verify its size and digest."""
     digest = descriptor["digest"]
@@ -1170,6 +1565,8 @@ def _fetch_blob(
         "GET",
         _blob_url(base, repository, digest),
         follow_redirects=True,
+        access=access,
+        scope=scope or _pull_scope(repository),
     )
     data = response.content
     if len(data) != descriptor["size"]:
@@ -1187,14 +1584,19 @@ def _ensure_blob(
     repository: str,
     digest: str,
     data: bytes,
+    *,
+    access: HttpAccess | None = None,
 ) -> None:
     """Upload a blob unless the registry already has it."""
     if _digest(data) != digest:
         raise DistributionError(f"local blob does not match digest {digest}")
+    scope = _push_scope(repository)
     head = _request(
         "HEAD",
         _blob_url(base, repository, digest),
         allowed=(200, 404),
+        access=access,
+        scope=scope,
     )
     if head.status_code == 200:
         return
@@ -1202,6 +1604,8 @@ def _ensure_blob(
         "POST",
         f"{base}/v2/{repository}/blobs/uploads/",
         allowed=(201, 202),
+        access=access,
+        scope=scope,
     )
     location = post.headers.get("Location")
     if post.status_code == 201 and not location:
@@ -1211,6 +1615,8 @@ def _ensure_blob(
             "HEAD",
             _blob_url(base, repository, digest),
             allowed=(200, 404),
+            access=access,
+            scope=scope,
         )
         if head.status_code != 200:
             raise DistributionError(
@@ -1227,6 +1633,9 @@ def _ensure_blob(
         allowed=(200, 201, 204),
         data=data,
         headers={"Content-Type": "application/octet-stream"},
+        access=access,
+        scope=scope,
+        credential_origin=base,
     )
 
 
@@ -1234,6 +1643,9 @@ def _get_manifest(
     base: str,
     repository: str,
     reference: str,
+    *,
+    access: HttpAccess | None = None,
+    scope: str = "",
 ) -> tuple[bytes, dict[str, Any], str]:
     """Fetch a manifest and verify it when ``reference`` is a digest."""
     reference_path = _reference_path(reference)
@@ -1241,6 +1653,8 @@ def _get_manifest(
         "GET",
         _manifest_url(base, repository, reference_path),
         headers={"Accept": MANIFEST_MEDIA_TYPE},
+        access=access,
+        scope=scope or _pull_scope(repository),
     )
     data = response.content
     if _DIGEST_RE.fullmatch(reference) and _digest(data) != reference:
@@ -1256,20 +1670,39 @@ def _get_manifest(
     return data, manifest, media_type
 
 
+def _put_manifest_reference(
+    base: str,
+    repository: str,
+    reference: str,
+    manifest_bytes: bytes,
+    media_type: str,
+    *,
+    access: HttpAccess | None = None,
+) -> requests.Response:
+    """Put manifest bytes under a tag or digest and return the response."""
+    return _request(
+        "PUT",
+        _manifest_url(base, repository, _reference_path(reference)),
+        allowed=(200, 201, 204),
+        data=manifest_bytes,
+        headers={"Content-Type": media_type},
+        access=access,
+        scope=_push_scope(repository),
+    )
+
+
 def _put_manifest(
     base: str,
     repository: str,
     tag: str,
     manifest_bytes: bytes,
     media_type: str,
+    *,
+    access: HttpAccess | None = None,
 ) -> str:
     """Put manifest bytes under ``tag`` and return the manifest digest."""
-    _request(
-        "PUT",
-        _manifest_url(base, repository, _tag_path(tag)),
-        allowed=(200, 201, 204),
-        data=manifest_bytes,
-        headers={"Content-Type": media_type},
+    _put_manifest_reference(
+        base, repository, _tag_path(tag), manifest_bytes, media_type, access=access
     )
     return _digest(manifest_bytes)
 
@@ -1279,6 +1712,8 @@ def push_oci(
     registry: str,
     repository: str,
     tag: str,
+    *,
+    access: HttpAccess | None = None,
 ) -> str:
     """Push an OCI layout to a registry using the distribution API.
 
@@ -1287,14 +1722,17 @@ def push_oci(
         registry: Registry base URL.
         repository: Repository path, e.g. ``acme/catalogue``.
         tag: Tag to create or update.
+        access: Credentials and host limits.
 
     Returns:
         The manifest digest, ``sha256:<hex>``.
 
     Raises:
-        DistributionError: If the layout is invalid, the URL is not allowed,
-            or the registry rejects an upload.
+        DistributionError: If the layout is invalid, the registry is public
+            or not allowed, or the registry rejects an upload.
     """
+    _refuse_public_target(registry)
+    access = access if access is not None else HttpAccess()
     base = _registry_base(registry)
     repository_path = _repository_path(repository)
     manifest_bytes, manifest = _read_layout_manifest(Path(layout))
@@ -1305,9 +1743,11 @@ def push_oci(
             raise DistributionError(
                 f"blob {descriptor['digest']}: size does not match the manifest"
             )
-        _ensure_blob(base, repository_path, descriptor["digest"], data)
+        _ensure_blob(base, repository_path, descriptor["digest"], data, access=access)
     media_type = manifest.get("mediaType") or MANIFEST_MEDIA_TYPE
-    return _put_manifest(base, repository_path, tag, manifest_bytes, media_type)
+    return _put_manifest(
+        base, repository_path, tag, manifest_bytes, media_type, access=access
+    )
 
 
 def _extract_tree_tar(data: bytes, dest: Path) -> None:
@@ -1389,17 +1829,23 @@ def pull_oci(
     repository: str,
     reference: str,
     dest: Path,
+    *,
+    access: HttpAccess | None = None,
 ) -> ReleaseBundle:
     """Pull a catalogue artifact and unpack it.
 
     Every blob's size and sha256 are checked against its manifest descriptor
-    before the tree is extracted.
+    before the tree is extracted.  A tree-only artifact (config plus one
+    :data:`TREE_MEDIA_TYPE` layer) gives a bundle whose ``record_json`` is
+    ``b""`` and whose ``signature`` is ``""``; its record comes from a release
+    referrer (:func:`list_referrers`).
 
     Args:
         registry: Registry base URL.
         repository: Repository path.
         reference: Tag or ``sha256:<hex>`` manifest digest.
         dest: Directory to extract into; the tree goes in ``dest/tree``.
+        access: Credentials and host limits.
 
     Returns:
         The extracted tree, signed record bytes and signature.
@@ -1408,18 +1854,20 @@ def pull_oci(
         DistributionError: If the URL is not allowed, a blob does not match
             its descriptor, or the artifact is not a catalogue release.
     """
+    access = access if access is not None else HttpAccess()
     base = _registry_base(registry)
     repository_path = _repository_path(repository)
     _manifest_bytes, manifest, _media_type = _get_manifest(
-        base, repository_path, reference
+        base, repository_path, reference, access=access
     )
     descriptors = _manifest_descriptors(manifest)
     layers = manifest["layers"]
-    expected = [TREE_MEDIA_TYPE, RECORD_MEDIA_TYPE, SIGNATURE_MEDIA_TYPE]
+    full = [TREE_MEDIA_TYPE, RECORD_MEDIA_TYPE, SIGNATURE_MEDIA_TYPE]
+    expected = full if len(layers) != 1 else [TREE_MEDIA_TYPE]
     if len(layers) != len(expected):
         raise DistributionError(
-            f"catalogue artifact must have {len(expected)} layers, "
-            f"found {len(layers)}"
+            f"catalogue artifact must have {len(full)} layers, or 1 for a "
+            f"tree-only artifact, found {len(layers)}"
         )
     for index, (descriptor, media_type) in enumerate(zip(layers, expected)):
         if descriptor.get("mediaType") != media_type:
@@ -1430,19 +1878,55 @@ def pull_oci(
 
     # The config is part of the artifact's identity; verify it even though
     # the record carries the same information.
-    _fetch_blob(base, repository_path, descriptors[0])
-    tree_data = _fetch_blob(base, repository_path, descriptors[1])
-    record_json = _fetch_blob(base, repository_path, descriptors[2])
-    signature_data = _fetch_blob(base, repository_path, descriptors[3])
-    try:
-        signature = signature_data.decode("utf-8").strip()
-    except UnicodeDecodeError as exc:
-        raise DistributionError(f"signature layer is not UTF-8 text: {exc}") from exc
+    _fetch_blob(base, repository_path, descriptors[0], access=access)
+    tree_data = _fetch_blob(base, repository_path, descriptors[1], access=access)
+    record_json = b""
+    signature = ""
+    if len(layers) == len(full):
+        record_json = _fetch_blob(base, repository_path, descriptors[2], access=access)
+        signature_data = _fetch_blob(
+            base, repository_path, descriptors[3], access=access
+        )
+        try:
+            signature = signature_data.decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            raise DistributionError(
+                f"signature layer is not UTF-8 text: {exc}"
+            ) from exc
 
     dest = Path(dest)
     tree = dest / "tree"
     _extract_tree_tar(tree_data, tree)
     return ReleaseBundle(tree=tree, record_json=record_json, signature=signature)
+
+
+def _copy_manifest(
+    src_base: str,
+    src_repository: str,
+    reference: str,
+    dst_base: str,
+    dst_repository: str,
+    *,
+    src_access: HttpAccess,
+    dst_access: HttpAccess,
+) -> tuple[bytes, dict[str, Any], str]:
+    """Copy a manifest's blobs to the destination and return the manifest."""
+    manifest_bytes, manifest, media_type = _get_manifest(
+        src_base, src_repository, reference, access=src_access
+    )
+    descriptors = _manifest_descriptors(manifest)
+    blobs = [
+        (
+            descriptor,
+            _fetch_blob(src_base, src_repository, descriptor, access=src_access),
+        )
+        for descriptor in descriptors
+    ]
+    for descriptor, data in blobs:
+        _ensure_blob(
+            dst_base, dst_repository, descriptor["digest"], data, access=dst_access
+        )
+    return manifest_bytes, manifest, media_type
 
 
 def copy_oci(
@@ -1452,6 +1936,10 @@ def copy_oci(
     dst_registry: str,
     dst_repo: str,
     tag: str,
+    *,
+    referrers: bool = False,
+    access: HttpAccess | None = None,
+    dst_access: HttpAccess | None = None,
 ) -> str:
     """Copy an artifact between registries without changing its bytes.
 
@@ -1466,27 +1954,394 @@ def copy_oci(
         dst_registry: Destination registry base URL.
         dst_repo: Destination repository path.
         tag: Destination tag.
+        referrers: Also copy the artifact's release and approval referrers
+            (at most :data:`MAX_REFERRERS` of each), keeping their digests.
+        access: Credentials and host limits for the source; also used for
+            the destination when ``dst_access`` is omitted.
+        dst_access: Credentials and host limits for the destination.
 
     Returns:
         The unchanged manifest digest.
 
     Raises:
-        DistributionError: If a URL is not allowed, a blob does not verify, or
-            an upload fails.
+        DistributionError: If the destination is public, a URL is not
+            allowed, a blob does not verify, or an upload fails.
     """
+    _refuse_public_target(dst_registry)
+    src_access = access if access is not None else HttpAccess()
+    dst_access = dst_access if dst_access is not None else src_access
     src_base = _registry_base(src_registry)
     src_repository = _repository_path(src_repo)
     dst_base = _registry_base(dst_registry)
     dst_repository = _repository_path(dst_repo)
 
-    manifest_bytes, manifest, media_type = _get_manifest(
-        src_base, src_repository, reference
+    manifest_bytes, _manifest, media_type = _copy_manifest(
+        src_base,
+        src_repository,
+        reference,
+        dst_base,
+        dst_repository,
+        src_access=src_access,
+        dst_access=dst_access,
     )
-    descriptors = _manifest_descriptors(manifest)
-    blobs = [
-        (descriptor, _fetch_blob(src_base, src_repository, descriptor))
-        for descriptor in descriptors
-    ]
-    for descriptor, data in blobs:
-        _ensure_blob(dst_base, dst_repository, descriptor["digest"], data)
-    return _put_manifest(dst_base, dst_repository, tag, manifest_bytes, media_type)
+    digest = _put_manifest(
+        dst_base, dst_repository, tag, manifest_bytes, media_type, access=dst_access
+    )
+    if not referrers:
+        return digest
+    for artifact_type in (RECORD_MEDIA_TYPE, APPROVAL_MEDIA_TYPE):
+        for descriptor in _list_referrers(
+            src_base, src_repository, digest, artifact_type, access=src_access
+        ):
+            referrer_bytes, _referrer, referrer_media_type = _copy_manifest(
+                src_base,
+                src_repository,
+                descriptor["digest"],
+                dst_base,
+                dst_repository,
+                src_access=src_access,
+                dst_access=dst_access,
+            )
+            response = _put_manifest_reference(
+                dst_base,
+                dst_repository,
+                descriptor["digest"],
+                referrer_bytes,
+                referrer_media_type,
+                access=dst_access,
+            )
+            if not response.headers.get("OCI-Subject"):
+                _add_to_referrers_tag(
+                    dst_base,
+                    dst_repository,
+                    digest,
+                    _referrer_descriptor(
+                        referrer_bytes, referrer_media_type, artifact_type
+                    ),
+                    access=dst_access,
+                )
+    return digest
+
+
+# ---------------------------------------------------------------------------
+# Referrers (OCI 1.1)
+
+
+def _referrer_descriptor(
+    manifest_bytes: bytes, media_type: str, artifact_type: str
+) -> dict[str, Any]:
+    """Return the index descriptor of a referrer manifest."""
+    return {
+        "mediaType": media_type,
+        "digest": _digest(manifest_bytes),
+        "size": len(manifest_bytes),
+        "artifactType": artifact_type,
+    }
+
+
+def _parse_index(data: bytes, where: str) -> list[Any]:
+    """Return the ``manifests`` list of an OCI image index."""
+    try:
+        index = json.loads(data)
+    except ValueError as exc:
+        raise DistributionError(f"{where} is not valid JSON: {exc}") from exc
+    manifests = index.get("manifests") if isinstance(index, dict) else None
+    if not isinstance(manifests, list):
+        raise DistributionError(f"{where} has no manifests list")
+    return manifests
+
+
+def _list_referrers(
+    base: str,
+    repository: str,
+    digest: str,
+    artifact_type: str,
+    *,
+    access: HttpAccess,
+) -> list[dict[str, Any]]:
+    """List referrer descriptors of ``digest`` with ``artifact_type``."""
+    if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+        raise DistributionError(f"invalid sha256 digest {digest!r}")
+    if not isinstance(artifact_type, str) or not artifact_type:
+        raise DistributionError("an artifact type is required")
+    scope = _pull_scope(repository)
+    query = urlencode({"artifactType": artifact_type})
+    response = _request(
+        "GET",
+        f"{base}/v2/{repository}/referrers/{digest}?{query}",
+        allowed=(200, 404),
+        headers={"Accept": INDEX_MEDIA_TYPE},
+        access=access,
+        scope=scope,
+    )
+    where = f"referrers of {digest}"
+    if response.status_code == 404:
+        # No referrers API: read the fallback tag schema instead.
+        response = _request(
+            "GET",
+            _manifest_url(base, repository, _referrers_tag(digest)),
+            allowed=(200, 404),
+            headers={"Accept": INDEX_MEDIA_TYPE},
+            access=access,
+            scope=scope,
+        )
+        if response.status_code == 404:
+            return []
+        where = f"referrers tag {_referrers_tag(digest)}"
+    found: list[dict[str, Any]] = []
+    for entry in _parse_index(response.content, where):
+        if not isinstance(entry, dict) or entry.get("artifactType") != artifact_type:
+            continue
+        if entry.get("mediaType") != MANIFEST_MEDIA_TYPE:
+            continue
+        try:
+            _check_descriptor(entry, where)
+        except DistributionError:
+            continue
+        found.append(entry)
+        if len(found) == MAX_REFERRERS:
+            break
+    return found
+
+
+def list_referrers(
+    registry: str,
+    repository: str,
+    digest: str,
+    artifact_type: str,
+    access: HttpAccess | None = None,
+) -> list[dict[str, Any]]:
+    """List the referrers of a manifest that have ``artifact_type``.
+
+    Uses the OCI 1.1 referrers API and falls back to the ``sha256-<hex>``
+    index tag when the registry answers 404.  Only image-manifest descriptors
+    with a valid digest and size are kept, at most :data:`MAX_REFERRERS`.
+
+    Args:
+        registry: Registry base URL.
+        repository: Repository path.
+        digest: The subject manifest digest, ``sha256:<hex>``.
+        artifact_type: e.g. :data:`RECORD_MEDIA_TYPE` or
+            :data:`APPROVAL_MEDIA_TYPE`.
+        access: Credentials and host limits.
+
+    Returns:
+        The matching descriptors, in the registry's order.
+
+    Raises:
+        DistributionError: If the URL is not allowed, the digest is invalid,
+            or the registry's answer is not an image index.
+    """
+    return _list_referrers(
+        _registry_base(registry),
+        _repository_path(repository),
+        digest,
+        artifact_type,
+        access=access if access is not None else HttpAccess(),
+    )
+
+
+def pull_referrer(
+    registry: str,
+    repository: str,
+    digest: str,
+    artifact_type: str = "",
+    access: HttpAccess | None = None,
+) -> tuple[bytes, str]:
+    """Pull a referrer's payload and signature.
+
+    The referrer manifest has two layers, ``[payload, signature]``; each is
+    checked against its descriptor and limited to
+    :data:`REFERRER_LAYER_LIMIT` bytes.
+
+    Args:
+        registry: Registry base URL.
+        repository: Repository path.
+        digest: The referrer manifest digest.
+        artifact_type: When set, the manifest's ``artifactType`` must match.
+        access: Credentials and host limits.
+
+    Returns:
+        The payload bytes and the base64 signature.
+
+    Raises:
+        DistributionError: If the manifest or a layer does not verify, is too
+            large, or does not have the referrer shape.
+    """
+    access = access if access is not None else HttpAccess()
+    base = _registry_base(registry)
+    repository_path = _repository_path(repository)
+    if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+        raise DistributionError(f"invalid sha256 digest {digest!r}")
+    manifest_bytes, manifest, _media_type = _get_manifest(
+        base, repository_path, digest, access=access
+    )
+    if len(manifest_bytes) > REFERRER_LAYER_LIMIT:
+        raise DistributionError(f"referrer {digest}: manifest is larger than 1 MiB")
+    if artifact_type and manifest.get("artifactType") != artifact_type:
+        raise DistributionError(
+            f"referrer {digest}: artifactType is "
+            f"{manifest.get('artifactType')!r}, expected {artifact_type!r}"
+        )
+    layers = manifest["layers"]
+    if len(layers) != 2:
+        raise DistributionError(
+            f"referrer {digest} must have 2 layers, found {len(layers)}"
+        )
+    if layers[1].get("mediaType") != SIGNATURE_MEDIA_TYPE:
+        raise DistributionError(
+            f"referrer {digest} layer 1: expected {SIGNATURE_MEDIA_TYPE!r}, "
+            f"found {layers[1].get('mediaType')!r}"
+        )
+    for index, descriptor in enumerate(layers):
+        if descriptor["size"] > REFERRER_LAYER_LIMIT:
+            raise DistributionError(
+                f"referrer {digest} layer {index} is larger than 1 MiB"
+            )
+    payload = _fetch_blob(base, repository_path, layers[0], access=access)
+    signature_data = _fetch_blob(base, repository_path, layers[1], access=access)
+    try:
+        signature = signature_data.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise DistributionError(f"signature layer is not UTF-8 text: {exc}") from exc
+    return payload, signature
+
+
+def _add_to_referrers_tag(
+    base: str,
+    repository: str,
+    subject_digest: str,
+    descriptor: dict[str, Any],
+    *,
+    access: HttpAccess,
+) -> None:
+    """Add ``descriptor`` to the subject's ``sha256-<hex>`` index tag."""
+    tag = _referrers_tag(subject_digest)
+    response = _request(
+        "GET",
+        _manifest_url(base, repository, tag),
+        allowed=(200, 404),
+        headers={"Accept": INDEX_MEDIA_TYPE},
+        access=access,
+        scope=_push_scope(repository),
+    )
+    manifests: list[Any] = []
+    if response.status_code == 200:
+        manifests = _parse_index(response.content, f"referrers tag {tag}")
+    if any(
+        isinstance(entry, dict) and entry.get("digest") == descriptor["digest"]
+        for entry in manifests
+    ):
+        return
+    index = {
+        "schemaVersion": 2,
+        "mediaType": INDEX_MEDIA_TYPE,
+        "manifests": [*manifests, descriptor],
+    }
+    _put_manifest_reference(
+        base,
+        repository,
+        tag,
+        _canonical_json(index),
+        INDEX_MEDIA_TYPE,
+        access=access,
+    )
+
+
+def push_referrer(
+    registry: str,
+    repository: str,
+    subject_digest: str,
+    artifact_type: str,
+    payload: bytes,
+    payload_media_type: str,
+    signature: str,
+    access: HttpAccess | None = None,
+) -> str:
+    """Push a signed payload as a referrer of ``subject_digest``.
+
+    The referrer manifest has ``artifactType``, the empty config, the layers
+    ``[payload, signature]`` and a ``subject`` naming the manifest.  When the
+    registry does not report ``OCI-Subject`` (no referrers API), the
+    ``sha256-<hex>`` index tag of the subject is updated too.
+
+    Args:
+        registry: Registry base URL.
+        repository: Repository path; the subject must be in it.
+        subject_digest: The subject manifest digest.
+        artifact_type: e.g. :data:`RECORD_MEDIA_TYPE` for a release record or
+            :data:`APPROVAL_MEDIA_TYPE` for an approval.
+        payload: The signed bytes.
+        payload_media_type: The payload layer's media type.
+        signature: The base64 signature over ``payload``.
+        access: Credentials and host limits.
+
+    Returns:
+        The referrer manifest digest.
+
+    Raises:
+        DistributionError: If the registry is public or not allowed, the
+            subject is missing, a layer is larger than 1 MiB, or an upload
+            fails.
+    """
+    _refuse_public_target(registry)
+    access = access if access is not None else HttpAccess()
+    base = _registry_base(registry)
+    repository_path = _repository_path(repository)
+    if not isinstance(subject_digest, str) or not _DIGEST_RE.fullmatch(subject_digest):
+        raise DistributionError(f"invalid sha256 digest {subject_digest!r}")
+    for name, value in (
+        ("artifact type", artifact_type),
+        ("payload media type", payload_media_type),
+    ):
+        if not isinstance(value, str) or not value:
+            raise DistributionError(f"a {name} is required")
+    payload = bytes(payload)
+    signature_data = _signature_bytes(signature)
+    for name, data in (("payload", payload), ("signature", signature_data)):
+        if len(data) > REFERRER_LAYER_LIMIT:
+            raise DistributionError(f"referrer {name} is larger than 1 MiB")
+
+    subject_bytes, _subject, subject_media_type = _get_manifest(
+        base,
+        repository_path,
+        subject_digest,
+        access=access,
+        scope=_push_scope(repository_path),
+    )
+    manifest = {
+        "schemaVersion": 2,
+        "mediaType": MANIFEST_MEDIA_TYPE,
+        "artifactType": artifact_type,
+        "config": _descriptor(EMPTY_MEDIA_TYPE, _EMPTY_CONFIG),
+        "layers": [
+            _descriptor(payload_media_type, payload),
+            _descriptor(SIGNATURE_MEDIA_TYPE, signature_data),
+        ],
+        "subject": {
+            "mediaType": subject_media_type,
+            "digest": subject_digest,
+            "size": len(subject_bytes),
+        },
+    }
+    manifest_bytes = _canonical_json(manifest)
+    for data in (_EMPTY_CONFIG, payload, signature_data):
+        _ensure_blob(base, repository_path, _digest(data), data, access=access)
+    digest = _digest(manifest_bytes)
+    response = _put_manifest_reference(
+        base,
+        repository_path,
+        digest,
+        manifest_bytes,
+        MANIFEST_MEDIA_TYPE,
+        access=access,
+    )
+    if not response.headers.get("OCI-Subject"):
+        _add_to_referrers_tag(
+            base,
+            repository_path,
+            subject_digest,
+            _referrer_descriptor(manifest_bytes, MANIFEST_MEDIA_TYPE, artifact_type),
+            access=access,
+        )
+    return digest
