@@ -42,11 +42,13 @@ class CatalogueHit:
             hash and signer (``unreleased`` for a live catalogue or a
             development pin), whether the catalogue is ``public`` or
             ``private``, the verification outcome (``verified``, ``failed``
-            or ``off``) and the record source used, plus
-            ``verification_errors`` when verification failed under ``warn``.
-            A development pin records an empty version and the commit it was
-            served at; a branch pin adds ``branch``; a ``--with-step``
-            override adds ``override: true``.
+            or ``off``) and the record source used, for a released catalogue
+            the approval outcome (``approved``, ``missing``, ``failed`` or
+            ``not-required``), approver and approval source, plus
+            ``verification_errors`` when verification or the approval failed
+            under ``warn``.  A development pin records an empty version and
+            the commit it was served at; a branch pin adds ``branch``; a
+            ``--with-step`` override adds ``override: true``.
         """
         entry = self.catalogue.entry
         unreleased = self.catalogue.unreleased
@@ -64,6 +66,9 @@ class CatalogueHit:
         }
         if not unreleased:
             record["verification"] = self.catalogue.verification
+            record["approval"] = self.catalogue.approval
+            record["approver"] = self.catalogue.approver
+            record["approval_source"] = self.catalogue.approval_source
         if entry.branch:
             record["branch"] = entry.branch
         if self.override:
@@ -99,7 +104,10 @@ class CataloguePool:
         self.entries = list(entries)
         self.resolver = resolver
         self.overrides: Dict[str, CatalogueEntry] = dict(overrides or {})
-        self._opened: Dict[CatalogueEntry, OpenCatalogue] = {}
+        # Space pins by name; override entries by the entry itself, since
+        # two builds on one thread may override a step with different uris.
+        self._opened: Dict[str, OpenCatalogue] = {}
+        self._opened_overrides: Dict[CatalogueEntry, OpenCatalogue] = {}
 
     def with_overrides(self, overrides: Dict[str, CatalogueEntry]) -> "CataloguePool":
         """A pool over the same pins and resolver, with ``overrides`` added.
@@ -111,6 +119,7 @@ class CataloguePool:
             self.entries, self.resolver, {**self.overrides, **overrides}
         )
         pool._opened = self._opened
+        pool._opened_overrides = self._opened_overrides
         return pool
 
     def without_overrides(self) -> "CataloguePool":
@@ -130,22 +139,31 @@ class CataloguePool:
         for entry in self.entries:
             self._open(entry)
         for entry in self.overrides.values():
-            self._open(entry)
+            self._open_override(entry)
 
     def _open(self, entry: CatalogueEntry) -> OpenCatalogue:
-        cached = self._opened.get(entry)
+        cached = self._opened.get(entry.name)
         if cached is not None:
             return cached
         opened = self.resolver.open(entry)
         # A live catalogue is read again at every resolution.
         if not opened.live:
-            self._opened[entry] = opened
+            self._opened[entry.name] = opened
+        return opened
+
+    def _open_override(self, entry: CatalogueEntry) -> OpenCatalogue:
+        cached = self._opened_overrides.get(entry)
+        if cached is not None:
+            return cached
+        opened = self.resolver.open(entry)
+        if not opened.live:
+            self._opened_overrides[entry] = opened
         return opened
 
     def _lookup_override(
         self, entry: CatalogueEntry, name: str, major: Optional[int]
     ) -> CatalogueHit:
-        opened = self._open(entry)
+        opened = self._open_override(entry)
         step = opened.find_step(name, major)
         if step is None:
             majors = opened.majors(name)

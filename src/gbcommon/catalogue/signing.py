@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -124,6 +125,22 @@ def _load_public_key(public_key_pem: bytes) -> ec.EllipticCurvePublicKey:
     ):
         raise SignatureError("public key must be an ECDSA P-256 key")
     return public_key
+
+
+def public_key_fingerprint(public_key_pem: bytes) -> str:
+    """The hex sha256 of a PEM public key's SubjectPublicKeyInfo DER encoding.
+
+    Two PEM files of the same key (different line wrapping, say) have the
+    same fingerprint.
+
+    Raises:
+        SignatureError: If the PEM is malformed or the key is not ECDSA P-256.
+    """
+    der = _load_public_key(public_key_pem).public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return hashlib.sha256(der).hexdigest()
 
 
 def sign_blob(blob: bytes, private_key_pem: bytes) -> str:

@@ -41,6 +41,8 @@ Nothing deployment-specific is built into the code: a shared server sets its own
 | `catalogue_trusted_signers` | (YAML only) | none | List of `{name, public_key_file, catalogues}`: signers whose release signatures are trusted. `catalogues` lists the catalogue URIs the signer may sign; empty means any. |
 | `catalogue_record_sources` | (YAML only) | none | List of `{uri, sources}`: where the release record of the catalogue at `uri` is read from. See below. |
 | `catalogue_policy` | `GBSERVER_CATALOGUE_POLICY` | `fail` | `fail`; `warn` to log and record a verification failure in lineage and continue; `off` to fetch the pinned commit and verify nothing. |
+| `catalogue_require_approval` | `GBSERVER_CATALOGUE_REQUIRE_APPROVAL` | `false` | Serve a released catalogue only with a verified approval of its release. Needs `catalogue_approvers` and a policy other than `off`; `file://` catalogues are refused. See below. |
+| `catalogue_approvers` | (YAML only) | none | List of `{name, public_key_file, catalogues}`: approvers whose approval signatures are trusted, the same shape as `catalogue_trusted_signers`. |
 | `development_server` | `GBSERVER_DEVELOPMENT_SERVER` | `false` | Accept unsigned `file://` catalogues, branch pins and `--with-step` overrides. See [Development catalogue pins](#development-catalogue-pins). |
 | `build_update` / `build_events` | `GBSERVER_BUILD_UPDATE` / `GBSERVER_BUILD_EVENTS` | `true` / `true` | Capabilities advertised to clients. |
 | `public_space_lh_subnamespace` | (YAML only) | `public` | Lakehouse namespace of the public space (removed with Lakehouse). |
@@ -66,6 +68,40 @@ catalogue_record_sources:
         repository: acme/eval-steps
       - kind: git
         uri: git+https://github.com/acme/eval-steps-releases
+```
+
+With `catalogue_require_approval: true`, a release that verifies is served only if a second party
+approved it. An approval (`gb-approval/v1`) is canonical JSON naming the release record's
+`catalogue`, `version` and `commit`, the sha256 of the exact signed record bytes, and
+`approved_by`; `gb catalogue approve --record R --signature S --key K --approver NAME --out DIR`
+writes one to `DIR/<catalogue>/<version>.json` with its signature in `.sig`. Approvals are read from
+the `approval_sources` of the catalogue's `catalogue_record_sources` entry, tried in order; a `git`
+approval source reads `<path>/<catalogue>/<version>.json` and `.sig` at the tip of its default
+branch, where `<catalogue>` is the name in the release record. The first approval that verifies is
+used: it must be signed by one of `catalogue_approvers` (an approver with a `catalogues` list only
+for those URIs), match the release record, and be signed with a key other than the one that
+verified the release. Every approval source's host must be in `catalogue_allowed_hosts`. Under
+`fail` an unapproved release fails the build; under `warn` the failure is logged, recorded in
+lineage's `verification_errors` with the prefix `approval: `, and the build continues. Lineage
+records `approval` (`approved`, `missing`, `failed` or `not-required`), `approver` (the name of the
+approver whose key verified) and `approval_source`. A verified approval is kept with the
+verification result; a missing or failing one is looked up again at the next resolution. Changing
+the approvers, approval sources or `catalogue_require_approval` verifies again.
+
+```yaml
+catalogue_require_approval: true
+catalogue_approvers:
+  - name: org-security
+    public_key_file: /etc/gbserver/keys/org-security.pub
+catalogue_record_sources:
+  - uri: git+https://github.com/acme/eval-steps
+    sources:
+      - kind: git
+        uri: git+https://github.com/acme/eval-steps-releases
+    approval_sources:
+      - kind: git
+        uri: git+https://git.example.com/security/approvals
+        path: approvals
 ```
 
 A catalogue is **public** unless its `space.yaml` entry names a `credential`: the server fetches it

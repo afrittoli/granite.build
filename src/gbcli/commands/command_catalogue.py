@@ -3,8 +3,9 @@
 """Offline ``gb catalogue`` commands.
 
 These run without a gbserver: they are what a catalogue's CI (``check``,
-``diff``) and its release job (``keygen``, ``release``, ``verify``,
-``package``, ``publish-pypi``, ``push-oci``, ``mirror``, ``fetch``) run.  The
+``diff``), its release job (``keygen``, ``release``, ``verify``,
+``package``, ``publish-pypi``, ``push-oci``, ``mirror``, ``fetch``) and a
+security team approving a release (``approve``) run.  The
 gbcommon.catalogue imports are deliberately inside the command functions so
 they never add to ``gb``'s startup cost.
 """
@@ -535,6 +536,87 @@ def release(root, commit, key, out, force):
     click.echo(f"{len(record.steps)} steps")
     for step in record.steps:
         click.echo(f"{step.name}@{step.major} {step.content_hash}")
+
+
+@cli.command()
+@click.option(
+    "--record",
+    "record_file",
+    required=True,
+    type=click.Path(dir_okay=False),
+    help="The exact signed release record JSON to approve.",
+)
+@click.option(
+    "--signature",
+    "signature_file",
+    required=True,
+    type=click.Path(dir_okay=False),
+    help="The release record's signature; refused if --key signed it.",
+)
+@click.option(
+    "--key",
+    required=True,
+    type=click.Path(dir_okay=False),
+    help="The approver's PEM private key.",
+)
+@click.option(
+    "--approver",
+    required=True,
+    help="Who approves, written as approved_by (informational).",
+)
+@click.option(
+    "--out",
+    required=True,
+    type=click.Path(file_okay=False),
+    help="Directory to write <catalogue>/<version>.json and .sig into.",
+)
+def approve(record_file, signature_file, key, approver, out):
+    """Sign an approval of a release record.
+
+    Checks no trust: the release signature is read only to refuse an approval
+    signed with the key that signed the release.
+    """
+    from cryptography.hazmat.primitives import serialization
+
+    from gbcommon.catalogue.approval import ApprovalError, build_approval
+    from gbcommon.catalogue.signing import SignatureError, sign_blob, verify_blob
+
+    try:
+        record_json = Path(record_file).read_bytes()
+        release_signature = Path(signature_file).read_text(encoding="utf-8")
+        private_pem = Path(key).read_bytes()
+    except (OSError, UnicodeDecodeError) as exc:
+        _fail(f"cannot read input: {exc}")
+    try:
+        approval = build_approval(record_json, approver)
+    except ApprovalError as exc:
+        _fail(str(exc))
+    try:
+        private_key = serialization.load_pem_private_key(private_pem, password=None)
+        public_pem = private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    except (TypeError, ValueError) as exc:
+        _fail(f"cannot load private key: {exc}")
+    try:
+        verify_blob(record_json, release_signature.strip(), public_pem)
+    except SignatureError:
+        pass
+    else:
+        _fail("--key signed the release; an approval needs a second key")
+    data = approval.to_canonical_json()
+    try:
+        signature = sign_blob(data, private_pem)
+    except SignatureError as exc:
+        _fail(str(exc))
+    approval_path = Path(out) / approval.catalogue / f"{approval.version}.json"
+    signature_path = approval_path.with_suffix(".sig")
+    approval_path.parent.mkdir(parents=True, exist_ok=True)
+    approval_path.write_bytes(data)
+    signature_path.write_text(signature + "\n", encoding="ascii")
+    click.echo(str(approval_path))
+    click.echo(str(signature_path))
 
 
 @cli.command()
