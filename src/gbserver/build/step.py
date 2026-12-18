@@ -69,13 +69,23 @@ class Step(Entity):
         stepasset_dir = th_stepcache_dir / self.urihash()
         self.stepasset.sync(dest=stepasset_dir, force=force_fetch)
         files = find_files_shallowest_first(stepasset_dir, STEP_FILE_NAME)
-        if not files:
-            # A catalogue implementation may hold only a step-template.yaml;
-            # its step.yaml is rendered into the synced copy (never into the
-            # catalogue tree, whose content hash is what a release verifies).
+        # A catalogue implementation may hold only a step-template.yaml; its
+        # step.yaml is rendered into the synced copy (never into the catalogue
+        # tree, whose content hash is what a release verifies). It is rendered
+        # on every sync: the cache dir is keyed by the step URI, which stays
+        # the same when the space moves to another release.
+        if SpaceURI.catalogue_step_template(URI.get_uristr(stepuri)) is not None:
             rendered = self._render_step_template(stepasset_dir, stepuri)
             if rendered is not None:
                 files = [str(rendered)]
+        elif not files and find_files_shallowest_first(
+            stepasset_dir, STEP_TEMPLATE_FILE_NAME
+        ):
+            raise ValueError(
+                f"{URI.get_uristr(stepuri)}: the step holds a "
+                f"{STEP_TEMPLATE_FILE_NAME} and no {STEP_FILE_NAME}, and it did "
+                "not resolve from a catalogue that could render it"
+            )
 
         # Scenario 1: if step uri is empty, it wont have step.yaml -> thus get
         # base step_default.yaml and
@@ -214,7 +224,7 @@ class Step(Entity):
                 image_ref=record.get("image_ref") or None,
                 root=Path(record["root"]),
             )
-        except StepTemplateError as exc:
+        except (StepTemplateError, OSError) as exc:
             raise ValueError(
                 f"cannot render the step of {URI.get_uristr(stepuri)}: {exc}"
             ) from None

@@ -281,7 +281,10 @@ class SpaceURI(URI):
             if not (template.parent / STEP_FILE_NAME).is_file()
         ]
         found: List[Tuple[int, Path, Optional[Path]]] = []
-        for impl_dir, template in sorted(candidates):
+        # A template that cannot be rendered is reported only when no other
+        # implementation admits the environment.
+        broken: List[str] = []
+        for impl_dir, template in sorted(candidates, key=lambda c: c[0]):
             if template is None:
                 data = SpaceURI._load_step_yaml(impl_dir / STEP_FILE_NAME)
             else:
@@ -289,11 +292,9 @@ class SpaceURI(URI):
                     data = render_step_template(
                         template, image_ref=image_ref, root=hit.catalogue.root
                     )
-                except StepTemplateError as exc:
-                    raise ValueError(
-                        f"Unresolvable space uri : step {implements} of "
-                        f"{where}: {exc}"
-                    ) from None
+                except (StepTemplateError, OSError) as exc:
+                    broken.append(str(exc))
+                    continue
             if data is None or data.get("implements") != implements:
                 continue
             if SpaceURI._env_ok(data, env_class, env_subtype):
@@ -303,6 +304,11 @@ class SpaceURI(URI):
                 f"Unresolvable space uri : step {implements} of {where} has no "
                 f"implementation for environment {env_class or 'any'}"
                 f"{'/' + env_subtype if env_subtype else ''}"
+                + (
+                    f"; templates that could not be rendered: {'; '.join(broken)}"
+                    if broken
+                    else ""
+                )
             )
         found.sort(key=lambda item: item[0])
         if len(found) > 1 and found[0][0] == found[1][0]:

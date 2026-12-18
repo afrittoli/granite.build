@@ -316,3 +316,52 @@ def test_every_framework_template_renders_like_the_make_render(tmp_path):
         assert out.read_text() == render_step_template_text(
             template, image_ref="img@sha256:abc", root=repo
         ), template
+
+
+# ---- Review findings ---------------------------------------------------------
+
+
+def test_a_broken_template_does_not_hide_a_working_implementation(tmp_path):
+    cat = _bfcl_catalogue(tmp_path)
+    step_dir = cat / "eval" / "bfcl"
+    # a second implementation whose template names a missing include
+    (step_dir / "broken").mkdir()
+    (step_dir / "broken" / "step-template.yaml").write_text(
+        "name: bfcl\n{#- gb-include missing.j2 -#}\nimplements: eval/bfcl@1\n"
+    )
+    _use(_base(tmp_path), _pool(tmp_path, cat))
+    assert _resolve("space://steps/eval/bfcl") == step_dir / "skypilot"
+
+
+def test_the_broken_template_is_reported_when_nothing_else_fits(tmp_path):
+    cat = _bfcl_catalogue(tmp_path)
+    (cat / "eval" / "bfcl" / "skypilot" / "step-template.yaml").write_text(
+        "name: bfcl\n{#- gb-include missing.j2 -#}\nimplements: eval/bfcl@1\n"
+    )
+    _use(_base(tmp_path), _pool(tmp_path, cat))
+    with pytest.raises(ValueError, match="could not be rendered.*missing.j2"):
+        _resolve("space://steps/eval/bfcl")
+
+
+def test_serving_renders_again_when_the_template_changes(tmp_path):
+    # The step cache is keyed by the step URI, which a new release keeps.
+    cat = _bfcl_catalogue(tmp_path)
+    template = cat / "eval" / "bfcl" / "skypilot" / "step-template.yaml"
+    base = _base(tmp_path)
+    _use(base, _pool(tmp_path, cat))
+    with SpaceURI.with_current_env_class_name("Skypilot"):
+        first = Path(Step("space://steps/eval/bfcl").step_yaml_path).read_text()
+    template.write_text(template.read_text() + "# second release\n")
+    _use(base, _pool(tmp_path, cat))
+    with SpaceURI.with_current_env_class_name("Skypilot"):
+        second = Path(Step("space://steps/eval/bfcl").step_yaml_path).read_text()
+    assert "# second release" not in first
+    assert "# second release" in second
+
+
+def test_a_template_only_step_outside_a_catalogue_is_refused(tmp_path):
+    impl = tmp_path / "loose" / "bfcl"
+    impl.mkdir(parents=True)
+    (impl / "step-template.yaml").write_text("name: bfcl\n")
+    with pytest.raises(ValueError, match="did not resolve from a catalogue"):
+        Step(f"file://{impl}")
