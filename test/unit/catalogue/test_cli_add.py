@@ -297,3 +297,40 @@ def test_comment_above_the_key_after_catalogues_survives_update(tmp_path: Path) 
     updated = _invoke(_update_args(space, records))
     assert updated.exit_code == 0, updated.output
     assert space.read_text().endswith(tail)
+
+
+def _pinned_space(tmp_path: Path, extra: str):
+    old = release_catalogue(tmp_path, version="1.0.0", key_stem="old")
+    new = release_catalogue(tmp_path, version="1.1.0", key_stem="new")
+    records = _records_repo(tmp_path, [old, new])
+    space = _space(tmp_path, "name: test\n")
+    added = _invoke(_add_args(space, old.uri, records, "--version", "1.0.0"))
+    assert added.exit_code == 0, added.output
+    space.write_text(space.read_text() + extra)
+    return space, records
+
+
+def test_two_catalogues_keys_are_refused(tmp_path: Path) -> None:
+    space, records = _pinned_space(tmp_path, "catalogues: []\n")
+    before = space.read_text()
+    result = _invoke(_update_args(space, records))
+    assert result.exit_code != 0
+    assert "more than one top-level catalogues" in result.stderr
+    assert space.read_text() == before
+
+
+def test_a_quoted_key_with_a_colon_after_catalogues_survives(tmp_path: Path) -> None:
+    space, records = _pinned_space(tmp_path, '"registry:auth": none\n')
+    result = _invoke(_update_args(space, records))
+    assert result.exit_code == 0, result.output
+    assert space.read_text().endswith('"registry:auth": none\n')
+
+
+def test_a_null_document_is_not_corrupted(tmp_path: Path) -> None:
+    old = release_catalogue(tmp_path, version="1.0.0", key_stem="old")
+    records = _records_repo(tmp_path, [old])
+    space = _space(tmp_path, "null\n")
+    result = _invoke(_add_args(space, old.uri, records))
+    assert result.exit_code != 0
+    assert "nothing written" in result.stderr
+    assert space.read_text() == "null\n"

@@ -26,7 +26,9 @@ _NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 _CREDENTIAL_RE = re.compile(r"[A-Z_][A-Z0-9_]*")
 # A top-level YAML key: starts in column 0, is not a comment or a sequence
 # entry, and has a colon followed by whitespace or end of line.
-_TOP_LEVEL_KEY_RE = re.compile(r"^(?![\s#\-])([^:\n]+?)[ \t]*:(?:\s|$)")
+_TOP_LEVEL_KEY_RE = re.compile(
+    r"""^("(?:[^"\\\n]|\\.)*"|'(?:[^'\n]|'')*'|[^\s#\-"'][^:\n]*?)[ \t]*:(?:\s|$)"""
+)
 
 
 def _fail(message: str) -> NoReturn:
@@ -251,7 +253,12 @@ def _read_space(path: Path) -> tuple[str, list[dict]]:
 def _top_level_key(line: str) -> str | None:
     """The top-level YAML key a line starts, or None."""
     match = _TOP_LEVEL_KEY_RE.match(line)
-    return match.group(1).strip() if match else None
+    if not match:
+        return None
+    key = match.group(1).strip()
+    if len(key) >= 2 and key[0] == key[-1] and key[0] in "\"'":
+        key = key[1:-1]
+    return key
 
 
 def _catalogues_block(entries: list[dict]) -> str:
@@ -278,6 +285,8 @@ def _replace_catalogues(text: str, entries: list[dict]) -> str:
     """
     block = _catalogues_block(entries)
     lines = text.splitlines(keepends=True)
+    if sum(1 for line in lines if _top_level_key(line) == "catalogues") > 1:
+        _fail("space.yaml has more than one top-level catalogues: key; keep one")
     start = None
     for index, line in enumerate(lines):
         if _top_level_key(line) == "catalogues":
@@ -315,6 +324,28 @@ def _validate_entries(entries: list[dict], path: Path) -> None:
         parse_catalogue_entries(entries)
     except CatalogueError as exc:
         _fail(f"{path}: {exc}")
+
+
+def _checked_space_text(path: Path, old: str, new: str, entries: list[dict]) -> str:
+    """Return ``new`` if it loads back as ``old`` with only ``catalogues`` changed.
+
+    Exits with a one-line error, writing nothing, when the edit would leave a
+    file that does not parse, is not a mapping, or changes any other key.
+    """
+    import yaml
+
+    try:
+        before = (yaml.safe_load(old) if old.strip() else None) or {}
+        after = yaml.safe_load(new)
+    except yaml.YAMLError as exc:
+        _fail(f"{path}: the edit would not leave valid YAML ({exc}); nothing written")
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        _fail(f"{path}: expected a YAML mapping; nothing written")
+    before = {k: v for k, v in before.items() if k != "catalogues"}
+    rest = {k: v for k, v in after.items() if k != "catalogues"}
+    if rest != before or (after.get("catalogues") or []) != entries:
+        _fail(f"{path}: the edit would change more than catalogues:; nothing written")
+    return new
 
 
 def _write_space(path: Path, text: str) -> None:
@@ -897,7 +928,12 @@ def add(space_yaml, name, uri, records, version, trusts, credential):
         entry["credential"] = credential
     new_entries = [*entries, entry]
     _validate_entries(new_entries, path)
-    _write_space(path, _replace_catalogues(text, new_entries))
+    _write_space(
+        path,
+        _checked_space_text(
+            path, text, _replace_catalogues(text, new_entries), new_entries
+        ),
+    )
     click.echo(
         f"added {name} {record.version} ({record.commit}) "
         f"{_verification_suffix(signer)}"
@@ -958,7 +994,12 @@ def update(space_yaml, name, records, version, trusts):
     new_entries = list(entries)
     new_entries[index] = new_entry
     _validate_entries(new_entries, path)
-    _write_space(path, _replace_catalogues(text, new_entries))
+    _write_space(
+        path,
+        _checked_space_text(
+            path, text, _replace_catalogues(text, new_entries), new_entries
+        ),
+    )
     click.echo(
         f"updated {name} {old_version or '(none)'} -> {record.version} "
         f"({record.commit}) {_verification_suffix(signer)}"
