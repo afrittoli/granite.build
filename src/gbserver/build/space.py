@@ -19,6 +19,12 @@ from gbcommon.types.constants import get_gb_home_dir
 from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
 from gbserver.asset.assetstore import Assetstore
+from gbserver.catalogue import (
+    CataloguePool,
+    CatalogueResolver,
+    catalogue_settings,
+    parse_catalogue_entries,
+)
 from gbserver.spaces.db_space import (
     is_db_uri,
     new_unpack_dir,
@@ -264,6 +270,8 @@ class Space:
             identity_uri = identity_uri or resolved.identity_uri
         self.identity_uri = identity_uri or self.uristr
         self.secrets = {}
+        # The space's secrets without the per-user ones merged into ``secrets``.
+        self.space_only_secrets: Dict[str, str] = {}
         uriobj = URI.get_uri(uri=uri, default_scheme="file")
         # A fresh, private checkout dir we own. pull() copies the space into it
         # (FileURI.pull -> sync_or_copy copies a local space folder in; git/hf/etc.
@@ -290,6 +298,7 @@ class Space:
             self.secrets = self._fetch_secrets(username=username)
 
             SpaceURI.set_baseuris(base_uris=base_uris, space_secrets=self.secrets)
+            self._set_catalogues()
             Assetstore.load_assetstores_from_dir(tmppath, secrets=self.secrets)
         finally:
             # Nothing reads the checkout after construction: space.yaml is parsed
@@ -306,6 +315,33 @@ class Space:
             if not is_debug_mode():
                 shutil.rmtree(tmppath, ignore_errors=True)
             self.db_row = None
+
+    def _set_catalogues(self: Self) -> None:
+        """Pin the space's ``catalogues:`` for step resolution, if the server allows.
+
+        With ``catalogues_enabled`` off, the list is ignored with a warning.  The
+        catalogues are fetched and verified when a step first resolves from them
+        (build validation), not here, so a broken pin fails that build rather
+        than every use of the space.
+        """
+        listed = self.space_config.catalogues
+        if not listed:
+            return
+        settings = catalogue_settings()
+        if not settings.catalogues_enabled:
+            logger.warning(
+                "space %s lists catalogues but catalogues_enabled is off: ignoring them",
+                self.space_config.name,
+            )
+            return
+        entries = parse_catalogue_entries(listed)
+        # Only the space's own secrets: a user's must never fetch a catalogue.
+        SpaceURI.set_catalogues(
+            CataloguePool(
+                entries,
+                CatalogueResolver(settings, secrets=self.space_only_secrets),
+            )
+        )
 
     def unpack_dir(self: Self) -> Path:
         """This space's private dir for its unpacked db:// snapshots."""
@@ -479,6 +515,7 @@ class Space:
             # builds get user secrets regardless of the space backend (env/local
             # in standalone, ibmcloud in cloud). User secrets take priority over
             # space secrets, matching the prior ibmcloud merge semantics.
+            self.space_only_secrets = dict(secrets)
             if username is not None:
                 user_secrets = self._fetch_user_secrets(username)
                 secrets = {**secrets, **user_secrets}

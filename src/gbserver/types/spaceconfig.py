@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import Field
 
@@ -19,3 +19,6 @@ class SpaceConfig(Config):
     secret_manager: SpaceSecretManagerConfig
     base_uris: Optional[List[str]] = Field(default=None)
     variables: Optional[Dict[str, str]] = Field(default=None)
+    catalogues: Optional[List[Dict[str, Any]]] = Field(default=None)
+    """Pinned step catalogues, searched in order before ``base_uris``; each is
+    ``{name, uri, version, commit}`` (see ``gbserver.catalogue``)."""

@@ -121,6 +121,11 @@ class SpaceURI(URI):
         # raises ``Ambiguous space uri``.  See _resolve_step_by_base_order.
         pinned: Optional[str] = None
         if uri_suffix.startswith(STEPS_PREFIX):
+            # Pinned catalogues come first; only a step none of them has goes on
+            # to the base_uris.
+            catalogue_step = SpaceURI._resolve_catalogue_step(uri_suffix, uristr)
+            if catalogue_step is not None:
+                return catalogue_step  # type: ignore[return-value]
             try:
                 chosen = SpaceURI._resolve_step_by_base_order(uri_suffix)
             except _PinnedStepExcluded as excluded:
@@ -154,6 +159,115 @@ class SpaceURI(URI):
             if after is None or SpaceURI._fallback_steps_ok(base_uri, after, pinned):
                 return resolved  # type: ignore[return-value]
         raise ValueError(f"Unresolvable space uri : {uristr}")
+
+    @staticmethod
+    def _resolve_catalogue_step(uri_suffix: str, uristr: str) -> Optional[URI]:
+        """Resolve ``steps/<name>[@<major>][/<rest>]`` from the space's catalogues.
+
+        The first pinned catalogue whose release has the step wins (the highest
+        major when the URI has no ``@<major>``).  Within the step, the
+        implementation subdirectory whose ``step.yaml`` implements
+        ``<name>@<major>`` and admits the active env (:meth:`_env_ok`, ranked by
+        :meth:`_specificity` like the base_uris copies) is returned as a file
+        URI, so the rest of the build sees a step like any other.
+
+        Args:
+            uri_suffix: The scheme-stripped ``steps/...`` suffix.
+            uristr: The whole URI, for messages.
+
+        Returns:
+            The step's URI, or ``None`` when the space pins no catalogue or none
+            has a step of that name (the caller falls back to ``base_uris``).
+
+        Raises:
+            ValueError: If a pinned catalogue fails (``CatalogueError``), the
+                step has no implementation for the active env, or two equally
+                specific implementations admit it.
+        """
+        pool = getattr(SpaceURI._thread_local, "catalogues", None)
+        after = SpaceURI._steps_suffix(uri_suffix)
+        if pool is None or after is None:
+            return None
+        for candidate, rest in SpaceURI._iter_name_rest_candidates(after):
+            head, _, last = candidate.rpartition("/")
+            if "@" in head or "@" in rest:
+                continue  # only a name's last segment may carry ``@<major>``
+            last, at, major_text = last.partition("@")
+            if at and not major_text.isdigit():
+                raise ValueError(f"Invalid step major in space uri : {uristr}")
+            name = f"{head}/{last}" if head else last
+            hit = pool.lookup(name, int(major_text) if at else None)
+            if hit is None:
+                continue
+            step_dir = SpaceURI._catalogue_implementation(hit, name)
+            uri = SpaceURI._step_uri_from_dir(step_dir, rest)
+            if uri is None:
+                raise ValueError(f"Unresolvable space uri : {uristr}")
+            SpaceURI._thread_local.catalogue_lineage = {
+                **getattr(SpaceURI._thread_local, "catalogue_lineage", {}),
+                uristr: hit.lineage(),
+            }
+            return uri
+        return None
+
+    @staticmethod
+    def _catalogue_implementation(hit, name: str) -> Path:
+        """Pick the implementation dir of a catalogue step that admits the env.
+
+        Args:
+            hit: The ``CatalogueHit`` for the step.
+            name: The step name, for messages.
+
+        Returns:
+            The implementation subdirectory (holding a ``step.yaml``).
+
+        Raises:
+            ValueError: If none, or several equally specific ones, admit the env.
+        """
+        tl = SpaceURI._thread_local
+        env_class = getattr(tl, "current_env_class_name", None)
+        env_subtype = getattr(tl, "current_env_subtype", None)
+        implements = f"{hit.step.name}@{hit.step.major}"
+        found: List[Tuple[int, Path]] = []
+        for step_yaml in sorted(hit.step_dir.glob(f"*/{STEP_FILE_NAME}")):
+            data = SpaceURI._load_step_yaml(step_yaml)
+            if data is None or data.get("implements") != implements:
+                continue
+            if SpaceURI._env_ok(data, env_class, env_subtype):
+                found.append((SpaceURI._specificity(data), step_yaml.parent))
+        where = f"catalogue {hit.catalogue.entry.name!r}"
+        if not found:
+            raise ValueError(
+                f"Unresolvable space uri : step {implements} of {where} has no "
+                f"implementation for environment {env_class or 'any'}"
+                f"{'/' + env_subtype if env_subtype else ''}"
+            )
+        found.sort(key=lambda item: item[0])
+        if len(found) > 1 and found[0][0] == found[1][0]:
+            names = ", ".join(path.name for rank, path in found if rank == found[0][0])
+            raise ValueError(
+                f"Ambiguous space uri : step {implements} of {where} has several "
+                f"equally specific implementations: {names}"
+            )
+        return found[0][1]
+
+    @classmethod
+    def set_catalogues(cls, pool) -> None:
+        """Set the space's pinned catalogues (a ``CataloguePool``), or None."""
+        cls._thread_local.catalogues = pool
+        cls._thread_local.catalogue_lineage = {}
+
+    @classmethod
+    def catalogue_lineage(cls, uristr: str) -> Optional[Dict]:
+        """The origin recorded when ``uristr`` last resolved from a catalogue.
+
+        Args:
+            uristr: The ``space://steps/...`` URI as resolved.
+
+        Returns:
+            The lineage record, or ``None`` when it did not come from a catalogue.
+        """
+        return getattr(cls._thread_local, "catalogue_lineage", {}).get(uristr)
 
     @staticmethod
     def _reject_parent_segments(uri_suffix: str, uristr: str) -> None:
@@ -1174,6 +1288,9 @@ class SpaceURI(URI):
     def set_baseuris(cls, base_uris: List[str], space_secrets: dict):
         cls._thread_local.space_secrets = space_secrets
         cls._thread_local.base_uris = base_uris
+        # A new space starts with no catalogues; set_catalogues adds them.
+        cls._thread_local.catalogues = None
+        cls._thread_local.catalogue_lineage = {}
 
     @classmethod
     @contextmanager

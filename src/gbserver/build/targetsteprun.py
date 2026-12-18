@@ -8,6 +8,7 @@ The target step run.
 
 import asyncio
 import dataclasses
+import json
 import shutil
 import tempfile
 import threading
@@ -31,6 +32,7 @@ from gbserver.types.buildevent import (
     BuildEventStatusPayload,
     BuildEventType,
     EntityRunMetadata,
+    StepMetadataUpdateEventPayload,
 )
 from gbserver.types.constants import USE_LESS_COMPUTE_ON_DRY_RUN
 from gbserver.types.status import STATUS_TO_ICON, Status
@@ -605,9 +607,32 @@ class TargetStepRun(Run):
             self.dispatch_event(fail_event)
             raise ValueError(current_err) from e
 
+    def _record_catalogue_lineage(self: Self, targetstep: TargetStep) -> None:
+        """Record, in the step's metadata, the catalogue release it came from.
+
+        The record (catalogue name, uri, version, commit, step name, major,
+        content hash, signer or ``unreleased``) rides the same event as any
+        step metadata, so it lands in the step's lineage next to its config.
+        Steps that did not come from a catalogue record nothing.
+        """
+        lineage = getattr(targetstep, "catalogue_lineage", None)
+        if not lineage:
+            return
+        self.dispatch_event(
+            BuildEvent(
+                run_metadata=self.get_runmetadata(),
+                type=BuildEventType.STEP_METADATA_UPDATE_EVENT,
+                payload=StepMetadataUpdateEventPayload(
+                    metadata_key="catalogue",
+                    metadata_value=json.dumps(lineage, sort_keys=True),
+                ),
+            )
+        )
+
     async def _run(self: Self, tg: Optional[TaskGroup] = None, **kwargs) -> Any:
         self_entity = self.entity
         assert isinstance(self_entity, TargetStep)
+        self._record_catalogue_lineage(self_entity)
         # redact secret-named keys (e.g. launcher_config.envs.HF_TOKEN) before logging.
         logger.info("self.full_config: %s", redact_sensitive(self.full_config))
 

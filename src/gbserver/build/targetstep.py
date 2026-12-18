@@ -369,6 +369,10 @@ class TargetStep(BuildEntity):
                 stepuri=targetstep.step_uri, context=context, force_fetch=force_fetch  # type: ignore[arg-type]
             )
             self.step_uri = targetstep.step_uri
+            # Where a catalogue step came from, for lineage (None otherwise).
+            self.catalogue_lineage = SpaceURI.catalogue_lineage(
+                str(targetstep.step_uri)
+            )
             self.target_name = target_name
             self.target_step_index = target_step_index
             self.environment = environment
