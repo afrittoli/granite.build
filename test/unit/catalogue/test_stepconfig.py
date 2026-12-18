@@ -366,3 +366,32 @@ class TestCopyCatalogueSharedFiles:
         step = self._step(monkeypatch, tmp_path, ())
         step._copy_catalogue_shared_files(work)
         assert list(work.iterdir()) == []
+
+    def test_symlink_in_shared_dir_is_not_followed(self, tmp_path: Path, monkeypatch):
+        outside = tmp_path / "host-secret.txt"
+        outside.write_text("server secret\n")
+        root = tmp_path / "cat"
+        (root / "shared" / "pkg").mkdir(parents=True)
+        (root / "shared" / "pkg" / "leak.txt").symlink_to(outside)
+        work = tmp_path / "work"
+        (work / "abc" / "bash").mkdir(parents=True)
+        (work / "abc" / "bash" / "step.yaml").write_text("name: x\n")
+        step = self._step(monkeypatch, root, ("shared/pkg",))
+        with pytest.raises(ValueError, match="points outside the catalogue"):
+            step._copy_catalogue_shared_files(work)
+        assert not (work / "abc" / "bash" / "shared").exists()
+
+    def test_symlink_inside_the_catalogue_is_copied_as_a_link(
+        self, tmp_path: Path, monkeypatch
+    ):
+        root = tmp_path / "cat"
+        (root / "shared" / "pkg").mkdir(parents=True)
+        (root / "shared" / "pkg" / "mod.py").write_text("X = 1\n")
+        (root / "shared" / "pkg" / "alias.py").symlink_to("mod.py")
+        work = tmp_path / "work"
+        (work / "abc" / "bash").mkdir(parents=True)
+        (work / "abc" / "bash" / "step.yaml").write_text("name: x\n")
+        step = self._step(monkeypatch, root, ("shared/pkg",))
+        step._copy_catalogue_shared_files(work)
+        copied = work / "abc" / "bash" / "shared" / "pkg" / "alias.py"
+        assert copied.is_symlink() and copied.read_text() == "X = 1\n"

@@ -768,7 +768,8 @@ class TargetStep(BuildEntity):
         verified with the release.
 
         Raises:
-            ValueError: If a declared path leaves the catalogue tree.
+            ValueError: If a declared path, or a link inside it, points
+                outside the catalogue tree.
         """
         defn = self.catalogue_definition
         if defn is None or not defn.shared_files:
@@ -793,13 +794,25 @@ class TargetStep(BuildEntity):
                     f"catalogue step {self.step_uri}: shared path {entry!r} "
                     "is outside the catalogue"
                 )
+            links = [source] if source.is_symlink() else []
+            if source.is_dir():
+                links += [p for p in source.rglob("*") if p.is_symlink()]
+            for link in links:
+                if not link.resolve().is_relative_to(root):
+                    raise ValueError(
+                        f"catalogue step {self.step_uri}: shared path {entry!r} "
+                        f"holds a link that points outside the catalogue: "
+                        f"{link.relative_to(root)}"
+                    )
             for base in sorted(bases) or [Path(targetstep_dir)]:
                 target = base / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
+                # Links (all inside the catalogue, checked above) are copied
+                # as links, never followed.
                 if source.is_dir():
-                    shutil.copytree(source, target, dirs_exist_ok=True)
+                    shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True)
                 else:
-                    shutil.copy2(source, target)
+                    shutil.copy2(source, target, follow_symlinks=False)
 
     def _load_catalogue_definition(self: Self) -> Optional[StepDefinition]:
         """Load the ``definition.yaml`` of this catalogue step.
