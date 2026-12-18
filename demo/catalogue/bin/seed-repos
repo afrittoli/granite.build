@@ -23,8 +23,9 @@ main() {
 
   seed_one acme eval-steps "$DEMO_DIR/repos/acme-eval-steps"
   seed_one granite core "$DEMO_DIR/repos/granite-core"
+  seed_one acme recipes "$DEMO_DIR/repos/acme-recipes"
 
-  log "toy catalogues are seeded on the public git host"
+  log "toy catalogues and the recipe repo are seeded on the public git host"
 }
 
 # seed_one ORG REPO TOY_DIR -- create, keep a clone of and push one catalogue.

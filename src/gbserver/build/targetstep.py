@@ -403,6 +403,7 @@ class TargetStep(BuildEntity):
             self.context = context
             sync_or_copy(str(self.step.dir) + "/", targetstep_dir)
             merge_config_dirs(self.step.dir, targetstep.config_dir, targetstep_dir)  # type: ignore[arg-type]
+            self._copy_catalogue_shared_files(targetstep_dir)
             self.step = Step(str(targetstep_dir))
         super().__init__(
             build_id=build_id,
@@ -755,6 +756,50 @@ class TargetStep(BuildEntity):
             "merged_step_dir": temp_path,
             "ignore_paths_final_fill": ignore_paths,
         }
+
+    def _copy_catalogue_shared_files(self: Self, targetstep_dir: Path) -> None:
+        """Copy a catalogue step's ``shared_files`` into its working copy.
+
+        The step is served from its implementation directory, so files it
+        shares with other steps of the catalogue are outside it. Each declared
+        path is copied to the same catalogue-relative path next to each
+        ``step.yaml`` in ``targetstep_dir``, the directory that is launched.
+        The paths are covered by the step's content hash, so they were
+        verified with the release.
+
+        Raises:
+            ValueError: If a declared path leaves the catalogue tree.
+        """
+        defn = self.catalogue_definition
+        if defn is None or not defn.shared_files:
+            return
+        root_str = SpaceURI.catalogue_root(str(self.step_uri))
+        if root_str is None:
+            return
+        root = Path(root_str).resolve()
+        # The launch copies the directory holding step.yaml (see
+        # merge_handle_configs), and the working copy can hold more than one,
+        # so the shared files go next to each of them.
+        bases = {p.parent for p in Path(targetstep_dir).glob(f"**/{STEP_FILE_NAME}")}
+        for entry in defn.shared_files:
+            relative = Path(entry)
+            source = (root / relative).resolve()
+            if (
+                relative.is_absolute()
+                or ".." in relative.parts
+                or not source.is_relative_to(root)
+            ):
+                raise ValueError(
+                    f"catalogue step {self.step_uri}: shared path {entry!r} "
+                    "is outside the catalogue"
+                )
+            for base in sorted(bases) or [Path(targetstep_dir)]:
+                target = base / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if source.is_dir():
+                    shutil.copytree(source, target, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(source, target)
 
     def _load_catalogue_definition(self: Self) -> Optional[StepDefinition]:
         """Load the ``definition.yaml`` of this catalogue step.

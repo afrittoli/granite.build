@@ -4,10 +4,11 @@
 
 """Toy accuracy scorer for the acme-eval demo catalogue."""
 
-import json
 import random
 import sys
 from pathlib import Path
+
+from acme_eval.report import write_report
 
 
 def main() -> None:
@@ -22,18 +23,10 @@ def main() -> None:
     correct = sum(1 for score in scores if score > threshold)
     accuracy = correct / limit
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "results.json").write_text(
-        json.dumps(
-            {
-                "accuracy": accuracy,
-                "limit": limit,
-                "threshold": threshold,
-                "seed": seed,
-            }
-        )
-        + "\n",
-        encoding="utf-8",
+    write_report(
+        output_dir,
+        "eval/toy-accuracy",
+        {"accuracy": accuracy, "limit": limit, "threshold": threshold, "seed": seed},
     )
     print(f"accuracy={accuracy:.2f} ({correct}/{limit})")
 
