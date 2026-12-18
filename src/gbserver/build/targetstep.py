@@ -14,7 +14,7 @@ from copy import deepcopy
 from enum import Enum
 from glob import glob
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Self, Set
+from typing import Any, Dict, List, Optional, Self, Set, Tuple
 
 import yaml
 
@@ -767,9 +767,13 @@ class TargetStep(BuildEntity):
         The paths are covered by the step's content hash, so they were
         verified with the release.
 
+        Links are followed: the working copy holds the files they resolve
+        to, so a link keeps working once the step is copied elsewhere.
+
         Raises:
-            ValueError: If a declared path, or a link inside it, points
-                outside the catalogue tree.
+            ValueError: If a declared path is empty or the catalogue root, if
+                it or anything reached through it resolves outside the
+                catalogue tree, or if a link inside it forms a cycle.
         """
         defn = self.catalogue_definition
         if defn is None or not defn.shared_files:
@@ -784,35 +788,59 @@ class TargetStep(BuildEntity):
         bases = {p.parent for p in Path(targetstep_dir).glob(f"**/{STEP_FILE_NAME}")}
         for entry in defn.shared_files:
             relative = Path(entry)
-            source = (root / relative).resolve()
             if (
                 relative.is_absolute()
                 or ".." in relative.parts
-                or not source.is_relative_to(root)
+                or relative == Path(".")
             ):
                 raise ValueError(
                     f"catalogue step {self.step_uri}: shared path {entry!r} "
-                    "is outside the catalogue"
+                    "must name a file or directory inside the catalogue"
                 )
-            links = [source] if source.is_symlink() else []
-            if source.is_dir():
-                links += [p for p in source.rglob("*") if p.is_symlink()]
-            for link in links:
-                if not link.resolve().is_relative_to(root):
-                    raise ValueError(
-                        f"catalogue step {self.step_uri}: shared path {entry!r} "
-                        f"holds a link that points outside the catalogue: "
-                        f"{link.relative_to(root)}"
-                    )
+            files = self._shared_files_under(root, root / relative, entry)
             for base in sorted(bases) or [Path(targetstep_dir)]:
-                target = base / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                # Links (all inside the catalogue, checked above) are copied
-                # as links, never followed.
-                if source.is_dir():
-                    shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(source, target, follow_symlinks=False)
+                for rel, src in files:
+                    target = base / relative / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, target)
+                    shutil.copymode(src, target)
+
+    def _shared_files_under(
+        self: Self, root: Path, path: Path, entry: str
+    ) -> List[Tuple[Path, Path]]:
+        """The regular files reached from ``path``, following links.
+
+        Returns:
+            ``(path relative to the declared entry, resolved source)`` pairs.
+
+        Raises:
+            ValueError: If ``path`` or anything under it resolves outside
+                ``root``, or a link leads back into a directory being walked.
+        """
+
+        def refuse(why: str) -> ValueError:
+            return ValueError(
+                f"catalogue step {self.step_uri}: shared path {entry!r} {why}"
+            )
+
+        out: List[Tuple[Path, Path]] = []
+
+        def walk(current: Path, rel: Path, ancestors: Tuple[Path, ...]) -> None:
+            resolved = current.resolve()
+            if not resolved.is_relative_to(root):
+                raise refuse(f"reaches {rel}, which is outside the catalogue")
+            if resolved.is_dir():
+                if resolved in ancestors:
+                    raise refuse(f"has a link cycle at {rel}")
+                for child in sorted(current.iterdir()):
+                    walk(child, rel / child.name, ancestors + (resolved,))
+            elif resolved.is_file():
+                out.append((rel, resolved))
+            else:
+                raise refuse(f"reaches {rel}, which is not a file")
+
+        walk(path, Path(), ())
+        return out
 
     def _load_catalogue_definition(self: Self) -> Optional[StepDefinition]:
         """Load the ``definition.yaml`` of this catalogue step.
