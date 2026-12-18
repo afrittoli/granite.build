@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# The security team's intake for a released catalogue.
+#
+#   bin/promote <org>/<repo> <version> [--no-approve]
+#
+# Everything it reads comes from a public channel: the wheel and release
+# record are fetched from the public Python index and verified against the
+# organisation's CI key, and the OCI artifact and git history are read from
+# the public services.  It writes only to internal services, and records a
+# signed approval in security/approvals unless --no-approve is given.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib.sh
+source "$SCRIPT_DIR/lib.sh"
+
+TMP_DIR=''
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: bin/promote <org>/<repo> <version> [--no-approve]
+
+  e.g. bin/promote acme/eval-steps 1.0.0
+       bin/promote acme/eval-steps 1.0.0 --no-approve
+EOF
+}
+
+cleanup() {
+  if [[ -n "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+
+# toy_for ORG REPO -- print the toy catalogue directory that seeded this repo.
+toy_for() {
+  case "${1:?organisation required}/${2:?repository required}" in
+    acme/eval-steps) printf '%s\n' "$DEMO_DIR/repos/acme-eval-steps" ;;
+    granite/core)    printf '%s\n' "$DEMO_DIR/repos/granite-core" ;;
+    *)               return 1 ;;
+  esac
+}
+
+main() {
+  local positional=()
+  local no_approve=0
+  local arg
+
+  for arg in "$@"; do
+    case "$arg" in
+      --no-approve)
+        no_approve=1
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      -*)
+        die "unknown option: $arg"
+        ;;
+      *)
+        positional+=("$arg")
+        ;;
+    esac
+  done
+
+  if [[ ${#positional[@]} -ne 2 ]]; then
+    usage
+    exit 2
+  fi
+
+  local target=${positional[0]}
+  local version=${positional[1]}
+  local org=${target%%/*}
+  local repo=${target#*/}
+  if [[ -z "$org" || "$org" == "$target" || -z "$repo" || "$repo" == */* ]] \
+    || [[ ! "$org" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+    || [[ ! "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    usage
+    exit 2
+  fi
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || die "version must be MAJOR.MINOR.PATCH: $version"
+
+  local toy name trust
+  toy=$(toy_for "$org" "$repo") \
+    || die "unknown catalogue $org/$repo (no toy catalogue to name it from)"
+  name=$(catalogue_field "$toy" name)
+  trust="$STATE_DIR/keys/${org}-ci.pub"
+  require_file "$trust"
+
+  TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/gb-promote.XXXXXX")
+  trap cleanup EXIT
+
+  # 1. Fetch and verify the release through the public Python index.
+  local fetch_dir="$TMP_DIR/fetch"
+  log "fetching gb-catalogue-$name $version from the public Python index"
+  gb_cli catalogue fetch \
+    --pypi "$PUBLIC_PYPI_URL/simple" \
+    --package "gb-catalogue-$name" \
+    --version "$version" \
+    --trust "${org}-ci=$trust" \
+    --out "$fetch_dir"
+
+  shopt -s nullglob
+  local wheels=("$fetch_dir"/*.whl)
+  shopt -u nullglob
+  if [[ ${#wheels[@]} -ne 1 ]]; then
+    die "expected exactly one wheel in $fetch_dir, found ${#wheels[@]}"
+  fi
+  local wheel=${wheels[0]}
+
+  local record_file="$fetch_dir/gb_catalogue_${name//-/_}/release.json"
+  [[ -f "$record_file" ]] \
+    || die "fetch did not unpack a release record at $record_file"
+
+  local record_info record_catalogue record_version record_commit
+  record_info=$(gb_python - "$record_file" <<'PY'
+import sys
+from pathlib import Path
+
+from gbcommon.catalogue.release import ReleaseRecord
+
+record = ReleaseRecord.from_json(Path(sys.argv[1]).read_bytes())
+print(record.catalogue)
+print(record.version)
+print(record.commit)
+PY
+)
+  record_catalogue=$(printf '%s\n' "$record_info" | sed -n '1p')
+  record_version=$(printf '%s\n' "$record_info" | sed -n '2p')
+  record_commit=$(printf '%s\n' "$record_info" | sed -n '3p')
+
+  [[ "$record_catalogue" == "$name" ]] \
+    || die "record names catalogue '$record_catalogue', expected '$name'"
+  [[ "$record_version" == "$version" ]] \
+    || die "record names version '$record_version', expected '$version'"
+
+  # 2. Re-publish the same wheel file to the internal Python index.
+  export DEMO_PYPI_PASSWORD=demo
+  log "republishing $(basename "$wheel") to the internal Python index"
+  gb_cli catalogue publish-pypi "$wheel" \
+    --upload-url "$INTERNAL_PYPI_URL/" \
+    --username demo \
+    --password-env DEMO_PYPI_PASSWORD
+  unset DEMO_PYPI_PASSWORD
+
+  # 3. Mirror the OCI artifact, unchanged, to the internal registry.
+  local internal_repo="mirrors/$org-$repo"
+  local internal_oci_ref mirror_digest
+  log "mirroring $org/$repo:$version to $internal_repo on the internal registry"
+  mirror_digest=$(gb_cli catalogue mirror \
+    --from-registry "$PUBLIC_OCI_URL" \
+    --from-repository "$org/$repo" \
+    --reference "$version" \
+    --to-registry "$INTERNAL_OCI_URL" \
+    --to-repository "$internal_repo" \
+    --tag "$version")
+  [[ "$mirror_digest" =~ ^sha256:[0-9a-f]{64}$ ]] \
+    || die "unexpected mirror output: $mirror_digest"
+  internal_oci_ref="$INTERNAL_OCI_URL/$internal_repo:$version@$mirror_digest"
+
+  # 4. Mirror the git history: public main to internal main.
+  mirror_git "$org" "$repo"
+
+  # 5. Record the security team's signed approval.
+  local approval
+  if (( no_approve )); then
+    log "skipping the approval (--no-approve)"
+    approval='skipped (--no-approve)'
+  else
+    approval=$(write_approval "$name" "$version" "$record_commit" "$record_file")
+  fi
+
+  printf '\n'
+  printf 'catalogue:       %s %s\n' "$name" "$version"
+  printf 'released commit: %s\n' "$record_commit"
+  printf 'public PyPI:     gb-catalogue-%s %s (verified)\n' "$name" "$version"
+  printf 'internal PyPI:   %s\n' "$(basename "$wheel")"
+  printf 'internal OCI:    %s\n' "$internal_oci_ref"
+  printf 'git mirror:      %s/mirrors/%s-%s\n' "$INTERNAL_GIT_URL" "$org" "$repo"
+  printf 'approval:        %s\n' "$approval"
+}
+
+# mirror_git ORG REPO -- fetch public main and push it to the internal mirror.
+mirror_git() {
+  local org=${1:?organisation required}
+  local repo=${2:?repository required}
+  local public_token internal_token public_url internal_url
+  local work="$STATE_DIR/work/mirrors/$org-$repo"
+
+  require_file "$STATE_DIR/public-git.token"
+  require_file "$STATE_DIR/internal-git.token"
+  public_token=$(<"$STATE_DIR/public-git.token")
+  internal_token=$(<"$STATE_DIR/internal-git.token")
+
+  ensure_forgejo_repo internal-git mirrors "$org-$repo"
+
+  public_url=$(git_auth_url "$PUBLIC_GIT_URL" "$public_token" "$org/$repo.git")
+  internal_url=$(git_auth_url "$INTERNAL_GIT_URL" "$internal_token" \
+    "mirrors/$org-$repo.git")
+
+  if [[ ! -d "$work/.git" ]]; then
+    rm -rf "$work"
+    mkdir -p "$work"
+    git -C "$work" init -q -b main
+  fi
+  set_git_remote "$work" origin "$public_url"
+  set_git_remote "$work" internal "$internal_url"
+
+  log "mirroring public $org/$repo main to internal mirrors/$org-$repo"
+  if ! git_with_token "$work" "$public_token" fetch -q origin \
+      '+refs/heads/*:refs/remotes/origin/*'; then
+    die "failed to fetch public $org/$repo"
+  fi
+  if ! git_with_token "$work" "$internal_token" push -q internal \
+      'refs/remotes/origin/main:refs/heads/main'; then
+    die "failed to push main to internal mirrors/$org-$repo"
+  fi
+}
+
+# write_approval NAME VERSION COMMIT RECORD_FILE -- sign and commit an approval.
+# Prints the approval commit.
+write_approval() {
+  local name=${1:?catalogue name required}
+  local version=${2:?version required}
+  local commit=${3:?commit required}
+  local record_file=${4:?record file required}
+  local work="$STATE_DIR/work/security/approvals"
+  local key="$STATE_DIR/keys/org-security.key"
+  local token url record_sha256 rel sig approval_commit
+
+  require_file "$key"
+  require_file "$STATE_DIR/internal-git.token"
+  token=$(<"$STATE_DIR/internal-git.token")
+  url=$(git_auth_url "$INTERNAL_GIT_URL" "$token" "security/approvals.git")
+
+  ensure_forgejo_repo internal-git security approvals
+
+  if [[ ! -d "$work/.git" ]]; then
+    rm -rf "$work"
+    mkdir -p "$work"
+    git -C "$work" init -q -b main
+  fi
+  set_git_remote "$work" origin "$url"
+
+  if ! git_with_token "$work" "$token" fetch -q origin; then
+    die "failed to fetch internal security/approvals"
+  fi
+  git -C "$work" checkout -q -B main
+  if git -C "$work" rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
+    git -C "$work" reset -q --hard origin/main
+  fi
+
+  record_sha256=$(sha256_file "$record_file")
+  rel="approvals/$name/$version.json"
+  sig="approvals/$name/$version.sig"
+  mkdir -p "$work/approvals/$name"
+
+  # Write the compact, key-sorted approval and sign those exact bytes with
+  # gbcommon.catalogue.signing.sign_blob (the crypto used by every other
+  # signature in the demo).
+  gb_python - "$work/$rel" "$name" "$version" "$commit" "$record_sha256" "$key" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+from gbcommon.catalogue.signing import sign_blob
+
+out = Path(sys.argv[1])
+catalogue, version, commit, record_sha256, key_path = sys.argv[2:7]
+
+data = json.dumps(
+    {
+        "catalogue": catalogue,
+        "version": version,
+        "commit": commit,
+        "record_sha256": record_sha256,
+        "approved_by": "org-security",
+    },
+    sort_keys=True,
+    separators=(",", ":"),
+).encode("utf-8")
+
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_bytes(data)
+signature = sign_blob(data, Path(key_path).read_bytes())
+out.with_suffix(".sig").write_text(signature + "\n", encoding="ascii")
+PY
+
+  git -C "$work" add -- "$rel" "$sig"
+  git_commit_as "$work" "Org Security" "security@demo.localhost" \
+    "approve: $name $version"
+  approval_commit=$(git -C "$work" rev-parse HEAD)
+
+  if ! git_with_token "$work" "$token" push -q origin main; then
+    die "failed to push the approval for $name $version"
+  fi
+  log "recorded signed approval for $name $version as $approval_commit"
+  printf '%s\n' "$approval_commit"
+}
+
+main "$@"

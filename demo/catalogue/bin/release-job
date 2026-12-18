@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Stand-in for a protected release workflow.
+#
+#   bin/release-job <org>/<repo>
+#
+# The job runs against the working clone that bin/seed-repos keeps at
+# .state/work/<org>/<repo>, and refuses unless that clone is a clean main that
+# matches the public origin.  It signs a release record, commits it, then
+# packages the release and publishes it to the public Python index and the
+# public OCI registry.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib.sh
+source "$SCRIPT_DIR/lib.sh"
+
+RELEASER_NAME='Demo Release Job'
+RELEASER_EMAIL='release@demo.localhost'
+
+TMP_DIR=''
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: bin/release-job <org>/<repo>
+
+  e.g. bin/release-job acme/eval-steps
+EOF
+}
+
+cleanup() {
+  if [[ -n "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+
+main() {
+  if [[ $# -ne 1 ]]; then
+    usage
+    exit 2
+  fi
+
+  local target=$1
+  local org=${target%%/*}
+  local repo=${target#*/}
+  if [[ -z "$org" || "$org" == "$target" || -z "$repo" || "$repo" == */* ]] \
+    || [[ ! "$org" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+    || [[ ! "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    usage
+    exit 2
+  fi
+
+  local work="$STATE_DIR/work/$org/$repo"
+  local token url key name version head
+  local release_dir record_src sig_src release_commit
+  local pkg_dir package_out wheel rest layout
+  local oci_out digest oci_ref
+
+  require_file "$STATE_DIR/public-git.token"
+  token=$(<"$STATE_DIR/public-git.token")
+  url=$(git_auth_url "$PUBLIC_GIT_URL" "$token" "$org/$repo.git")
+
+  check_clone "$work" "$token" "$url"
+  head=$(git -C "$work" rev-parse HEAD)
+
+  # The release signing key belongs to the organisation and is only read here.
+  case "$org" in
+    acme)    key="$STATE_DIR/keys/acme-ci.key" ;;
+    granite) key="$STATE_DIR/keys/granite-ci.key" ;;
+    *)       die "no release signing key configured for org '$org'" ;;
+  esac
+  require_file "$key"
+
+  name=$(catalogue_field "$work" name)
+  version=$(catalogue_field "$work" version)
+
+  if [[ -e "$work/releases/$version.json" ]]; then
+    die "refusing: release $name $version already exists at releases/$version.json"
+  fi
+
+  TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/gb-release.XXXXXX")
+  trap cleanup EXIT
+
+  log "checking catalogue $name $version"
+  gb_cli catalogue check "$work"
+
+  # 1. Build and commit the signed release record.
+  release_dir="$TMP_DIR/release"
+  mkdir -p "$release_dir"
+  log "signing release record for $name $version (commit $head) with $key"
+  gb_cli catalogue release "$work" \
+    --commit "$head" \
+    --key "$key" \
+    --out "$release_dir"
+
+  record_src="$release_dir/$name-$version.json"
+  sig_src="$release_dir/$name-$version.sig"
+  [[ -f "$record_src" ]] || die "release command did not write $record_src"
+  [[ -f "$sig_src" ]] || die "release command did not write $sig_src"
+
+  mkdir -p "$work/releases"
+  cp "$record_src" "$work/releases/$version.json"
+  cp "$sig_src" "$work/releases/$version.sig"
+
+  git -C "$work" add -- "releases/$version.json" "releases/$version.sig"
+  git_commit_as "$work" "$RELEASER_NAME" "$RELEASER_EMAIL" \
+    "release: $name $version"
+  release_commit=$(git -C "$work" rev-parse HEAD)
+
+  if ! git_with_token "$work" "$token" push -q origin main; then
+    die "failed to push the release commit"
+  fi
+  log "committed and pushed release $name $version as $release_commit"
+
+  # 2. Package the committed release into a wheel and an OCI layout.
+  pkg_dir="$TMP_DIR/package"
+  package_out=$(gb_cli catalogue package "$work" \
+    --record "$work/releases/$version.json" \
+    --signature "$work/releases/$version.sig" \
+    --out "$pkg_dir")
+
+  wheel=${package_out%%$'\n'*}
+  rest=${package_out#*$'\n'}
+  layout=${rest%%$'\n'*}
+  [[ -n "$wheel" && -f "$wheel" ]] || die "package did not produce a wheel"
+  [[ -d "$layout" ]] || die "package did not produce an OCI layout"
+
+  # 3. Publish the wheel to the public Python index.
+  export DEMO_PYPI_PASSWORD=demo
+  log "publishing $(basename "$wheel") to the public Python index"
+  gb_cli catalogue publish-pypi "$wheel" \
+    --upload-url "$PUBLIC_PYPI_URL/" \
+    --username demo \
+    --password-env DEMO_PYPI_PASSWORD
+  unset DEMO_PYPI_PASSWORD
+
+  # 4. Push the OCI layout to the public registry.
+  log "pushing the OCI artifact to the public registry"
+  oci_out=$(gb_cli catalogue push-oci "$layout" \
+    --registry "$PUBLIC_OCI_URL" \
+    --repository "$org/$repo" \
+    --tag "$version")
+
+  digest=${oci_out##*@}
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] \
+    || die "unexpected push-oci output: $oci_out"
+  oci_ref="$PUBLIC_OCI_URL/$org/$repo:$version@$digest"
+
+  printf '\n'
+  printf 'released commit:   %s\n' "$head"
+  printf 'record added in:   %s\n' "$release_commit"
+  printf 'wheel:             %s\n' "$wheel"
+  printf 'oci:               %s\n' "$oci_ref"
+}
+
+# check_clone WORK TOKEN URL -- refuse unless WORK is clean main at origin/main.
+check_clone() {
+  local work=${1:?working clone required}
+  local token=${2:?token required}
+  local url=${3:?origin URL required}
+  local branch dirty local_head remote_head
+
+  [[ -d "$work/.git" ]] \
+    || die "refusing: no working clone at $work; run bin/seed-repos first"
+
+  branch=$(git -C "$work" symbolic-ref --quiet --short HEAD 2>/dev/null) || branch=''
+  if [[ "$branch" != main ]]; then
+    die "refusing: working clone is on '${branch:-a detached HEAD}', not main"
+  fi
+
+  dirty=$(git -C "$work" status --porcelain)
+  if [[ -n "$dirty" ]]; then
+    printf '%s\n' "$dirty" >&2
+    die "refusing: working clone has uncommitted changes"
+  fi
+
+  if ! git -C "$work" remote get-url origin >/dev/null 2>&1; then
+    die "refusing: working clone has no origin remote; run bin/seed-repos first"
+  fi
+  set_git_remote "$work" origin "$url"
+
+  if ! git_with_token "$work" "$token" fetch -q origin; then
+    die "refusing: cannot fetch origin"
+  fi
+
+  local_head=$(git -C "$work" rev-parse HEAD)
+  remote_head=$(git -C "$work" rev-parse --verify --quiet origin/main) \
+    || die "refusing: origin/main does not exist"
+  if [[ "$local_head" != "$remote_head" ]]; then
+    die "refusing: HEAD $local_head does not match origin/main $remote_head"
+  fi
+}
+
+main "$@"

@@ -64,6 +64,44 @@ Organisations created by `demo-up`:
 - `public-git`: `acme`, `granite`, `community`
 - `internal-git`: `mirrors`, `security`, `platform`
 
+## Release and promotion
+
+After `bash bin/demo-up`, seed the toy catalogues into the public git host:
+
+```shell
+bash bin/seed-repos
+```
+
+These scripts run `bin/gb`, which runs this checkout's `gb` CLI, and only ever
+talk to the local services listed above.
+
+- `bin/seed-repos` — create the `acme/eval-steps` and `granite/core`
+  repositories on `public-git` (an existing repository is left alone), keep a
+  working clone of each under `.state/work/<org>/<repo>`, and push `main`.
+  It is idempotent.
+- `bin/release-job <org>/<repo>` — the stand-in for a protected release
+  workflow. It refuses unless the working clone is a clean `main` that matches
+  the public origin, signs a release record with the organisation's CI key,
+  commits it as `release: <name> <version>`, packages the release, publishes
+  the wheel to `public-pypi` and pushes the OCI artifact to `public-oci`. It
+  prints the release commit, the commit named in the record, the wheel and the
+  OCI reference with its digest.
+- `bin/promote <org>/<repo> <version> [--no-approve]` — the security team's
+  intake. It fetches and verifies the release through `public-pypi`,
+  re-publishes the same wheel to `internal-pypi`, mirrors the OCI artifact to
+  `internal-oci` and the git history to `internal-git`
+  (`mirrors/<org>-<repo>`), then commits a signed approval under
+  `approvals/<catalogue>/<version>.json` to the `security/approvals`
+  repository. `--no-approve` leaves the release unapproved.
+
+A typical run:
+
+```shell
+bash bin/seed-repos
+bash bin/release-job acme/eval-steps
+bash bin/promote acme/eval-steps 1.0.0
+```
+
 ## Stop
 
 ```shell

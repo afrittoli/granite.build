@@ -232,8 +232,8 @@ wait_for_services() {
   wait_http "$(service_url internal-git)/api/healthz" 120
 
   log "waiting for pypiserver (up to 120s each)"
-  wait_http "http://$DEMO_USER:$DEMO_PASSWORD@127.0.0.1:8081/simple/" 120
-  wait_http "http://$DEMO_USER:$DEMO_PASSWORD@127.0.0.1:8082/simple/" 120
+  wait_http "http://$DEMO_USER:$DEMO_PASSWORD@${PUBLIC_PYPI_URL#*://}/simple/" 120
+  wait_http "http://$DEMO_USER:$DEMO_PASSWORD@${INTERNAL_PYPI_URL#*://}/simple/" 120
 
   log "waiting for zot (up to 120s each)"
   wait_http "$(service_url public-oci)/v2/" 120
@@ -243,12 +243,12 @@ wait_for_services() {
 print_summary() {
   printf '\n'
   printf '%-14s %-30s %s\n' 'SERVICE' 'URL' 'STANDS IN FOR'
-  printf '%-14s %-30s %s\n' 'public-git' 'http://127.0.0.1:3001/' 'github.com'
-  printf '%-14s %-30s %s\n' 'internal-git' 'http://127.0.0.1:3002/' 'internal git host'
-  printf '%-14s %-30s %s\n' 'public-pypi' 'http://127.0.0.1:8081/simple/' 'PyPI'
-  printf '%-14s %-30s %s\n' 'internal-pypi' 'http://127.0.0.1:8082/simple/' 'internal Python index'
-  printf '%-14s %-30s %s\n' 'public-oci' 'http://127.0.0.1:5001/v2/' 'public OCI registry'
-  printf '%-14s %-30s %s\n' 'internal-oci' 'http://127.0.0.1:5002/v2/' 'internal OCI registry'
+  printf '%-14s %-30s %s\n' 'public-git' "$PUBLIC_GIT_URL/" 'github.com'
+  printf '%-14s %-30s %s\n' 'internal-git' "$INTERNAL_GIT_URL/" 'internal git host'
+  printf '%-14s %-30s %s\n' 'public-pypi' "$PUBLIC_PYPI_URL/simple/" 'PyPI'
+  printf '%-14s %-30s %s\n' 'internal-pypi' "$INTERNAL_PYPI_URL/simple/" 'internal Python index'
+  printf '%-14s %-30s %s\n' 'public-oci' "$PUBLIC_OCI_URL/v2/" 'public OCI registry'
+  printf '%-14s %-30s %s\n' 'internal-oci' "$INTERNAL_OCI_URL/v2/" 'internal OCI registry'
   printf '\n'
   printf 'Forgejo admin:    %s (password: %s/forgejo-admin-password)\n' \
     "$FORGEJO_ADMIN" "$STATE_DIR"

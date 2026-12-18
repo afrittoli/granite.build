@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Run the gb CLI from this checkout.  The repository root is found from this
+# script's own location, so the demo works from any working directory and
+# from the main checkout or a worktree.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd -- "$SCRIPT_DIR/../../.." && pwd)
+
+PYTHONPATH="$REPO_ROOT/src" exec "${GB_PYTHON:-python3}" -m gbcli "$@"

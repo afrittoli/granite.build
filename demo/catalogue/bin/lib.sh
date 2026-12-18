@@ -4,9 +4,31 @@
 # Shared helpers for the local catalogue demo. Source this file; do not run it.
 
 DEMO_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# This file lives in demo/catalogue/bin, so two levels up is the repository root.
+REPO_ROOT=$(cd -- "$DEMO_DIR/../.." && pwd)
 STATE_DIR="$DEMO_DIR/.state"
 COMPOSE_FILE="$DEMO_DIR/compose.yaml"
 PROJECT_NAME=${DEMO_PROJECT_NAME:-gb-demo-catalogue}
+
+# The one and only gb CLI of this checkout.
+GB_BIN="$DEMO_DIR/bin/gb"
+
+# gb_cli ARGS... -- run this checkout's CLI through the bin/gb shim.  Calling
+# it with bash keeps the scripts working even when the executable bit has not
+# been set on a fresh checkout.
+gb_cli() {
+  bash "$GB_BIN" "$@"
+}
+
+# Every URL any script in this directory may use.  They are all local service
+# URLs; nothing else is reachable from the demo.  Keep them here: the other
+# scripts compose their endpoints from these variables.
+PUBLIC_GIT_URL='http://127.0.0.1:3001'
+INTERNAL_GIT_URL='http://127.0.0.1:3002'
+PUBLIC_PYPI_URL='http://127.0.0.1:8081'
+INTERNAL_PYPI_URL='http://127.0.0.1:8082'
+PUBLIC_OCI_URL='http://127.0.0.1:5001'
+INTERNAL_OCI_URL='http://127.0.0.1:5002'
 
 log() { printf '[demo] %s\n' "$*" >&2; }
 
@@ -15,17 +37,177 @@ die() { printf '[demo] error: %s\n' "$*" >&2; exit 1; }
 # service_url SERVICE -- print the host-side base URL of a compose service.
 service_url() {
   case "${1:-}" in
-    public-git)    printf '%s\n' 'http://127.0.0.1:3001' ;;
-    internal-git)  printf '%s\n' 'http://127.0.0.1:3002' ;;
-    public-pypi)   printf '%s\n' 'http://127.0.0.1:8081' ;;
-    internal-pypi) printf '%s\n' 'http://127.0.0.1:8082' ;;
-    public-oci)    printf '%s\n' 'http://127.0.0.1:5001' ;;
-    internal-oci)  printf '%s\n' 'http://127.0.0.1:5002' ;;
+    public-git)    printf '%s\n' "$PUBLIC_GIT_URL" ;;
+    internal-git)  printf '%s\n' "$INTERNAL_GIT_URL" ;;
+    public-pypi)   printf '%s\n' "$PUBLIC_PYPI_URL" ;;
+    internal-pypi) printf '%s\n' "$INTERNAL_PYPI_URL" ;;
+    public-oci)    printf '%s\n' "$PUBLIC_OCI_URL" ;;
+    internal-oci)  printf '%s\n' "$INTERNAL_OCI_URL" ;;
     *)
       printf '[demo] error: unknown service %s\n' "${1:-}" >&2
       return 1
       ;;
   esac
+}
+
+# require_file PATH -- die unless PATH is a non-empty file.
+require_file() {
+  local path=${1:?path required}
+  [[ -s "$path" ]] || die "missing $path (run bin/demo-up first)"
+}
+
+# git_auth_url BASE TOKEN PATH -- print an HTTP clone URL for demo-admin.
+# The token is only ever passed as an argument; callers must not echo the
+# result.  BASE is one of the *_GIT_URL variables above.
+git_auth_url() {
+  local base=${1:?base URL required}
+  local token=${2:?token required}
+  local path=${3:?repository path required}
+  printf 'http://demo-admin:%s@%s/%s\n' "$token" "${base#*://}" "$path"
+}
+
+# git_with_token DIR TOKEN ARGS... -- run git in DIR, hiding TOKEN from output.
+# Git prints remote URLs (credentials included) in some messages, so every
+# git call that talks to a git host goes through here.
+git_with_token() {
+  local dir=${1:?directory required}
+  local token=${2:?token required}
+  shift 2
+  local output status
+
+  if output=$(git -C "$dir" "$@" 2>&1); then
+    status=0
+  else
+    status=$?
+  fi
+
+  output=${output//"$token"/***}
+  if [[ -n "$output" ]]; then
+    printf '%s\n' "$output" >&2
+  fi
+  return "$status"
+}
+
+# set_git_remote DIR NAME URL -- add or update a remote.
+set_git_remote() {
+  local dir=${1:?directory required}
+  local name=${2:?remote name required}
+  local url=${3:?remote URL required}
+
+  if git -C "$dir" remote get-url "$name" >/dev/null 2>&1; then
+    git -C "$dir" remote set-url "$name" "$url"
+  else
+    git -C "$dir" remote add "$name" "$url"
+  fi
+}
+
+# git_commit_as DIR NAME EMAIL MESSAGE -- commit with an explicit identity.
+git_commit_as() {
+  local dir=${1:?directory required}
+  local name=${2:?name required}
+  local email=${3:?email required}
+  local message=${4:?message required}
+
+  GIT_AUTHOR_NAME="$name" GIT_AUTHOR_EMAIL="$email" \
+  GIT_COMMITTER_NAME="$name" GIT_COMMITTER_EMAIL="$email" \
+    git -C "$dir" commit -q -m "$message"
+}
+
+# gb_python ARGS... -- run the Python that runs bin/gb, with gbcommon on the path.
+gb_python() {
+  PYTHONPATH="$REPO_ROOT/src" "${GB_PYTHON:-python3}" "$@"
+}
+
+# sha256_file FILE -- print the lowercase hex SHA-256 of FILE's bytes.
+sha256_file() {
+  gb_python - "${1:?file required}" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())
+PY
+}
+
+# catalogue_field ROOT FIELD -- print a field (name, version) of catalogue.yaml.
+# Uses the catalogue loader so the value is validated exactly as releases see it.
+catalogue_field() {
+  local root=${1:?catalogue root required}
+  local field=${2:?field required}
+
+  gb_python - "$root" "$field" <<'PY'
+import sys
+from pathlib import Path
+
+from gbcommon.catalogue.release import load_catalogue
+
+manifest = load_catalogue(Path(sys.argv[1]))
+print(getattr(manifest, sys.argv[2]))
+PY
+}
+
+# forgejo_api_status SVC METHOD PATH BODY_FILE [JSON] -- call a Forgejo REST
+# endpoint, write the response body to BODY_FILE and print the HTTP status
+# code.  Unlike forgejo_api this exposes the code, so a caller can tell a 409
+# ("already exists") from a real failure without reading the body.
+forgejo_api_status() {
+  local svc=${1:?service required}
+  local method=${2:?method required}
+  local path=${3:?path required}
+  local body_file=${4:?body file required}
+  local data=${5:-}
+  local base token_file password_file
+  local args code
+
+  base=$(service_url "$svc") || return 1
+  token_file="$STATE_DIR/$svc.token"
+  password_file="$STATE_DIR/forgejo-admin-password"
+
+  args=(-sS -X "$method" -H 'Accept: application/json')
+  if [[ -s "$token_file" ]]; then
+    args+=(-H "Authorization: token $(<"$token_file")")
+  elif [[ -s "$password_file" ]]; then
+    args+=(-u "demo-admin:$(<"$password_file")")
+  fi
+  if [[ -n "$data" ]]; then
+    args+=(-H 'Content-Type: application/json' --data "$data")
+  fi
+
+  code=$(curl "${args[@]}" -o "$body_file" -w '%{http_code}' "$base$path") \
+    || return 1
+  printf '%s\n' "$code"
+}
+
+# ensure_forgejo_repo SVC ORG REPO -- create a repository, ignoring a 409.
+ensure_forgejo_repo() {
+  local svc=${1:?service required}
+  local org=${2:?organisation required}
+  local repo=${3:?repository required}
+  local payload body_file code body
+
+  body_file=$(mktemp "${TMPDIR:-/tmp}/gb-demo-forgejo.XXXXXX")
+  payload=$(printf '{"name":"%s","private":false}' "$repo")
+
+  if ! code=$(forgejo_api_status "$svc" POST \
+      "/api/v1/orgs/$org/repos" "$body_file" "$payload"); then
+    rm -f "$body_file"
+    die "cannot reach $svc to create $org/$repo"
+  fi
+
+  case "$code" in
+    2??)
+      log "created repository $org/$repo on $svc"
+      ;;
+    409)
+      log "repository $org/$repo already exists on $svc"
+      ;;
+    *)
+      body=$(<"$body_file")
+      rm -f "$body_file"
+      die "failed to create $org/$repo on $svc (HTTP $code): $body"
+      ;;
+  esac
+  rm -f "$body_file"
 }
 
 # detect_compose -- fill the COMPOSE array with the compose command to use.
@@ -125,3 +307,9 @@ compose_exec() {
 
   "${COMPOSE[@]}" "${args[@]}" -u git "$svc" "$@"
 }
+
+# The demo's throwaway repos are never signed, whatever the user's global git
+# config says (commit signing through an agent would prompt or fail here).
+export GIT_CONFIG_COUNT=2
+export GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
+export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
