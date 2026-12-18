@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# demo-server start|stop|status|restart -- a standalone gbserver for the
+# catalogue scenarios, on its own port and with its own home and data dirs, so
+# it never touches a gbserver you run for other work.
+#
+# The server trusts the demo CI keys (acme-ci, granite-ci), reads release
+# records from the records repos, and allows catalogues from localhost only.
+# Catalogues are fetched over git+file from bare mirrors of the public demo git
+# host (kept under .state/git by the scenarios): the demo git host speaks plain
+# HTTP, and the server fetches git over https, ssh or file.
+#
+# Everything it writes is under .state/server (git-ignored).
+set -euo pipefail
+
+# shellcheck source=lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+
+SERVER_PORT=${DEMO_SERVER_PORT:-8091}
+SERVER_DIR="$STATE_DIR/server"
+SERVER_URL="http://127.0.0.1:$SERVER_PORT"
+PID_FILE="$SERVER_DIR/gbserver.pid"
+LOG_FILE="$SERVER_DIR/gbserver.log"
+SPACE_DIR="$SERVER_DIR/space"
+DEPLOYMENT="$SERVER_DIR/deployment.yaml"
+
+# write_deployment -- the server's catalogue settings.  Paths are written at
+# run time under .state, never committed.
+# The community entry is a copy of acme's steps. The server expects its
+# releases to be signed by acme-ci; scenario 5 signs one with the mallory key,
+# which no signer entry trusts.
+write_deployment() {
+  local out=${1:-$DEPLOYMENT}
+  mkdir -p "$SERVER_DIR"
+  local git="$STATE_DIR/git"
+  cat >"$out" <<EOF
+catalogues_enabled: true
+catalogue_store_dir: $SERVER_DIR/store
+catalogue_allowed_hosts: [localhost]
+catalogue_policy: fail
+catalogue_trusted_signers:
+  - name: acme-ci
+    public_key_file: $STATE_DIR/keys/acme-ci.pub
+    catalogues:
+      - git+file://$git/acme/eval-steps.git
+      - git+file://$git/community/eval-steps.git
+  - name: granite-ci
+    public_key_file: $STATE_DIR/keys/granite-ci.pub
+    catalogues: [git+file://$git/granite/core.git]
+catalogue_record_sources:
+  - uri: git+file://$git/acme/eval-steps.git
+    sources:
+      - kind: git
+        uri: git+file://$git/acme/eval-steps-releases.git
+  - uri: git+file://$git/granite/core.git
+    sources:
+      - kind: git
+        uri: git+file://$git/granite/core-releases.git
+  - uri: git+file://$git/community/eval-steps.git
+    sources:
+      - kind: git
+        uri: git+file://$git/community/eval-steps-releases.git
+EOF
+}
+
+# ensure_space -- the space the scenarios pin catalogues in.  The scenarios
+# rewrite its catalogues: list with bin/demo-pin.
+ensure_space() {
+  mkdir -p "$SPACE_DIR"
+  [[ -s "$SPACE_DIR/space.yaml" ]] && return 0
+  cat >"$SPACE_DIR/space.yaml" <<EOF
+name: catalogue-demo
+secret_manager:
+  type: local
+  config: {}
+# Environments and monitors only: the toy steps come from catalogues.
+base_uris:
+  - file://$REPO_ROOT/configurations/assets
+catalogues: []
+EOF
+}
+
+is_up() {
+  curl -fsS --max-time 3 -o /dev/null "$SERVER_URL/api/v1" 2>/dev/null
+}
+
+start() {
+  if is_up; then
+    local fresh="$SERVER_DIR/deployment.yaml.new"
+    write_deployment "$fresh"
+    if cmp -s "$fresh" "$DEPLOYMENT"; then
+      rm -f "$fresh"
+      log "demo gbserver already running at $SERVER_URL"
+      return 0
+    fi
+    rm -f "$fresh"
+    log "the demo gbserver settings changed; restarting it"
+    stop
+    sleep 1
+  fi
+  require_file "$STATE_DIR/keys/acme-ci.pub"
+  write_deployment
+  ensure_space
+  mkdir -p "$SERVER_DIR/home" "$SERVER_DIR/data"
+  log "starting demo gbserver at $SERVER_URL (log: .state/server/gbserver.log)"
+  (
+    cd "$REPO_ROOT"
+    GB_HOME_DIR="$SERVER_DIR/home" \
+    GBSERVER_DATA_DIR="$SERVER_DIR/data" \
+    GBSERVER_DEPLOYMENT_CONFIG="$DEPLOYMENT" \
+    PYTHONPATH="$REPO_ROOT/src" \
+      nohup "${GB_PYTHON:-python3}" -m gbserver standalone \
+        --port "$SERVER_PORT" --host 127.0.0.1 --space-dir "$SPACE_DIR" \
+        >"$LOG_FILE" 2>&1 &
+    echo $! >"$PID_FILE"
+  )
+  local start=$SECONDS
+  until is_up; do
+    if ! kill -0 "$(<"$PID_FILE")" 2>/dev/null; then
+      tail -20 "$LOG_FILE" >&2
+      die "demo gbserver exited; see .state/server/gbserver.log"
+    fi
+    (( SECONDS - start < 120 )) || die "demo gbserver did not come up in 120s"
+    sleep 2
+  done
+  log "demo gbserver is up"
+}
+
+stop() {
+  if [[ -s "$PID_FILE" ]] && kill -0 "$(<"$PID_FILE")" 2>/dev/null; then
+    kill "$(<"$PID_FILE")"
+    log "stopped demo gbserver"
+  fi
+  rm -f "$PID_FILE"
+}
+
+case "${1:-}" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop; sleep 1; start ;;
+  status) if is_up; then echo "up $SERVER_URL"; else echo down; exit 1; fi ;;
+  url) echo "$SERVER_URL" ;;
+  space-dir) echo "$SPACE_DIR" ;;
+  *) die "usage: demo-server start|stop|restart|status|url|space-dir" ;;
+esac

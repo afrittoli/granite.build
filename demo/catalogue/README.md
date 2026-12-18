@@ -110,6 +110,17 @@ bash bin/release-job acme/eval-steps
 bash bin/promote acme/eval-steps 1.0.0
 ```
 
+## Scenarios
+
+`scenarios/` holds one script per demo scenario, recordable as CLI videos, and
+`bin/demo-server` starts the standalone gbserver they use (port 8091, state in
+`.state/server`). See [scenarios/README.md](scenarios/README.md).
+
+```shell
+bash scenarios/run-all.sh
+bash bin/demo-server stop
+```
+
 ## Stop
 
 ```shell
