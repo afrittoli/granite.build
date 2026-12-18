@@ -11,7 +11,7 @@ target_expectations:
     expected_steps:
       - step_uri: space://steps/eval/toy-accuracy@1
         metadata_matches:
-          catalogue: '.*"catalogue": "acme-eval".*"signer": "acme-ci".*'
+          catalogue: '.*"catalogue": "acme-eval".*"config_sha256": "[0-9a-f]{64}".*"signer": "acme-ci".*'
 simulate_step_failure: false
 tests:
   - runner

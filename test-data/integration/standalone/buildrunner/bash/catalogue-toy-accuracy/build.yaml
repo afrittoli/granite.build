@@ -15,3 +15,6 @@ granite.build:
           type: fileset
       steps:
         - step_uri: space://steps/eval/toy-accuracy@1
+          config:
+            limit: 20
+            threshold: 0.7

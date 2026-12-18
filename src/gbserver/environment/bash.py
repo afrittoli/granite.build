@@ -106,8 +106,8 @@ class Bash(Environment):
         secrets + environment.yaml ``env``, populated in ``setup_nohup``) is
         simply its lowest layer here. Ordered lowest->highest above the empty
         declared-secret layer and below the standard set: ``self._env`` <
-        launcher ``env`` < ``config.bash.env`` < the built-in ``LLMB_BASH_*``
-        vars.
+        launcher ``env`` < ``config.bash.env`` < the validated catalogue
+        ``GB_CONFIG_*`` values < the built-in ``LLMB_BASH_*`` vars.
 
         The child does NOT inherit ``os.environ`` — so the standard set's
         GBTEST_ vars are how HF-op mocking reaches the step — and it needs
@@ -117,7 +117,8 @@ class Bash(Environment):
         twin, keeping the legacy ``LLMB_BASH_*`` names for compatibility.
 
         :param kwargs: the launch context; reads ``launcher_config`` (its
-            ``env``), ``bash_config_env`` (``config.bash.env``), ``launch_id``
+            ``env``), ``bash_config_env`` (``config.bash.env``), ``gb_config_env``
+            (the validated catalogue config), ``launch_id``
             (LLMB_BASH_LAUNCH_ID), ``targetsteprun_asset_dir``
             (LLMB_BASH_ASSET_DIR), and ``final_asset_output_dir`` (a late/async
             value exported as LLMB_BASH_OUTPUT_DIR when provided).
@@ -125,6 +126,7 @@ class Bash(Environment):
         """
         launcher_config = kwargs.get("launcher_config") or {}
         bash_config_env = kwargs.get("bash_config_env") or {}
+        gb_config_env = kwargs.get("gb_config_env") or {}
         builtins: Dict[str, str] = {
             "LLMB_BASH_LAUNCH_ID": kwargs.get("launch_id", ""),
             "LLMB_BASH_ASSET_DIR": str(kwargs.get("targetsteprun_asset_dir")),
@@ -137,6 +139,7 @@ class Bash(Environment):
             self._env,
             launcher_config.get("env", {}),
             {str(k): str(v) for k, v in bash_config_env.items()},
+            {str(k): str(v) for k, v in gb_config_env.items()},
             builtins,
         ]
 
@@ -254,6 +257,7 @@ class Bash(Environment):
                 run_metadata=run_metadata,
                 launcher_config=launcher_config,
                 bash_config_env=bash_config_env,
+                gb_config_env=kwargs.get("gb_config_env"),
                 launch_id=launch_id,
                 targetsteprun_asset_dir=targetsteprun_asset_dir,
                 final_asset_output_dir=final_asset_output_dir,

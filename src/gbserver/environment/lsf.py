@@ -823,6 +823,7 @@ class Lsf(Environment):
         env_vars = self.get_launch_env_vars(
             run_metadata=kwargs.get("run_metadata", {}),
             config=kwargs.get("config", {}),
+            gb_config_env=kwargs.get("gb_config_env"),
         )
         # Names of env vars holding injected space secrets (plus the GB_ twins
         # that aliasing mints for LLMB_-prefixed names) — their values must be

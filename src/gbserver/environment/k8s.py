@@ -814,7 +814,10 @@ class K8s(Environment):
         run_metadata = kwargs.get("run_metadata") or {}
         extra_runmetadata_string_values = [
             (f"k8s.env.{k}.value", v)
-            for k, v in self.get_launch_env_vars(run_metadata=run_metadata).items()
+            for k, v in self.get_launch_env_vars(
+                run_metadata=run_metadata,
+                gb_config_env=kwargs.get("gb_config_env"),
+            ).items()
         ]
         extra_runmetadata_string_values.extend(self._label_helm_values(run_metadata))
 

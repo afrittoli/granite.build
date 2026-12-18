@@ -209,6 +209,7 @@ class Runpod(Environment):
                 run_metadata=run_metadata,
                 environment_config=environment_config,
                 launcher_config=launcher_config,
+                gb_config_env=kwargs.get("gb_config_env"),
                 launch_id=launch_id,
                 pod_name=pod_name,
             )

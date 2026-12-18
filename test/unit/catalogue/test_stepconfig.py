@@ -1,0 +1,323 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for catalogue step config validation and GB_CONFIG_* export."""
+
+from pathlib import Path
+
+import pytest
+import yaml
+from gbcommon.catalogue.definition import parse_definition, validate_config
+
+from gbserver.build.targetstep import TargetStep
+from gbserver.catalogue.stepconfig import (
+    config_env,
+    config_env_collisions,
+    config_env_name,
+    config_env_value,
+    config_sha256,
+    extract_config_values,
+    load_definition_for_step,
+)
+from gbserver.environment.environment import Environment
+
+TARGET = "accuracy"
+STEP_URI = "space://steps/eval/toy-accuracy@1"
+
+
+def _definition(**config_overrides: object) -> object:
+    """Parse a definition with limit/threshold/seed config properties."""
+    config = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 10,
+                "description": "Number of examples.",
+            },
+            "threshold": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0.5,
+                "description": "Score threshold.",
+            },
+            "seed": {
+                "type": "integer",
+                "default": 0,
+                "description": "Random seed.",
+            },
+        },
+    }
+    config.update(config_overrides)
+    return parse_definition(
+        {
+            "name": "eval/toy-accuracy",
+            "major": 1,
+            "description": "Toy accuracy.",
+            "config": config,
+            "inputs": {},
+            "outputs": {},
+        },
+        source="definition.yaml",
+    )
+
+
+def _targetstep(
+    defn: object, merged: dict, lineage: object = None, definition_error: str = ""
+) -> TargetStep:
+    """Build a bare TargetStep carrying the attributes validation reads."""
+    step = object.__new__(TargetStep)
+    step._catalogue_definition_error = definition_error
+    step.target_name = TARGET
+    step.step_uri = STEP_URI
+    step.catalogue_definition = defn
+    step.catalogue_lineage = lineage
+    step.catalogue_config = {}
+    step.catalogue_config_env = {}
+    step._merged_step_build_config_unfilled = merged
+    return step
+
+
+class TestEnvEncoding:
+    def test_name_mapping(self):
+        assert config_env_name("limit") == "LIMIT"
+        assert config_env_name("foo-bar") == "FOO_BAR"
+        assert config_env_name("foo.bar baz") == "FOO_BAR_BAZ"
+        assert config_env_name("already_UP") == "ALREADY_UP"
+        assert config_env_name("x86_64") == "X86_64"
+
+    def test_value_encoding(self):
+        assert config_env_value("hello") == "hello"
+        assert config_env_value("") == ""
+        assert config_env_value(True) == "true"
+        assert config_env_value(False) == "false"
+        assert config_env_value(20) == "20"
+        assert config_env_value(0.7) == "0.7"
+        assert config_env_value(None) == "null"
+        assert config_env_value({"b": 1, "a": [1, 2]}) == '{"a":[1,2],"b":1}'
+        assert config_env_value([3, 1]) == "[3,1]"
+
+    def test_env_entries(self):
+        assert config_env({"limit": 20, "threshold": 0.7}) == {
+            "GB_CONFIG_LIMIT": "20",
+            "GB_CONFIG_THRESHOLD": "0.7",
+        }
+
+    def test_collisions(self):
+        assert config_env_collisions({"foo-bar": 1, "foo_bar": 2}) == [
+            ("FOO_BAR", "foo-bar", "foo_bar")
+        ]
+        assert config_env_collisions({"a": 1, "b": 2}) == []
+
+    def test_sha256_is_canonical(self):
+        values = {"threshold": 0.7, "limit": 20, "seed": 0}
+        assert config_sha256(values) == config_sha256(
+            {"seed": 0, "limit": 20, "threshold": 0.7}
+        )
+
+
+class TestExtract:
+    def test_reserved_keys_are_excluded(self):
+        merged = {
+            "limit": 20,
+            "threshold": 0.7,
+            "gb": {"use_basestep": True},
+            "bash": {"env": {"X": "1"}},
+            "compute_config": {"num_nodes": 1},
+            "retry_enabled_default": False,
+            "retry_transparently_default": True,
+            "workload": {"path": "x"},
+            "launcher_config": {"env": {}},
+            "environment_config": {},
+            "monitor_config": {},
+            "name": "x",
+            "type": "custom",
+            "inputs": {},
+            "outputs": {},
+            "validators": {},
+            "environment_configs": {},
+        }
+        assert extract_config_values(merged) == {"limit": 20, "threshold": 0.7}
+
+    def test_extract_deep_copies(self):
+        merged = {"opts": {"nested": [1]}}
+        values = extract_config_values(merged)
+        values["opts"]["nested"].append(2)
+        assert merged["opts"] == {"nested": [1]}
+
+
+class TestValidateConfigDefaults:
+    def test_defaults_are_applied_in_place(self):
+        defn = _definition()
+        values = {"limit": 20}
+        assert validate_config(defn, values) == []
+        assert values == {"limit": 20, "threshold": 0.5, "seed": 0}
+
+    def test_defaults_do_not_override_given_values(self):
+        defn = _definition()
+        values = {"limit": 3, "threshold": 0.9}
+        assert validate_config(defn, values) == []
+        assert values == {"limit": 3, "threshold": 0.9, "seed": 0}
+
+
+class TestTargetStepCatalogueConfig:
+    def test_valid_values_defaults_and_lineage_hash(self):
+        defn = _definition()
+        step = _targetstep(
+            defn,
+            {"limit": 20, "threshold": 0.7, "gb": {"use_basestep": True}},
+            lineage={"step": "eval/toy-accuracy", "major": 1},
+        )
+        errors = step._validate_catalogue_config()
+        assert errors.is_valid()
+        assert step.catalogue_config == {"limit": 20, "threshold": 0.7, "seed": 0}
+        assert step.catalogue_config_env == {
+            "GB_CONFIG_LIMIT": "20",
+            "GB_CONFIG_THRESHOLD": "0.7",
+            "GB_CONFIG_SEED": "0",
+        }
+        assert step.catalogue_lineage["config_sha256"] == config_sha256(
+            {"limit": 20, "threshold": 0.7, "seed": 0}
+        )
+
+    @pytest.mark.parametrize(
+        "merged, field",
+        [
+            ({"limit": 0}, "limit"),
+            ({"limit": "x"}, "limit"),
+            ({"bogus": 1}, "bogus"),
+        ],
+    )
+    def test_invalid_values_name_target_step_and_field(self, merged, field):
+        step = _targetstep(_definition(), merged)
+        errors = step._validate_catalogue_config()
+        assert not errors.is_valid()
+        message = str(errors)
+        assert TARGET in message
+        assert STEP_URI in message
+        assert field in message
+        assert step.catalogue_config_env == {}
+        assert step.catalogue_lineage is None
+
+    def test_name_collision_is_a_validation_error(self):
+        defn = parse_definition(
+            {
+                "name": "eval/toy-accuracy",
+                "major": 1,
+                "description": "Toy.",
+                "config": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "foo-bar": {"type": "integer", "description": "A."},
+                        "foo_bar": {"type": "integer", "description": "B."},
+                    },
+                },
+                "inputs": {},
+                "outputs": {},
+            }
+        )
+        step = _targetstep(defn, {"foo-bar": 1, "foo_bar": 2})
+        errors = step._validate_catalogue_config()
+        assert not errors.is_valid()
+        assert "GB_CONFIG_FOO_BAR" in str(errors)
+        assert step.catalogue_config_env == {}
+
+    def test_missing_definition_is_a_validation_error(self):
+        step = _targetstep(
+            None,
+            {"limit": 20},
+            lineage={"step": "eval/toy", "major": 1},
+            definition_error="catalogue step x has no definition.yaml for eval/toy@1 in /d",
+        )
+        errors = step._validate_catalogue_config()
+        assert not errors.is_valid()
+        assert f"Target `{TARGET}` step `{STEP_URI}`" in str(errors)
+        assert "no definition.yaml" in str(errors)
+        assert step.catalogue_config_env == {}
+
+    def test_base_uris_step_is_unaffected(self):
+        step = _targetstep(None, {"limit": 0, "anything": object()})
+        errors = step._validate_catalogue_config()
+        assert errors.is_valid()
+        assert step.catalogue_config == {}
+        assert step.catalogue_config_env == {}
+        assert step.catalogue_lineage is None
+
+
+class TestLoadDefinitionForStep:
+    def test_direct_definition(self, tmp_path: Path):
+        step_dir = tmp_path / "eval" / "toy"
+        step_dir.mkdir(parents=True)
+        (step_dir / "definition.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": "eval/toy",
+                    "major": 1,
+                    "description": "Toy.",
+                    "config": {"type": "object", "properties": {}},
+                    "inputs": {},
+                    "outputs": {},
+                }
+            )
+        )
+        defn = load_definition_for_step(step_dir, "eval/toy", 1)
+        assert defn is not None and defn.ref == "eval/toy@1"
+
+    def test_definitions_dir(self, tmp_path: Path):
+        step_dir = tmp_path / "eval" / "toy"
+        (step_dir / "definitions").mkdir(parents=True)
+        for major in (1, 2):
+            (step_dir / "definitions" / f"{major}.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        "name": "eval/toy",
+                        "major": major,
+                        "description": "Toy.",
+                        "config": {"type": "object", "properties": {}},
+                        "inputs": {},
+                        "outputs": {},
+                    }
+                )
+            )
+        defn = load_definition_for_step(step_dir, "eval/toy", 2)
+        assert defn is not None and defn.major == 2
+        assert load_definition_for_step(step_dir, "eval/toy", 3) is None
+
+
+class _DummyEnvironment(Environment):
+    """An environment whose layers are a config layer then a built-in layer."""
+
+    def _launch_env_layers(self, **kwargs):
+        return [{"GB_CONFIG_LIMIT": "1", "LOW": "1"}, {"BUILTIN": "1"}]
+
+
+class TestLaunchEnvPrecedence:
+    def test_shared_composer_puts_gb_config_below_builtins(self):
+        env = object.__new__(_DummyEnvironment)
+        composed = env.get_launch_env_vars(
+            run_metadata={}, gb_config_env={"GB_CONFIG_LIMIT": "20"}
+        )
+        assert composed["GB_CONFIG_LIMIT"] == "20"
+        assert composed["LOW"] == "1"
+        assert composed["BUILTIN"] == "1"
+
+    def test_bash_layers_put_gb_config_above_bash_env_below_builtins(self):
+        from gbserver.environment.bash import Bash
+
+        bash = object.__new__(Bash)
+        bash._env = {}
+        composed = bash.get_launch_env_vars(
+            run_metadata={"build_id": "b"},
+            launcher_config={"env": {"GB_CONFIG_LIMIT": "5"}},
+            bash_config_env={"GB_CONFIG_LIMIT": "1", "FROM_BASH": "yes"},
+            gb_config_env={"GB_CONFIG_LIMIT": "20"},
+            launch_id="launch",
+            targetsteprun_asset_dir=Path("/tmp/asset"),
+        )
+        assert composed["GB_CONFIG_LIMIT"] == "20"
+        assert composed["FROM_BASH"] == "yes"
+        assert composed["LLMB_BASH_LAUNCH_ID"] == "launch"
+        assert composed["GB_BASH_LAUNCH_ID"] == "launch"

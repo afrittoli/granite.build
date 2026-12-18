@@ -4849,6 +4849,7 @@ class Skypilot(SkypilotLaunchConfigCheck, Environment):
                 run_metadata=run_metadata,
                 launcher_config=launcher_config,
                 config=config,
+                gb_config_env=kwargs.get("gb_config_env"),
                 launch_id=launch_id,
                 cluster_name=cluster_name,
                 build_workdir=build_workdir,

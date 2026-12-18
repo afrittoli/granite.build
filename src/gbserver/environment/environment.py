@@ -980,7 +980,11 @@ class Environment(ABC):
         2. **Environment layers** (mid) — the dicts from
            :meth:`_launch_env_layers`, applied in the returned order (e.g.
            launcher ``envs``, ``config`` env overrides, built-in
-           ``LLMB_*``/``GB_*`` launcher vars).
+           ``LLMB_*``/``GB_*`` launcher vars). When the launch carries a
+           validated catalogue config (``gb_config_env``), its ``GB_CONFIG_*``
+           layer is inserted here, immediately below the environment's
+           built-in (last) layer, unless ``_launch_env_layers`` already placed
+           it (Bash does, at the same position).
         3. **Standard cross-environment set** (highest, always applied) — the
            ``GBTEST_`` test-control vars from the server's own environment
            (e.g. GBTEST_MOCK_HF, forwarded so a step in a detached env mocks the
@@ -1002,7 +1006,9 @@ class Environment(ABC):
             emitted.
         :param kwargs: launch-time context (e.g. ``config``, ``launcher_config``,
             ``launch_id``); forwarded verbatim, alongside ``run_metadata``, to
-            both hooks so each environment can pluck what it needs.
+            both hooks so each environment can pluck what it needs. The
+            validated catalogue config arrives as ``gb_config_env`` (already
+            encoded ``GB_CONFIG_*`` entries); see the layer note above.
         :returns: a ``{name: str_value}`` dict; each run_metadata-derived var is
             included only when its value is truthy, coerced with ``str()``.
         :raises ValueError: if a declared-secret mapping omits ``env_name`` or
@@ -1016,7 +1022,20 @@ class Environment(ABC):
         if mappings:
             env.update(self._resolve_declared_secret_env_vars(mappings, self.secrets))
         # (mid) Environment layers, applied low->high in the returned order.
-        for layer in self._launch_env_layers(**hook_kwargs):
+        layers = list(self._launch_env_layers(**hook_kwargs))
+        # A validated catalogue config belongs above the env's config/launcher
+        # layers but below its built-in (last) layer. Environments that place
+        # it themselves (Bash) already have an identical layer there, so don't
+        # add it twice; every other environment gets it here.
+        gb_config_layer = {
+            str(k): str(v) for k, v in (hook_kwargs.get("gb_config_env") or {}).items()
+        }
+        if gb_config_layer and gb_config_layer not in layers:
+            if layers:
+                layers = [*layers[:-1], gb_config_layer, layers[-1]]
+            else:
+                layers = [gb_config_layer]
+        for layer in layers:
             env.update(layer)
         # (highest) Standard cross-environment set: GBTEST_ vars then
         # run_metadata-derived vars (e.g. GB_BUILD_ID). Applied last so it wins.

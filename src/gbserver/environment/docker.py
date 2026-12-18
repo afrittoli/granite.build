@@ -913,6 +913,7 @@ class Docker(Environment):
                 config=config,
                 launcher_config=launcher_config,
                 docker_config=docker_config,
+                gb_config_env=kwargs.get("gb_config_env"),
                 launch_id=launch_id,
                 container_name=container_name,
             )

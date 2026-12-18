@@ -18,11 +18,19 @@ from typing import Any, Dict, List, Optional, Self, Set
 
 import yaml
 
+from gbcommon.catalogue.definition import StepDefinition, validate_config
 from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
 from gbcommon.utils.template_refs import missing_variables, referenced_variables
 from gbserver.build.buildentity import BuildEntity
 from gbserver.build.step import STEP_FILE_NAME, Step
+from gbserver.catalogue.stepconfig import (
+    config_env,
+    config_env_collisions,
+    config_sha256,
+    extract_config_values,
+    load_definition_for_step,
+)
 from gbserver.environment.environment import Environment
 from gbserver.types.buildconfig import BuildTargetConfig, BuildTargetStepConfig
 from gbserver.types.constants import (
@@ -370,9 +378,24 @@ class TargetStep(BuildEntity):
             )
             self.step_uri = targetstep.step_uri
             # Where a catalogue step came from, for lineage (None otherwise).
-            self.catalogue_lineage = SpaceURI.catalogue_lineage(
-                str(targetstep.step_uri)
-            )
+            # Copy the record: the config hash is added to this step's copy
+            # after validation, not to the resolver's thread-local record.
+            lineage = SpaceURI.catalogue_lineage(str(targetstep.step_uri))
+            self.catalogue_lineage = dict(lineage) if lineage else None
+            # The definition.yaml contract, when the step came from a
+            # catalogue; its config is validated in validate() and exported
+            # to the launch env. None for a base_uris step.
+            self.catalogue_definition: Optional[StepDefinition] = None
+            self.catalogue_config: Dict[str, Any] = {}
+            self.catalogue_config_env: Dict[str, str] = {}
+            # Reported by validate(), so a missing definition fails validation
+            # like an unknown step, before anything launches.
+            self._catalogue_definition_error = ""
+            if self.catalogue_lineage:
+                try:
+                    self.catalogue_definition = self._load_catalogue_definition()
+                except ValueError as exc:
+                    self._catalogue_definition_error = str(exc)
             self.target_name = target_name
             self.target_step_index = target_step_index
             self.environment = environment
@@ -733,6 +756,114 @@ class TargetStep(BuildEntity):
             "ignore_paths_final_fill": ignore_paths,
         }
 
+    def _load_catalogue_definition(self: Self) -> Optional[StepDefinition]:
+        """Load the ``definition.yaml`` of this catalogue step.
+
+        The step directory is recorded by the resolver when it serves the
+        step (the implementation directory's parent). As a fallback, derive
+        it from the resolved step URI.
+
+        Returns:
+            The parsed definition.
+
+        Raises:
+            ValueError: If the lineage is incomplete or the step's definition
+                cannot be found; validate() reports it as a validation error.
+        """
+        lineage = self.catalogue_lineage or {}
+        name = str(lineage.get("step") or "")
+        major = lineage.get("major")
+        if not name or not isinstance(major, int):
+            raise ValueError(
+                f"catalogue step {self.step_uri} has incomplete lineage "
+                "(no step name or major)"
+            )
+        step_dir = SpaceURI.catalogue_step_dir(str(self.step_uri))
+        if step_dir is None:
+            resolved = getattr(self.step.stepasset.uri, "uri", None)
+            path = getattr(resolved, "path", "") if resolved is not None else ""
+            if not path:
+                raise ValueError(
+                    f"catalogue step {self.step_uri}: cannot locate its step directory"
+                )
+            step_dir = str(Path(path).parent)
+        defn = load_definition_for_step(Path(step_dir), name, major)
+        if defn is None:
+            raise ValueError(
+                f"catalogue step {self.step_uri} has no definition.yaml for "
+                f"{name}@{major} in {step_dir}"
+            )
+        return defn
+
+    def _merged_config_for_catalogue(self: Self) -> Dict[str, Any]:
+        """Return the step's merged ``config:`` mapping for validation.
+
+        ``_merged_step_build_config_unfilled`` is the step-default + step.yaml
+        + build.yaml merge (before runtime template filling). Fall back to
+        the full config's ``config`` for steps that did not use the base
+        step, and to an empty mapping when neither exists.
+        """
+        merged = getattr(self, "_merged_step_build_config_unfilled", None)
+        if isinstance(merged, dict):
+            return merged
+        full_config = getattr(self, "full_config", None)
+        if isinstance(full_config, dict):
+            config = full_config.get(CONFIG_KEY)
+            if isinstance(config, dict):
+                return config
+        return {}
+
+    def _validate_catalogue_config(self: Self) -> GBValidationErrors:
+        """Validate the definition-owned config of a catalogue step.
+
+        The values are the merged ``config:`` keys outside
+        :data:`RESERVED_CONFIG_KEYS`. They are validated against the step's
+        ``definition.yaml`` schema (defaults are applied by
+        :func:`validate_config`); on success the effective values and their
+        ``GB_CONFIG_<NAME>`` encoding are kept for the launch, and the
+        lineage gains ``config_sha256``.
+
+        A ``base_uris`` step has no definition and is not checked.
+
+        Returns:
+            The validation errors; empty when the step is not from a
+            catalogue or its config is valid.
+        """
+        errors = GBValidationErrors()
+        if self._catalogue_definition_error:
+            errors.add(
+                err=f"Target `{self.target_name}` step `{self.step_uri}`: "
+                f"{self._catalogue_definition_error}"
+            )
+            return errors
+        defn = self.catalogue_definition
+        if defn is None:
+            return errors
+        values = extract_config_values(self._merged_config_for_catalogue())
+        messages = validate_config(defn, values)
+        for message in messages:
+            errors.add(
+                err=f"Target `{self.target_name}` step `{self.step_uri}`: {message}"
+            )
+        if messages:
+            return errors
+        collisions = config_env_collisions(values)
+        for suffix, first, second in collisions:
+            errors.add(
+                err=(
+                    f"Target `{self.target_name}` step `{self.step_uri}`: config "
+                    f"fields `{first}` and `{second}` both map to the "
+                    f"environment variable `GB_CONFIG_{suffix}`"
+                )
+            )
+        if collisions:
+            return errors
+        self.catalogue_config = values
+        self.catalogue_config_env = config_env(values)
+        if self.catalogue_lineage is not None:
+            self.catalogue_lineage["config_sha256"] = config_sha256(values)
+        return errors
+
     def _merge_step_configs(self):
 
         targetstep_step_config = self.step.config
@@ -897,6 +1028,10 @@ class TargetStep(BuildEntity):
 
     def validate(self: Self) -> GBValidationErrors:
         errors = GBValidationErrors()
+        # A catalogue step's definition-owned config is validated here, during
+        # build validation, before anything launches. A base_uris step has no
+        # definition and is unaffected.
+        errors.add(self._validate_catalogue_config())
         self_config = self.config
         assert isinstance(self_config, BuildTargetStepConfig)
         build_yaml_step_config = self_config.config

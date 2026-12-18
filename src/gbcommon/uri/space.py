@@ -207,6 +207,12 @@ class SpaceURI(URI):
                 **getattr(SpaceURI._thread_local, "catalogue_lineage", {}),
                 uristr: hit.lineage(),
             }
+            # The step's directory in the catalogue tree, for callers that
+            # need its definition.yaml (the build-time config validation).
+            SpaceURI._thread_local.catalogue_step_dirs = {
+                **getattr(SpaceURI._thread_local, "catalogue_step_dirs", {}),
+                uristr: str(hit.step_dir),
+            }
             return uri
         return None
 
@@ -256,6 +262,7 @@ class SpaceURI(URI):
         """Set the space's pinned catalogues (a ``CataloguePool``), or None."""
         cls._thread_local.catalogues = pool
         cls._thread_local.catalogue_lineage = {}
+        cls._thread_local.catalogue_step_dirs = {}
 
     @classmethod
     def catalogue_lineage(cls, uristr: str) -> Optional[Dict]:
@@ -268,6 +275,23 @@ class SpaceURI(URI):
             The lineage record, or ``None`` when it did not come from a catalogue.
         """
         return getattr(cls._thread_local, "catalogue_lineage", {}).get(uristr)
+
+    @classmethod
+    def catalogue_step_dir(cls, uristr: str) -> Optional[str]:
+        """The catalogue step directory ``uristr`` resolved from.
+
+        This is the directory holding the step's ``definition.yaml`` (the
+        parent of the implementation directory with ``step.yaml``), recorded
+        alongside :meth:`catalogue_lineage`.
+
+        Args:
+            uristr: The ``space://steps/...`` URI as resolved.
+
+        Returns:
+            The step directory, or ``None`` when it did not come from a
+            catalogue.
+        """
+        return getattr(cls._thread_local, "catalogue_step_dirs", {}).get(uristr)
 
     @staticmethod
     def _reject_parent_segments(uri_suffix: str, uristr: str) -> None:
@@ -1291,6 +1315,7 @@ class SpaceURI(URI):
         # A new space starts with no catalogues; set_catalogues adds them.
         cls._thread_local.catalogues = None
         cls._thread_local.catalogue_lineage = {}
+        cls._thread_local.catalogue_step_dirs = {}
 
     @classmethod
     @contextmanager

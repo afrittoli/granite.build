@@ -654,6 +654,10 @@ class TargetStepRun(Run):
                 task_group=tg,
                 targetsteprun_asset_dir=self.dir,
                 setup_ids=list(self.target.setup_ids.keys()),
+                # The validated catalogue config, exported as GB_CONFIG_* by
+                # the environment's launch-env composer (empty for a
+                # base_uris step).
+                gb_config_env=getattr(self_entity, "catalogue_config_env", {}),
                 **self.full_config,
             )
             launch_id = self.launch_task.launch_id  # type: ignore[attr-defined]

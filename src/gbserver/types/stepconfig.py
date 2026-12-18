@@ -14,6 +14,52 @@ from gbserver.types.config import Config
 from gbserver.types.validation import GBValidationErrors, GBValidatorConfig
 
 
+#: Top-level keys of a step's merged ``config:`` that belong to the step
+#: framework or an environment, not to a catalogue step's ``definition.yaml``
+#: config schema. A catalogue step's config values are the remaining keys.
+#:
+#: These are the section names ``StepConfig`` and the environment config
+#: sections already give a meaning to (``gb``, ``workload``, ``compute_config``,
+#: the per-environment ``bash``/``k8s``/``skypilot``/... blocks, the retry
+#: defaults, and the launcher/monitor plumbing), plus the top-level
+#: ``StepConfig`` fields themselves. Keep this in sync with the sections read
+#: from ``config`` across ``gbserver``.
+RESERVED_CONFIG_KEYS = frozenset(
+    {
+        # StepConfig fields (step.yaml top-level sections)
+        "name",
+        "type",
+        "is_dry_run_compatible",
+        "inputs",
+        "outputs",
+        "config",
+        "validators",
+        "environment_configs",
+        # Framework sections
+        "gb",
+        "workload",
+        "lsf",
+        "retry_enabled_default",
+        "retry_transparently_default",
+        # Portable compute and launcher plumbing
+        "compute_config",
+        "launcher_config",
+        "environment_config",
+        "monitor_config",
+        "setup_config",
+        # Environment sections
+        "bash",
+        "docker",
+        "k8s",
+        "K8s",
+        "kubernetes",
+        "skypilot",
+        "Skypilot",
+        "runpod",
+    }
+)
+
+
 class StepType(StrEnum):
     """The type of the step."""
 

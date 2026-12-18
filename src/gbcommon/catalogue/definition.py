@@ -12,6 +12,7 @@ checks a config mapping against the contract's schema.
 """
 
 import re
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
@@ -344,20 +345,49 @@ def _missing_keys(error: ValidationError) -> list[str]:
     return [match.group(1)] if match else []
 
 
+def _apply_defaults(schema: Any, instance: Any) -> None:
+    """Fill missing properties that declare a JSON Schema ``default``.
+
+    Walks ``schema``'s ``properties`` alongside ``instance`` (a mapping), adding
+    a deep copy of each absent property's default, then recurses into the
+    property's own schema. Only mappings are touched; arrays and scalars are
+    left as they are. Mutates ``instance`` in place.
+
+    Args:
+        schema: The (sub)schema whose ``properties`` to apply.
+        instance: The config value at that schema position.
+    """
+    if not isinstance(schema, dict) or not isinstance(instance, dict):
+        return
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return
+    for name, subschema in properties.items():
+        if not isinstance(subschema, dict):
+            continue
+        if name not in instance and "default" in subschema:
+            instance[name] = deepcopy(subschema["default"])
+        if name in instance:
+            _apply_defaults(subschema, instance[name])
+
+
 def validate_config(defn: StepDefinition, config: dict[str, Any]) -> list[str]:
     """Validate a config mapping against a definition's config schema.
 
-    Defaults are not applied; only the given ``config`` is validated.
+    Defaults declared by the schema are applied to ``config`` in place first
+    (missing properties only), so the caller's mapping becomes the effective
+    config on success.
 
     Args:
         defn: The step definition whose config schema to validate against.
-        config: The config mapping to validate.
+        config: The config mapping to validate; defaults are added to it.
 
     Returns:
         The error messages, empty when the config is valid. Each message
         names the field path and the step ref. A validator failure (e.g. an
         unresolvable local ``$ref``) is returned as a message, not raised.
     """
+    _apply_defaults(defn.config, config)
     try:
         validator = Draft202012Validator(defn.config)
         errors = sorted(
