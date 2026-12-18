@@ -691,3 +691,65 @@ def test_cli_add_drops_the_credential_when_the_uri_changes(tmp_path):
         yaml.safe_load(space.read_text())["catalogues"][0]["credential"]
         == "OTHER_TOKEN"
     )
+
+
+# -- overrides use no credential ----------------------------------------------
+
+
+def test_anonymous_fetch_urls_use_no_token(monkeypatch):
+    from gbserver.catalogue import store as store_module
+    from gbserver.utils.git_auth import GitToken
+
+    monkeypatch.setattr(
+        store_module,
+        "service_token",
+        lambda host: GitToken(label="service", token="s3cr3t"),
+    )
+    for uri in (
+        "git+https://git.example.com/acme",
+        "git+ssh://git@git.example.com/acme",
+    ):
+        public = store_module._fetch_urls(uri)
+        assert any(label == "service" for label, _, _ in public)
+        (attempt,) = store_module._fetch_urls(uri, anonymous=True)
+        label, url, env = attempt
+        assert label == "anonymous" and url == "https://git.example.com/acme"
+        assert not any(k.startswith("GIT_CONFIG_KEY") for k in env)
+        assert "s3cr3t" not in repr(env)
+        assert env["GIT_CONFIG_GLOBAL"]  # no credential helper from user config
+
+
+def test_git_override_is_fetched_anonymously_into_the_space_scope(
+    tmp_path, monkeypatch
+):
+    from gbserver.catalogue import store as store_module
+    from gbserver.catalogue.store import space_scope
+
+    released = release_catalogue(tmp_path)
+    calls = []
+    real = store_module._fetch_urls
+
+    def spy(uri, credential=None, anonymous=False):
+        calls.append((credential, anonymous))
+        return real(uri, credential, anonymous)
+
+    monkeypatch.setattr(store_module, "_fetch_urls", spy)
+    resolver = CatalogueResolver(
+        _settings(tmp_path, released), secrets={"ACME_TOKEN": "t"}, space_name="sp"
+    )
+    pool = CataloguePool([CatalogueEntry(**released.entry("acme"))], resolver)
+    pool = pool.with_overrides(
+        override_entries([StepOverride(TOY_ACCURACY, f"{released.uri}@main")])
+    )
+    hit = pool.lookup(TOY_ACCURACY)
+    # both the ls-remote and the fetch: no credential, anonymous
+    assert len(calls) == 2 and all(c == (None, True) for c in calls)
+    store = CatalogueStore(tmp_path / "store")
+    assert hit.catalogue.root == store.tree_dir(
+        released.uri, released.commit, space_scope("sp")
+    )
+    assert not store.has_tree(released.uri, released.commit)  # not shared
+    # the space's own release pin still follows the public rule
+    calls.clear()
+    pool.lookup(TOY_LATENCY)
+    assert calls and all(not anonymous for _, anonymous in calls)

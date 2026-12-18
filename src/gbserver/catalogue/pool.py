@@ -155,7 +155,7 @@ class CataloguePool:
         cached = self._opened_overrides.get(entry)
         if cached is not None:
             return cached
-        opened = self.resolver.open(entry)
+        opened = self.resolver.open(entry, override=True)
         if not opened.live:
             self._opened_overrides[entry] = opened
         return opened

@@ -350,11 +350,14 @@ class CatalogueResolver:
             )
         return GitToken(label=f"secret:{entry.credential}", token=value)
 
-    def open(self, entry: CatalogueEntry) -> OpenCatalogue:
+    def open(self, entry: CatalogueEntry, override: bool = False) -> OpenCatalogue:
         """Open a pinned catalogue.
 
         Args:
             entry: The pin.
+            override: Whether the entry is a build's ``--with-step`` override:
+                a git override is fetched anonymously and stored under the
+                space's own scope.
 
         Returns:
             The catalogue, ready to serve.
@@ -373,11 +376,13 @@ class CatalogueResolver:
                 entry.version,
                 entry.commit,
             )
-        if entry.is_development_pin:
-            return self._open_development_pin(entry)
+        if entry.is_development_pin or override:
+            return self._open_development_pin(entry, override)
         return self._open_git(entry)
 
-    def _open_development_pin(self, entry: CatalogueEntry) -> OpenCatalogue:
+    def _open_development_pin(
+        self, entry: CatalogueEntry, override: bool = False
+    ) -> OpenCatalogue:
         """Open a branch pin, or a commit pinned without a version.
 
         The host allowlist, the credential and the store scope apply as for a
@@ -385,6 +390,11 @@ class CatalogueResolver:
         fetched into the store like a pinned one.  No record source is read
         and no signature is checked: the tree itself is the record, and
         lineage names the signer ``unreleased``.
+
+        A ``--with-step`` override (``override``) is fetched anonymously: any
+        build submitter chooses its uri, so neither the server's service
+        token nor a space secret may be used to read it.  Its tree is kept
+        under the space's own scope, never the shared one.
         """
 
         def fail(reason: str, commit: str = "") -> CatalogueError:
@@ -406,16 +416,22 @@ class CatalogueResolver:
         if host not in allowed:
             raise fail(f"host {host or '(none)'!r} is not in catalogue_allowed_hosts")
         store = self.store()
-        scope = self._scope(entry)
-        credential = self._credential(entry)
+        if override:
+            # A build without a space uses the scope of the empty space name,
+            # which no named space shares.
+            scope, credential = space_scope(self._space_name), None
+        else:
+            scope, credential = self._scope(entry), self._credential(entry)
         commit = entry.commit
         if entry.branch:
             try:
-                commit = store.resolve_branch(entry.uri, entry.branch, credential)
+                commit = store.resolve_branch(
+                    entry.uri, entry.branch, credential, anonymous=override
+                )
             except FetchError as exc:
                 raise fail(f"cannot resolve the branch head: {exc}") from exc
         try:
-            store.fetch(entry.uri, commit, scope, credential)
+            store.fetch(entry.uri, commit, scope, credential, anonymous=override)
         except FetchError as exc:
             raise fail(f"cannot fetch: {exc}", commit) from exc
         root = store.tree_dir(entry.uri, commit, scope)

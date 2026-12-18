@@ -167,6 +167,16 @@ them to try a catalogue change before it is released.
   The overrides travel in the build archive, so a restart of the build uses them again. A step the
   override catalogue does not have fails the build.
 
+  Whoever submits the build chooses the override URI, so the server fetches a `git+https` or
+  `git+ssh` override anonymously over https: it uses neither its service token, nor a space
+  secret, nor an ssh key or git credential helper. A private repo cannot be used as an override.
+  The fetched tree is stored under the space's own store scope, not the shared one.
+
+  A `file://` override and a `git+file://` override read a path on the server host, with the
+  server's file permissions. Any build submitter can name any path the server process can read.
+  That is acceptable only on a development server, which runs on the developer's own machine for
+  the developer's own builds; it is one more reason a production server refuses overrides.
+
 No record source is read and no signature is checked for these pins. Lineage records
 `signer: unreleased`, an empty `version`, the commit that was served (none for `file://`), the
 `branch` of a branch pin, and `override: true` for a `--with-step` override.

@@ -107,18 +107,28 @@ def _run_git(args: List[str], cwd: Path, env: Mapping[str, str]) -> bytes:
     return done.stdout
 
 
-def _fetch_urls(uri: str, credential: Optional[GitToken] = None) -> List[Tuple]:
+#: The environment of an anonymous fetch: no user or global git config, so no
+#: credential helper can supply a token.
+_ANONYMOUS_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def _fetch_urls(
+    uri: str, credential: Optional[GitToken] = None, anonymous: bool = False
+) -> List[Tuple]:
     """``(label, url, env)`` attempts, in order, to fetch from ``uri``.
 
     A public catalogue (``credential`` None) is fetched with the service
     token for its host, else anonymously; a space's secrets are never used
     for it.  A private catalogue passes the token of its ``credential``
     secret: only that token is tried, never the service token, a host-wide
-    secret or anonymous.
+    secret or anonymous.  With ``anonymous`` (a ``--with-step`` override),
+    only one anonymous https attempt is made: no service token, no secret,
+    no ssh key and no credential helper.
 
     Args:
         uri: The catalogue or records repo uri.
         credential: The token of a private catalogue's credential secret.
+        anonymous: Use no credential of the server or the space at all.
     """
     parsed = urlparse(uri)
     path = parsed.path
@@ -128,6 +138,10 @@ def _fetch_urls(uri: str, credential: Optional[GitToken] = None) -> List[Tuple]:
     netloc = host + (f":{parsed.port}" if parsed.port else "")
     https_url = f"https://{netloc}{path}"
     attempts: List[Tuple] = []
+    if anonymous:
+        if parsed.scheme not in ("git+https", "git+ssh"):
+            raise FetchError(f"unsupported catalogue uri scheme {parsed.scheme!r}")
+        return [("anonymous", https_url, dict(_ANONYMOUS_ENV))]
 
     def https_attempts() -> None:
         if credential is not None:
@@ -302,6 +316,7 @@ class CatalogueStore:
         commit: str,
         scope: str = SHARED_SCOPE,
         credential: Optional[GitToken] = None,
+        anonymous: bool = False,
     ) -> None:
         """Fetch the tree of ``commit`` if it is missing under ``scope``.
 
@@ -315,6 +330,7 @@ class CatalogueStore:
             scope: The store scope (``shared``, or a space's own scope).
             credential: The token of a private catalogue's credential secret;
                 None for the public rule (service token, then anonymous).
+            anonymous: Fetch with no credential at all (see :func:`_fetch_urls`).
 
         Raises:
             FetchError: If the commit cannot be fetched.
@@ -326,7 +342,7 @@ class CatalogueStore:
         work = Path(tempfile.mkdtemp(dir=base, prefix=".fetch-"))
         try:
             errors = []
-            for label, url, env in _fetch_urls(uri, credential):
+            for label, url, env in _fetch_urls(uri, credential, anonymous):
                 try:
                     self._fetch_from(url, env, work, commit)
                 except FetchError as exc:
@@ -341,7 +357,11 @@ class CatalogueStore:
             shutil.rmtree(work, ignore_errors=True)
 
     def resolve_branch(
-        self, uri: str, branch: str, credential: Optional[GitToken] = None
+        self,
+        uri: str,
+        branch: str,
+        credential: Optional[GitToken] = None,
+        anonymous: bool = False,
     ) -> str:
         """The commit at the head of ``branch`` of the catalogue at ``uri``.
 
@@ -352,6 +372,7 @@ class CatalogueStore:
             uri: The catalogue uri (``git+https``, ``git+ssh`` or ``git+file``).
             branch: The branch name.
             credential: As for :meth:`fetch`.
+            anonymous: As for :meth:`fetch`.
 
         Returns:
             The head commit, 40 lowercase hex.
@@ -362,7 +383,7 @@ class CatalogueStore:
         self.root.mkdir(parents=True, exist_ok=True)
         ref = f"refs/heads/{branch}"
         errors = []
-        for label, url, env in _fetch_urls(uri, credential):
+        for label, url, env in _fetch_urls(uri, credential, anonymous):
             try:
                 out = _run_git(["ls-remote", "--", url, ref], self.root, env)
             except FetchError as exc:
