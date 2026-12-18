@@ -229,6 +229,8 @@ def _read_space(path: Path) -> tuple[str, list[dict]]:
         return "", []
     except (OSError, UnicodeDecodeError) as exc:
         _fail(f"cannot read {path}: {exc}")
+    if sum(1 for line in text.splitlines() if _top_level_key(line) == "catalogues") > 1:
+        _fail(f"{path}: more than one top-level catalogues: key; keep one")
     try:
         data = yaml.safe_load(text) if text.strip() else None
     except yaml.YAMLError as exc:
