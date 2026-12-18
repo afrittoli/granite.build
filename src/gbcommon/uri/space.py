@@ -11,6 +11,12 @@ from urllib.parse import ParseResult, unquote, urlparse
 
 import yaml
 
+from gbcommon.catalogue.steptemplate import (
+    STEP_TEMPLATE_FILE_NAME,
+    StepTemplateError,
+    image_ref_for,
+    render_step_template,
+)
 from gbcommon.uri.uri import URI
 from gbserver.utils.logger import get_logger
 
@@ -199,7 +205,7 @@ class SpaceURI(URI):
             hit = pool.lookup(name, int(major_text) if at else None)
             if hit is None:
                 continue
-            step_dir = SpaceURI._catalogue_implementation(hit, name)
+            step_dir, template = SpaceURI._catalogue_implementation(hit, name)
             uri = SpaceURI._step_uri_from_dir(step_dir, rest)
             if uri is None:
                 raise ValueError(f"Unresolvable space uri : {uristr}")
@@ -207,6 +213,15 @@ class SpaceURI(URI):
                 **getattr(SpaceURI._thread_local, "catalogue_lineage", {}),
                 uristr: hit.lineage(),
             }
+            # For an implementation that has only a step-template.yaml, what
+            # the server needs to render its step.yaml when it serves the
+            # step (Step._render_step_template): the template, the tree its
+            # gb-includes resolve in, and the image reference.
+            if template is not None:
+                SpaceURI._thread_local.catalogue_step_templates = {
+                    **getattr(SpaceURI._thread_local, "catalogue_step_templates", {}),
+                    uristr: template,
+                }
             # The step's directory in the catalogue tree, for callers that
             # need its definition.yaml (the build-time config validation).
             SpaceURI._thread_local.catalogue_step_dirs = {
@@ -222,45 +237,99 @@ class SpaceURI(URI):
         return None
 
     @staticmethod
-    def _catalogue_implementation(hit, name: str) -> Path:
+    def _catalogue_implementation(hit, name: str) -> Tuple[Path, Optional[dict]]:
         """Pick the implementation dir of a catalogue step that admits the env.
+
+        An implementation directory holds a ``step.yaml``, or — for a step
+        authored in the repo's ``steps/`` framework — only a
+        ``step-template.yaml`` (a directory holding both is read from its
+        ``step.yaml``; the template is ignored).  A template is rendered
+        (gb-includes expanded against the catalogue tree, ``${IMAGE_REF}``
+        filled from the step's single declared image) to read the same
+        ``implements``/``environment_configs`` every implementation carries.
 
         Args:
             hit: The ``CatalogueHit`` for the step.
             name: The step name, for messages.
 
         Returns:
-            The implementation subdirectory (holding a ``step.yaml``).
+            ``(implementation directory, render record)``.  The render record
+            is ``None`` for an implementation read from its ``step.yaml``;
+            for a template-only one it maps ``template``, ``root`` and
+            ``image_ref`` to what the server needs to render its
+            ``step.yaml`` when it serves the step.
 
         Raises:
-            ValueError: If none, or several equally specific ones, admit the env.
+            ValueError: If none, or several equally specific ones, admit the
+                env, or a template cannot be rendered (the message names the
+                template file).
         """
         tl = SpaceURI._thread_local
         env_class = getattr(tl, "current_env_class_name", None)
         env_subtype = getattr(tl, "current_env_subtype", None)
         implements = f"{hit.step.name}@{hit.step.major}"
-        found: List[Tuple[int, Path]] = []
-        for step_yaml in sorted(hit.step_dir.glob(f"*/{STEP_FILE_NAME}")):
-            data = SpaceURI._load_step_yaml(step_yaml)
+        where = f"catalogue {hit.catalogue.entry.name!r}"
+        image_ref = image_ref_for(hit.step.images)
+        # (impl dir, its step-template.yaml when it has no step.yaml)
+        candidates: List[Tuple[Path, Optional[Path]]] = [
+            (step_yaml.parent, None)
+            for step_yaml in sorted(hit.step_dir.glob(f"*/{STEP_FILE_NAME}"))
+        ]
+        candidates += [
+            (template.parent, template)
+            for template in sorted(hit.step_dir.glob(f"*/{STEP_TEMPLATE_FILE_NAME}"))
+            if not (template.parent / STEP_FILE_NAME).is_file()
+        ]
+        found: List[Tuple[int, Path, Optional[Path]]] = []
+        # A template that cannot be rendered is reported only when no other
+        # implementation admits the environment.
+        broken: List[str] = []
+        for impl_dir, template in sorted(candidates, key=lambda c: c[0]):
+            if template is None:
+                data = SpaceURI._load_step_yaml(impl_dir / STEP_FILE_NAME)
+            else:
+                try:
+                    data = render_step_template(
+                        template, image_ref=image_ref, root=hit.catalogue.root
+                    )
+                except (StepTemplateError, OSError) as exc:
+                    broken.append(str(exc))
+                    continue
             if data is None or data.get("implements") != implements:
                 continue
             if SpaceURI._env_ok(data, env_class, env_subtype):
-                found.append((SpaceURI._specificity(data), step_yaml.parent))
-        where = f"catalogue {hit.catalogue.entry.name!r}"
+                found.append((SpaceURI._specificity(data), impl_dir, template))
         if not found:
             raise ValueError(
                 f"Unresolvable space uri : step {implements} of {where} has no "
                 f"implementation for environment {env_class or 'any'}"
                 f"{'/' + env_subtype if env_subtype else ''}"
+                + (
+                    f"; templates that could not be rendered: {'; '.join(broken)}"
+                    if broken
+                    else ""
+                )
             )
         found.sort(key=lambda item: item[0])
         if len(found) > 1 and found[0][0] == found[1][0]:
-            names = ", ".join(path.name for rank, path in found if rank == found[0][0])
+            names = ", ".join(
+                path.name for rank, path, _ in found if rank == found[0][0]
+            )
             raise ValueError(
                 f"Ambiguous space uri : step {implements} of {where} has several "
                 f"equally specific implementations: {names}"
             )
-        return found[0][1]
+        _, impl_dir, template = found[0]
+        record = (
+            None
+            if template is None
+            else {
+                "template": str(template),
+                "root": str(hit.catalogue.root),
+                "image_ref": image_ref or "",
+            }
+        )
+        return impl_dir, record
 
     @classmethod
     def set_catalogues(cls, pool) -> None:
@@ -268,6 +337,7 @@ class SpaceURI(URI):
         cls._thread_local.catalogues = pool
         cls._thread_local.catalogue_lineage = {}
         cls._thread_local.catalogue_step_dirs = {}
+        cls._thread_local.catalogue_step_templates = {}
 
     @classmethod
     def catalogue_lineage(cls, uristr: str) -> Optional[Dict]:
@@ -297,6 +367,27 @@ class SpaceURI(URI):
             catalogue.
         """
         return getattr(cls._thread_local, "catalogue_step_dirs", {}).get(uristr)
+
+    @classmethod
+    def catalogue_step_template(cls, uristr: str) -> Optional[dict]:
+        """How to render the ``step-template.yaml`` ``uristr`` resolved from.
+
+        Recorded alongside :meth:`catalogue_lineage` when a catalogue step's
+        implementation holds only a ``step-template.yaml`` (its ``step.yaml``
+        is rendered when the step is served, never written into the catalogue
+        tree).  ``None`` for a step served from its own ``step.yaml``.
+
+        Args:
+            uristr: The ``space://steps/...`` URI as resolved.
+
+        Returns:
+            A mapping of ``template`` (the ``step-template.yaml`` in the
+            catalogue tree), ``root`` (the catalogue tree its ``gb-include``
+            paths resolve in) and ``image_ref`` (the reference that fills
+            ``${IMAGE_REF}``, empty when the step declares no single image),
+            or ``None``.
+        """
+        return getattr(cls._thread_local, "catalogue_step_templates", {}).get(uristr)
 
     @classmethod
     def catalogue_root(cls, uristr: str) -> Optional[str]:
@@ -1334,6 +1425,7 @@ class SpaceURI(URI):
         cls._thread_local.catalogues = None
         cls._thread_local.catalogue_lineage = {}
         cls._thread_local.catalogue_step_dirs = {}
+        cls._thread_local.catalogue_step_templates = {}
 
     @classmethod
     @contextmanager
