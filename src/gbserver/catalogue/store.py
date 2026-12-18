@@ -25,7 +25,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from gbserver.utils.git_auth import (
@@ -159,28 +159,25 @@ def _fetch_urls(uri: str, credential: Optional[GitToken] = None) -> List[Tuple]:
     return attempts
 
 
-def fetch_git_record(uri: str, path: str, version: str) -> Tuple[bytes, str]:
-    """Fetch ``(record json, signature)`` for ``version`` from a records repo.
+def fetch_git_files(uri: str, paths: Sequence[str]) -> List[bytes]:
+    """Read ``paths`` at the tip of the default branch of a git repo.
 
-    The repo holds only release records; both files are read at the tip of its
-    default branch, from a depth-1 fetch of ``HEAD``, with the same URL
-    handling as a catalogue fetch and the public credential rule: the service
-    token for the host, else anonymous.  A catalogue's ``credential`` never
-    applies to a record source.
+    A depth-1 fetch of ``HEAD``, with the same URL handling as a catalogue
+    fetch and the public credential rule: the service token for the host,
+    else anonymous.  A catalogue's ``credential`` never applies here.
 
     Args:
-        uri: The records repo uri (``git+https``, ``git+ssh`` or ``git+file``).
-        path: The directory holding the records inside the repo ("" for root).
-        version: The pinned version.
+        uri: The repo uri (``git+https``, ``git+ssh`` or ``git+file``).
+        paths: Paths of files inside the repo.
 
     Returns:
-        The record's JSON bytes and its base64 signature text.
+        The bytes of each file, in the order of ``paths``.
 
     Raises:
-        NoRecord: If the repo's tip holds no record for ``version``.
+        NoRecord: If the repo's tip does not hold one of ``paths``; the
+            message names the first missing path.
         FetchError: If the repo cannot be fetched.
     """
-    prefix = f"{path.strip('/')}/" if path.strip("/") else ""
     work = Path(tempfile.mkdtemp(prefix="gb-records-"))
     try:
         errors: List[str] = []
@@ -197,23 +194,46 @@ def fetch_git_record(uri: str, path: str, version: str) -> Tuple[bytes, str]:
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir()
                 continue
-            try:
-                blob = _run_git(
-                    ["show", f"FETCH_HEAD:{prefix}{version}.json"], work, {}
-                )
-                signature = _run_git(
-                    ["show", f"FETCH_HEAD:{prefix}{version}.sig"], work, {}
-                )
-            except FetchError as exc:
-                raise NoRecord(
-                    f"no record {prefix}{version}.json at the tip of {uri}"
-                ) from exc
-            # Undecodable bytes become U+FFFD, so the signature check refuses
-            # them as a verification failure of this source.
-            return blob, signature.decode("utf-8", errors="replace")
+            contents: List[bytes] = []
+            for path in paths:
+                try:
+                    contents.append(_run_git(["show", f"FETCH_HEAD:{path}"], work, {}))
+                except FetchError as exc:
+                    raise NoRecord(f"no {path} at the tip of {uri}") from exc
+            return contents
         raise FetchError("; ".join(errors) or f"cannot fetch {uri}")
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def fetch_git_record(uri: str, path: str, version: str) -> Tuple[bytes, str]:
+    """Fetch ``(record json, signature)`` for ``version`` from a records repo.
+
+    The repo holds only release records; both files are read at the tip of its
+    default branch with :func:`fetch_git_files`.
+
+    Args:
+        uri: The records repo uri (``git+https``, ``git+ssh`` or ``git+file``).
+        path: The directory holding the records inside the repo ("" for root).
+        version: The pinned version.
+
+    Returns:
+        The record's JSON bytes and its base64 signature text.
+
+    Raises:
+        NoRecord: If the repo's tip holds no record for ``version``.
+        FetchError: If the repo cannot be fetched.
+    """
+    prefix = f"{path.strip('/')}/" if path.strip("/") else ""
+    try:
+        blob, signature = fetch_git_files(
+            uri, [f"{prefix}{version}.json", f"{prefix}{version}.sig"]
+        )
+    except NoRecord as exc:
+        raise NoRecord(f"no record {prefix}{version}.json at the tip of {uri}") from exc
+    # Undecodable bytes become U+FFFD, so the signature check refuses them as
+    # a verification failure of this source.
+    return blob, signature.decode("utf-8", errors="replace")
 
 
 class CatalogueStore:

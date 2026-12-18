@@ -41,8 +41,10 @@ class CatalogueHit:
             hash and signer (``unreleased`` for a live catalogue), whether the
             catalogue is ``public`` or ``private``, the verification outcome
             (``verified``, ``failed`` or ``off``) and the record source used,
-            plus ``verification_errors`` when verification failed under
-            ``warn``.
+            for a released catalogue the approval outcome (``approved``,
+            ``missing``, ``failed`` or ``not-required``), approver and
+            approval source, plus ``verification_errors`` when verification
+            or the approval failed under ``warn``.
         """
         entry = self.catalogue.entry
         unreleased = self.catalogue.unreleased
@@ -60,6 +62,9 @@ class CatalogueHit:
         }
         if not unreleased:
             record["verification"] = self.catalogue.verification
+            record["approval"] = self.catalogue.approval
+            record["approver"] = self.catalogue.approver
+            record["approval_source"] = self.catalogue.approval_source
         if self.catalogue.errors:
             record["verification_errors"] = list(self.catalogue.errors)
         return record
