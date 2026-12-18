@@ -7,9 +7,10 @@
 #
 # The job runs against the working clone that bin/seed-repos keeps at
 # .state/work/<org>/<repo>, and refuses unless that clone is a clean main that
-# matches the public origin.  It signs a release record, commits it, then
-# packages the release and publishes it to the public Python index and the
-# public OCI registry.
+# matches the public origin.  It signs a release record and commits it to the
+# catalogue's records repository, <org>/<repo>-releases, then packages the
+# release and publishes it to the public Python index and the public OCI
+# registry.  Nothing is committed to the catalogue repository itself.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -52,8 +53,10 @@ main() {
   fi
 
   local work="$STATE_DIR/work/$org/$repo"
-  local token url key name version head
-  local release_dir record_src sig_src release_commit
+  local records_repo="$repo-releases"
+  local records_work="$STATE_DIR/work/$org/$records_repo"
+  local token url records_url key name version head
+  local release_dir record_src sig_src records_commit
   local pkg_dir package_out wheel rest layout
   local oci_out digest oci_ref
 
@@ -75,8 +78,19 @@ main() {
   name=$(catalogue_field "$work" name)
   version=$(catalogue_field "$work" version)
 
-  if [[ -e "$work/releases/$version.json" ]]; then
-    die "refusing: release $name $version already exists at releases/$version.json"
+  # Release records live in their own repository, next to the catalogue on the
+  # same git host.  Make sure it exists and that the working clone follows it
+  # before checking whether this version was released already.
+  ensure_forgejo_repo public-git "$org" "$records_repo"
+  records_url=$(git_auth_url "$PUBLIC_GIT_URL" "$token" "$org/$records_repo.git")
+  prepare_records_clone "$records_work" "$records_url" "$token" \
+    "$org" "$repo"
+
+  # Check the fetched remote, not the local tree: a record left behind by an
+  # interrupted run that never reached the remote must not block a retry.
+  if git -C "$records_work" cat-file -e "origin/main:$version.json" \
+      2>/dev/null; then
+    die "refusing: release $name $version already exists at $version.json in $org/$records_repo"
   fi
 
   TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/gb-release.XXXXXX")
@@ -85,7 +99,7 @@ main() {
   log "checking catalogue $name $version"
   gb_cli catalogue check "$work"
 
-  # 1. Build and commit the signed release record.
+  # 1. Build and commit the signed release record in the records repository.
   release_dir="$TMP_DIR/release"
   mkdir -p "$release_dir"
   log "signing release record for $name $version (commit $head) with $key"
@@ -99,25 +113,24 @@ main() {
   [[ -f "$record_src" ]] || die "release command did not write $record_src"
   [[ -f "$sig_src" ]] || die "release command did not write $sig_src"
 
-  mkdir -p "$work/releases"
-  cp "$record_src" "$work/releases/$version.json"
-  cp "$sig_src" "$work/releases/$version.sig"
+  cp "$record_src" "$records_work/$version.json"
+  cp "$sig_src" "$records_work/$version.sig"
 
-  git -C "$work" add -- "releases/$version.json" "releases/$version.sig"
-  git_commit_as "$work" "$RELEASER_NAME" "$RELEASER_EMAIL" \
-    "release: $name $version"
-  release_commit=$(git -C "$work" rev-parse HEAD)
+  git -C "$records_work" add -- "$version.json" "$version.sig"
+  git_commit_as "$records_work" "$RELEASER_NAME" "$RELEASER_EMAIL" \
+    "release: $name $version (${head:0:7})"
+  records_commit=$(git -C "$records_work" rev-parse HEAD)
 
-  if ! git_with_token "$work" "$token" push -q origin main; then
-    die "failed to push the release commit"
+  if ! git_with_token "$records_work" "$token" push -q origin main; then
+    die "failed to push the release record to $org/$records_repo"
   fi
-  log "committed and pushed release $name $version as $release_commit"
+  log "committed and pushed release $name $version as $records_commit to $org/$records_repo"
 
   # 2. Package the committed release into a wheel and an OCI layout.
   pkg_dir="$TMP_DIR/package"
   package_out=$(gb_cli catalogue package "$work" \
-    --record "$work/releases/$version.json" \
-    --signature "$work/releases/$version.sig" \
+    --record "$record_src" \
+    --signature "$sig_src" \
     --out "$pkg_dir")
 
   wheel=${package_out%%$'\n'*}
@@ -149,9 +162,50 @@ main() {
 
   printf '\n'
   printf 'released commit:   %s\n' "$head"
-  printf 'record added in:   %s\n' "$release_commit"
+  printf 'record repo:       %s (%s)\n' \
+    "$PUBLIC_GIT_URL/$org/$records_repo" "$records_commit"
   printf 'wheel:             %s\n' "$wheel"
   printf 'oci:               %s\n' "$oci_ref"
+}
+
+# prepare_records_clone WORK URL TOKEN ORG REPO -- make WORK a working clone
+# of <org>/<repo>-releases at origin/main.  An empty remote gets a branch with
+# the initial "records for <org>/<repo>" commit, so the first release has
+# something to push to; a populated remote is followed, like a fresh clone.
+prepare_records_clone() {
+  local work=${1:?working clone required}
+  local url=${2:?origin URL required}
+  local token=${3:?token required}
+  local org=${4:?organisation required}
+  local repo=${5:?catalogue repository required}
+  local records_repo="$repo-releases"
+  local branch
+
+  if [[ ! -d "$work/.git" ]]; then
+    rm -rf "$work"
+    mkdir -p "$work"
+    git -C "$work" init -q -b main
+  fi
+  set_git_remote "$work" origin "$url"
+
+  if ! git_with_token "$work" "$token" fetch -q origin; then
+    die "failed to fetch $org/$records_repo"
+  fi
+
+  branch=$(git -C "$work" symbolic-ref --quiet --short HEAD 2>/dev/null) || branch=''
+  if [[ "$branch" != main ]]; then
+    git -C "$work" checkout -q -B main
+  fi
+
+  if git -C "$work" rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
+    # The remote has history: main follows it, as it would after a clone.
+    git -C "$work" reset -q --hard origin/main
+  elif ! git -C "$work" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+    # The remote is empty: create the initial commit to push releases onto.
+    GIT_AUTHOR_NAME="$RELEASER_NAME" GIT_AUTHOR_EMAIL="$RELEASER_EMAIL" \
+    GIT_COMMITTER_NAME="$RELEASER_NAME" GIT_COMMITTER_EMAIL="$RELEASER_EMAIL" \
+      git -C "$work" commit -q --allow-empty -m "records for $org/$repo"
+  fi
 }
 
 # check_clone WORK TOKEN URL -- refuse unless WORK is clean main at origin/main.

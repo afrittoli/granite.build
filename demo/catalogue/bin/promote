@@ -125,12 +125,22 @@ from gbcommon.catalogue.release import ReleaseRecord
 record = ReleaseRecord.from_json(Path(sys.argv[1]).read_bytes())
 print(record.catalogue)
 print(record.version)
-print(record.commit)
 PY
 )
   record_catalogue=$(printf '%s\n' "$record_info" | sed -n '1p')
   record_version=$(printf '%s\n' "$record_info" | sed -n '2p')
-  record_commit=$(printf '%s\n' "$record_info" | sed -n '3p')
+
+  # The approved commit is the one named by the record that gb just verified
+  # against the organisation's key, never one read from git history.
+  record_commit=$(python3 -c '
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    print(json.load(handle)["commit"])
+' "$record_file")
+  [[ "$record_commit" =~ ^[0-9a-f]{40}$ ]] \
+    || die "release record names an invalid commit: $record_commit"
 
   [[ "$record_catalogue" == "$name" ]] \
     || die "record names catalogue '$record_catalogue', expected '$name'"
@@ -161,8 +171,12 @@ PY
     || die "unexpected mirror output: $mirror_digest"
   internal_oci_ref="$INTERNAL_OCI_URL/$internal_repo:$version@$mirror_digest"
 
-  # 4. Mirror the git history: public main to internal main.
-  mirror_git "$org" "$repo"
+  # 4. Mirror the git history: public main to internal main, for both the
+  # catalogue and its records repository.
+  mirror_git "$org/$repo" "$org-$repo" \
+    "$STATE_DIR/work/mirrors/$org-$repo"
+  mirror_git "$org/$repo-releases" "$org-$repo-releases" \
+    "$STATE_DIR/work/mirrors/$org-$repo-releases"
 
   # 5. Record the security team's signed approval.
   local approval
@@ -180,26 +194,32 @@ PY
   printf 'internal PyPI:   %s\n' "$(basename "$wheel")"
   printf 'internal OCI:    %s\n' "$internal_oci_ref"
   printf 'git mirror:      %s/mirrors/%s-%s\n' "$INTERNAL_GIT_URL" "$org" "$repo"
+  printf 'records mirror:  %s/mirrors/%s-%s-releases\n' \
+    "$INTERNAL_GIT_URL" "$org" "$repo"
   printf 'approval:        %s\n' "$approval"
 }
 
-# mirror_git ORG REPO -- fetch public main and push it to the internal mirror.
+# mirror_git PUBLIC_PATH INTERNAL_REPO WORK -- fetch public main and push it
+# to the internal mirror.  PUBLIC_PATH is <org>/<repo> on public-git and
+# INTERNAL_REPO is the repository name under the internal mirrors
+# organisation.
 mirror_git() {
-  local org=${1:?organisation required}
-  local repo=${2:?repository required}
+  local public_path=${1:?public repository path required}
+  local internal_repo=${2:?internal repository required}
+  local work=${3:?working clone required}
   local public_token internal_token public_url internal_url
-  local work="$STATE_DIR/work/mirrors/$org-$repo"
 
   require_file "$STATE_DIR/public-git.token"
   require_file "$STATE_DIR/internal-git.token"
   public_token=$(<"$STATE_DIR/public-git.token")
   internal_token=$(<"$STATE_DIR/internal-git.token")
 
-  ensure_forgejo_repo internal-git mirrors "$org-$repo"
+  ensure_forgejo_repo internal-git mirrors "$internal_repo"
 
-  public_url=$(git_auth_url "$PUBLIC_GIT_URL" "$public_token" "$org/$repo.git")
+  public_url=$(git_auth_url "$PUBLIC_GIT_URL" "$public_token" \
+    "$public_path.git")
   internal_url=$(git_auth_url "$INTERNAL_GIT_URL" "$internal_token" \
-    "mirrors/$org-$repo.git")
+    "mirrors/$internal_repo.git")
 
   if [[ ! -d "$work/.git" ]]; then
     rm -rf "$work"
@@ -209,14 +229,18 @@ mirror_git() {
   set_git_remote "$work" origin "$public_url"
   set_git_remote "$work" internal "$internal_url"
 
-  log "mirroring public $org/$repo main to internal mirrors/$org-$repo"
+  log "mirroring public $public_path main to internal mirrors/$internal_repo"
   if ! git_with_token "$work" "$public_token" fetch -q origin \
       '+refs/heads/*:refs/remotes/origin/*'; then
-    die "failed to fetch public $org/$repo"
+    die "failed to fetch public $public_path"
+  fi
+  if ! git -C "$work" rev-parse --verify --quiet refs/remotes/origin/main \
+      >/dev/null 2>&1; then
+    die "refusing: public $public_path has no main branch to mirror"
   fi
   if ! git_with_token "$work" "$internal_token" push -q internal \
       'refs/remotes/origin/main:refs/heads/main'; then
-    die "failed to push main to internal mirrors/$org-$repo"
+    die "failed to push main to internal mirrors/$internal_repo"
   fi
 }
 

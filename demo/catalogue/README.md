@@ -82,17 +82,25 @@ talk to the local services listed above.
 - `bin/release-job <org>/<repo>` — the stand-in for a protected release
   workflow. It refuses unless the working clone is a clean `main` that matches
   the public origin, signs a release record with the organisation's CI key,
-  commits it as `release: <name> <version>`, packages the release, publishes
-  the wheel to `public-pypi` and pushes the OCI artifact to `public-oci`. It
-  prints the release commit, the commit named in the record, the wheel and the
-  OCI reference with its digest.
+  and commits the record and its signature to the catalogue's separate records
+  repository, `<org>/<repo>-releases` (created on first use), as
+  `<version>.json` and `<version>.sig` at its root. The commit message is
+  `release: <name> <version> (<short commit>)`; nothing is committed to the
+  catalogue repository. It refuses a version whose record already exists in
+  the records repository, packages the release, publishes the wheel to
+  `public-pypi` and pushes the OCI artifact to `public-oci`. It prints the
+  released commit, the records repository URL and its new commit, the wheel
+  and the OCI reference with its digest.
 - `bin/promote <org>/<repo> <version> [--no-approve]` — the security team's
   intake. It fetches and verifies the release through `public-pypi`,
   re-publishes the same wheel to `internal-pypi`, mirrors the OCI artifact to
-  `internal-oci` and the git history to `internal-git`
-  (`mirrors/<org>-<repo>`), then commits a signed approval under
+  `internal-oci`, and mirrors the git history of both the catalogue and its
+  records repository to `internal-git` (`mirrors/<org>-<repo>` and
+  `mirrors/<org>-<repo>-releases`). It then commits a signed approval under
   `approvals/<catalogue>/<version>.json` to the `security/approvals`
-  repository. `--no-approve` leaves the release unapproved.
+  repository; the approved commit is the `commit` named by the verified
+  release record, not a commit read from git history. `--no-approve` leaves
+  the release unapproved.
 
 A typical run:
 
