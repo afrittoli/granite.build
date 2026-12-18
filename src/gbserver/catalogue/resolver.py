@@ -423,7 +423,9 @@ class CatalogueResolver:
         else:
             scope, credential = self._scope(entry), self._credential(entry)
         commit = entry.commit
-        if entry.branch:
+        # A branch pin that carries a commit was recorded by an earlier run of
+        # the build: a restart serves that commit, not the branch's new head.
+        if entry.branch and not commit:
             try:
                 commit = store.resolve_branch(
                     entry.uri, entry.branch, credential, anonymous=override

@@ -15,9 +15,12 @@ steps resolve from (``--with-step``, development server only).
 from gbserver.catalogue.config import CatalogueEntry, parse_catalogue_entries
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.overrides import (
+    RESOLVED_COMMITS_FILE,
     archive_step_overrides,
+    install_recorded_commits,
     install_step_overrides,
     override_entries,
+    record_resolved_commits,
     refuse_unless_development_server,
 )
 from gbserver.catalogue.pool import CatalogueHit, CataloguePool
@@ -29,6 +32,9 @@ from gbserver.catalogue.settings import (
 from gbserver.catalogue.store import SHARED_SCOPE, CatalogueStore, space_scope
 
 __all__ = [
+    "RESOLVED_COMMITS_FILE",
+    "install_recorded_commits",
+    "record_resolved_commits",
     "CatalogueEntry",
     "CatalogueError",
     "CatalogueHit",

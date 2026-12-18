@@ -4,6 +4,7 @@
 
 """The catalogues a space pins, searched in order."""
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -78,6 +79,9 @@ class CatalogueHit:
         return record
 
 
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+
+
 class CataloguePool:
     """The ordered ``catalogues:`` of one space, and a build's step overrides.
 
@@ -129,6 +133,69 @@ class CataloguePool:
         pool = CataloguePool(self.entries, self.resolver)
         pool._opened = self._opened
         return pool
+
+    def resolved_commits(self) -> Dict[str, Dict[str, Dict[str, str]]]:
+        """The commit each branch this pool followed resolved to.
+
+        Returns:
+            ``{"catalogues": {name: pin}, "overrides": {step: pin}}``, each pin
+            ``{uri, branch, commit}``, for the space's branch pins and the
+            ``@<branch>`` overrides opened so far.  Empty sections are left out.
+        """
+
+        def pin(opened: OpenCatalogue) -> Dict[str, str]:
+            entry = opened.entry
+            return {"uri": entry.uri, "branch": entry.branch, "commit": opened.commit}
+
+        result: Dict[str, Dict[str, Dict[str, str]]] = {}
+        catalogues = {
+            name: pin(opened)
+            for name, opened in self._opened.items()
+            if opened.entry.branch and opened.commit
+        }
+        overrides = {}
+        for step, entry in self.overrides.items():
+            opened = self._opened_overrides.get(entry)
+            if entry.branch and opened is not None and opened.commit:
+                overrides[step] = pin(opened)
+        if catalogues:
+            result["catalogues"] = catalogues
+        if overrides:
+            result["overrides"] = overrides
+        return result
+
+    def with_recorded_commits(
+        self, recorded: Dict[str, Dict[str, Dict[str, str]]]
+    ) -> "CataloguePool":
+        """A pool that opens recorded branch pins at their recorded commits.
+
+        A recorded pin applies only to an entry with the same uri and branch;
+        any other entry, including one whose space.yaml pin changed since the
+        recording, is resolved again.  The new pool opens everything afresh.
+
+        Args:
+            recorded: As returned by :meth:`resolved_commits`.
+        """
+
+        def at_commit(entry: CatalogueEntry, pins: Dict, key: str) -> CatalogueEntry:
+            pin = pins.get(key)
+            if (
+                not entry.branch
+                or not isinstance(pin, dict)
+                or pin.get("uri") != entry.uri
+                or pin.get("branch") != entry.branch
+                or not _COMMIT_RE.fullmatch(str(pin.get("commit") or ""))
+            ):
+                return entry
+            return entry.model_copy(update={"commit": pin["commit"]})
+
+        catalogues = recorded.get("catalogues") or {}
+        overrides = recorded.get("overrides") or {}
+        return CataloguePool(
+            [at_commit(e, catalogues, e.name) for e in self.entries],
+            self.resolver,
+            {step: at_commit(e, overrides, step) for step, e in self.overrides.items()},
+        )
 
     def validate(self) -> None:
         """Open every pinned catalogue now.

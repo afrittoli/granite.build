@@ -2,19 +2,27 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""A build's ``--with-step`` overrides, read from its build directory.
+"""A build's ``--with-step`` overrides and recorded branch commits.
 
 The CLI writes the overrides into the build archive as
 :data:`~gbcommon.catalogue.overrides.STEP_OVERRIDES_FILE`.  When a build is
 created from its directory, :func:`install_step_overrides` reads that file and
 adds the overrides to the catalogue pool step resolution uses.  Only a
 development server accepts the file; any other server refuses the build.
+
+The first run of a build records, in :data:`RESOLVED_COMMITS_FILE` inside the
+stored build archive, the commit each branch pin and ``@<branch>`` override
+resolved to (:func:`record_resolved_commits`).  A restart reads it back
+(:func:`install_recorded_commits`) and serves those commits, so every run of
+one build sees the same trees.
 """
 
 import zipfile
 from io import BytesIO
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
+
+import yaml
 
 from gbcommon.catalogue.overrides import (
     STEP_OVERRIDES_FILE,
@@ -29,6 +37,13 @@ from gbserver.catalogue.pool import CataloguePool
 from gbserver.catalogue.resolver import CatalogueResolver
 from gbserver.catalogue.settings import catalogue_settings
 from gbserver.types.deployment import GBServerDeploymentSettings
+from gbserver.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+#: The file in the stored build archive that holds the commits the build's
+#: branch pins and ``@<branch>`` overrides resolved to on its first run.
+RESOLVED_COMMITS_FILE = "gb-resolved-commits.yaml"
 
 
 def override_name(step: str) -> str:
@@ -155,3 +170,68 @@ def install_step_overrides(build_dir: Path) -> List[StepOverride]:
         current = CataloguePool([], CatalogueResolver(settings))
     SpaceURI.set_catalogues(current.without_overrides().with_overrides(entries))
     return overrides
+
+
+def install_recorded_commits(build_dir: Path) -> Dict[str, Any]:
+    """Serve the branch commits an earlier run of this build recorded.
+
+    Replaces the thread's catalogue pool with one that opens each recorded
+    branch pin and ``@<branch>`` override at its recorded commit.  Nothing
+    changes when the build directory holds no record (a first run).
+
+    Args:
+        build_dir: The build's directory.
+
+    Returns:
+        The record that was applied (empty when there was none).
+
+    Raises:
+        CatalogueError: If the record cannot be read.
+    """
+    from gbcommon.uri.space import SpaceURI
+
+    path = Path(build_dir) / RESOLVED_COMMITS_FILE
+    if not path.is_file():
+        return {}
+    try:
+        recorded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise CatalogueError(
+            "resolved-commits", f"cannot read {RESOLVED_COMMITS_FILE}: {exc}"
+        ) from exc
+    if not isinstance(recorded, dict):
+        raise CatalogueError(
+            "resolved-commits", f"{RESOLVED_COMMITS_FILE} must be a mapping"
+        )
+    current: Optional[CataloguePool] = SpaceURI.current_catalogues()
+    if current is not None:
+        SpaceURI.set_catalogues(current.with_recorded_commits(recorded))
+        logger.info("serving the branch commits recorded by an earlier run")
+    return recorded
+
+
+def record_resolved_commits(build_dir: Path) -> bool:
+    """Write the commits the thread's pool resolved branches to, once per build.
+
+    Called after the build was created, when its steps have resolved.  Does
+    nothing when the build directory already holds a record (a restart keeps
+    the first run's) or no branch was followed.
+
+    Args:
+        build_dir: The build's directory, as extracted from its archive.
+
+    Returns:
+        Whether a record was written; the caller then stores the directory
+        back as the build's archive.
+    """
+    from gbcommon.uri.space import SpaceURI
+
+    path = Path(build_dir) / RESOLVED_COMMITS_FILE
+    if path.exists():
+        return False
+    pool: Optional[CataloguePool] = SpaceURI.current_catalogues()
+    resolved = pool.resolved_commits() if pool is not None else {}
+    if not resolved:
+        return False
+    path.write_text(yaml.safe_dump(resolved, sort_keys=True), encoding="utf-8")
+    return True

@@ -36,10 +36,12 @@ from gbserver.catalogue import (
     CatalogueResolver,
     CatalogueStore,
     archive_step_overrides,
+    install_recorded_commits,
     install_step_overrides,
     override_catalogue_settings,
     override_entries,
     parse_catalogue_entries,
+    record_resolved_commits,
 )
 from gbserver.types.deployment import CatalogueSignerConfig, GBServerDeploymentSettings
 
@@ -753,3 +755,131 @@ def test_git_override_is_fetched_anonymously_into_the_space_scope(
     calls.clear()
     pool.lookup(TOY_LATENCY)
     assert calls and all(not anonymous for _, anonymous in calls)
+
+
+# -- a restart serves the commits the first run resolved ----------------------
+
+
+def test_recorded_commits_pin_a_branch_on_restart(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    resolver = CatalogueResolver(_settings(tmp_path))
+    first = CataloguePool([_branch_entry(released)], resolver).with_overrides(
+        override_entries([StepOverride(TOY_LATENCY, f"{released.uri}@main")])
+    )
+    first.lookup(TOY_ACCURACY)
+    first.lookup(TOY_LATENCY)
+    recorded = first.resolved_commits()
+    pin = {"uri": released.uri, "branch": "main", "commit": released.commit}
+    assert recorded == {"catalogues": {"acme": pin}, "overrides": {TOY_LATENCY: pin}}
+    _advance(tmp_path, released, "after-first-run")
+    calls = []
+    resolve = CatalogueStore.resolve_branch
+
+    def counting(self, *args, **kwargs):
+        calls.append(args)
+        return resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(CatalogueStore, "resolve_branch", counting)
+    restart = (
+        CataloguePool([_branch_entry(released)], resolver)
+        .with_overrides(
+            override_entries([StepOverride(TOY_LATENCY, f"{released.uri}@main")])
+        )
+        .with_recorded_commits(recorded)
+    )
+    accuracy = restart.lookup(TOY_ACCURACY)
+    latency = restart.lookup(TOY_LATENCY)
+    assert calls == []  # the branch is not resolved again
+    assert accuracy.catalogue.commit == latency.catalogue.commit == released.commit
+    assert accuracy.lineage()["branch"] == "main" and latency.lineage()["override"]
+    assert accuracy.lineage()["commit"] == released.commit
+
+
+def test_a_record_for_another_branch_or_uri_is_not_applied(tmp_path):
+    released = release_catalogue(tmp_path)
+    newer = _advance(tmp_path, released, "newer")
+    resolver = CatalogueResolver(_settings(tmp_path))
+    for pin in (
+        {"uri": released.uri, "branch": "other", "commit": released.commit},
+        {
+            "uri": "git+file:///elsewhere.git",
+            "branch": "main",
+            "commit": released.commit,
+        },
+        {"uri": released.uri, "branch": "main", "commit": "not-a-commit"},
+    ):
+        pool = CataloguePool([_branch_entry(released)], resolver)
+        pool = pool.with_recorded_commits({"catalogues": {"acme": pin}})
+        assert pool.lookup(TOY_ACCURACY).catalogue.commit == newer
+
+
+def test_restart_through_the_build_dir_and_the_stored_archive(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from gbserver.buildrunner.buildrunner import BuildRunner
+    from gbserver.catalogue import RESOLVED_COMMITS_FILE
+    from gbserver.storage.stored_build import StoredBuild
+    from gbserver.utils.archive import extract_archive
+
+    released = release_catalogue(tmp_path)
+    settings = _settings(tmp_path)
+    build_dir = tmp_path / "first-run"
+    build_dir.mkdir()
+    (build_dir / "build.yaml").write_text("name: b\n")
+    stored = StoredBuild.create(
+        name="b",
+        space_name="s",
+        source_uri="",
+        username="u",
+        build_yaml_path=build_dir / "build.yaml",
+    )
+    updates = []
+
+    def update_fields(uuid, fields, **kwargs):
+        updates.append(fields)
+        return stored.model_copy(update=fields)
+
+    runner = SimpleNamespace(
+        stored_build=stored,
+        storage=SimpleNamespace(
+            build_storage=SimpleNamespace(update_fields=update_fields)
+        ),
+    )
+
+    def space_pool():
+        return CataloguePool([_branch_entry(released)], CatalogueResolver(settings))
+
+    with override_catalogue_settings(settings):
+        # first run: the space loads, the build resolves its steps
+        SpaceURI.set_catalogues(space_pool())
+        install_recorded_commits(build_dir)
+        first = _resolve(f"space://steps/{TOY_ACCURACY}")
+        BuildRunner._BuildRunner__record_resolved_commits(runner, build_dir)
+        assert len(updates) == 1 and (build_dir / RESOLVED_COMMITS_FILE).is_file()
+        archive = runner.stored_build.load_from_build_archive()
+        newer = _advance(tmp_path, released, "between-runs")
+        # restart: a fresh space and pool, the build dir from the stored archive
+        restarted = tmp_path / "restart"
+        assert extract_archive(archive, restarted)
+        SpaceURI.set_catalogues(space_pool())
+        install_recorded_commits(restarted)
+        again = _resolve(f"space://steps/{TOY_ACCURACY}")
+        lineage = SpaceURI.catalogue_lineage(f"space://steps/{TOY_ACCURACY}")
+        assert again == first and lineage["commit"] == released.commit != newer
+        # the restart does not record again
+        BuildRunner._BuildRunner__record_resolved_commits(runner, restarted)
+        assert len(updates) == 1
+        # a new build of the same space follows the branch to its new head
+        SpaceURI.set_catalogues(space_pool())
+        _resolve(f"space://steps/{TOY_ACCURACY}")
+        lineage = SpaceURI.catalogue_lineage(f"space://steps/{TOY_ACCURACY}")
+        assert lineage["commit"] == newer
+
+
+def test_a_build_without_branches_records_nothing(tmp_path):
+    released = release_catalogue(tmp_path)
+    pool = _release_pool(tmp_path, released)
+    pool.lookup(TOY_ACCURACY)
+    assert pool.resolved_commits() == {}
+    SpaceURI.set_catalogues(pool)
+    assert not record_resolved_commits(tmp_path)

@@ -160,6 +160,14 @@ them to try a catalogue change before it is released.
   that commit into the store like a release commit. The host allowlist and `credential` apply as
   for a release pin. `gb catalogue update` refuses a branch pin; `gb catalogue add --version`
   replaces it with a release pin.
+
+  The first run of a build records the commit each branch pin and `@<branch>` override resolved
+  to, in a `gb-resolved-commits.yaml` file that the server adds to the stored build archive. A
+  restart or automatic retry of that build serves the recorded commits, so every run of one build
+  sees the same trees; a new build follows the branch to its current head. A record is used only
+  for an entry with the same URI and branch. Build validation (`gb build start` before submitting,
+  `POST /builds/validate`) resolves the branch head on its own, so the build that runs can see a
+  later commit than the validation did if the branch moved in between.
 - A **per-build override**: `gb build start --with-step <step-name>=<catalogue-uri>` (repeatable)
   makes `space://steps/<step-name>` resolve from that catalogue for this build only, before the
   space's `catalogues:` list, and leaves every other step alone. The catalogue URI is a
