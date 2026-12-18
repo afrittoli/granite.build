@@ -10,7 +10,9 @@ they never add to ``gb``'s startup cost.
 """
 
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import NoReturn
 
@@ -18,6 +20,13 @@ import click
 
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+_RECORD_NAME_RE = re.compile(r"([0-9]+\.[0-9]+\.[0-9]+)\.json")
+_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+_CREDENTIAL_RE = re.compile(r"[A-Z_][A-Z0-9_]*")
+# A top-level YAML key: starts in column 0, is not a comment or a sequence
+# entry, and has a colon followed by whitespace or end of line.
+_TOP_LEVEL_KEY_RE = re.compile(r"^(?![\s#\-])([^:\n]+?)[ \t]*:(?:\s|$)")
 
 
 def _fail(message: str) -> NoReturn:
@@ -51,6 +60,323 @@ def _trusted_signers(trusts: tuple[str, ...]) -> list:
             _fail(f"cannot read public key {pem_path}: {exc}")
         signers.append(TrustedSigner(name=name, public_key_pem=public_pem))
     return signers
+
+
+def _version_key(version: str) -> tuple[int, int, int]:
+    """The sort key of a ``MAJOR.MINOR.PATCH`` version."""
+    major, minor, patch = version.split(".")
+    return int(major), int(minor), int(patch)
+
+
+def _record_versions(uri: str) -> list[str]:
+    """List the versions with a ``<version>.json`` and ``.sig`` at ``uri``'s tip.
+
+    The records repo is read exactly as :func:`gbserver.catalogue.store.fetch_git_record`
+    reads it: a depth-1 fetch of the default branch's tip, through the same
+    URL and credential attempts.  Only root-level ``x.y.z`` records count.
+
+    Args:
+        uri: The records repo uri (``git+https``, ``git+ssh`` or ``git+file``).
+
+    Returns:
+        The versions, in ascending semantic-version order.
+
+    Raises:
+        FetchError: If the repo cannot be fetched.
+    """
+    from gbserver.catalogue.store import (  # pylint: disable=protected-access
+        FetchError,
+        _fetch_urls,
+        _run_git,
+    )
+
+    work = Path(tempfile.mkdtemp(prefix="gb-records-"))
+    try:
+        errors: list[str] = []
+        for label, url, env in _fetch_urls(uri):
+            try:
+                _run_git(["init", "-q", "."], work, {})
+                _run_git(
+                    ["fetch", "-q", "--depth", "1", "--no-tags", url, "HEAD"],
+                    work,
+                    env,
+                )
+                listing = _run_git(["ls-tree", "--name-only", "FETCH_HEAD"], work, {})
+            except FetchError as exc:
+                errors.append(f"{label}: {exc}")
+                shutil.rmtree(work, ignore_errors=True)
+                work.mkdir()
+                continue
+            names = set(listing.decode("utf-8", "replace").splitlines())
+            versions = []
+            for name in names:
+                match = _RECORD_NAME_RE.fullmatch(name)
+                if match and f"{match.group(1)}.sig" in names:
+                    versions.append(match.group(1))
+            return sorted(versions, key=_version_key)
+        raise FetchError("; ".join(errors) or f"cannot fetch {uri}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _select_version(records_uri: str, requested: str | None) -> str:
+    """The version to pin: ``requested``, or the highest one in the records repo.
+
+    Args:
+        records_uri: The records repo uri.
+        requested: The ``--version`` value, or None.
+
+    Returns:
+        The selected version.
+
+    Exits with a one-line error when ``requested`` is malformed or no record
+    can be listed.
+    """
+    if requested is not None:
+        if not _VERSION_RE.fullmatch(requested):
+            _fail("--version must be MAJOR.MINOR.PATCH")
+        return requested
+    from gbserver.catalogue.store import FetchError
+
+    try:
+        versions = _record_versions(records_uri)
+    except FetchError as exc:
+        _fail(str(exc))
+    if not versions:
+        _fail(f"no release records found at the tip of {records_uri}")
+    return versions[-1]
+
+
+def _fetch_release(records_uri: str, version: str, trusts: tuple[str, ...]):
+    """Fetch and parse the record of ``version``, verifying it when trusted.
+
+    Args:
+        records_uri: The records repo uri.
+        version: The version to fetch.
+        trusts: ``NAME=PUBLIC_PEM`` entries; empty means do not verify.
+
+    Returns:
+        ``(record, signer)``; ``signer`` is None when no ``--trust`` was given.
+
+    Exits with a one-line error when the record cannot be fetched, parsed or
+    verified.
+    """
+    from gbcommon.catalogue.release import ReleaseError, ReleaseRecord
+    from gbcommon.catalogue.signing import SignatureError, verify_release
+    from gbserver.catalogue.store import FetchError, fetch_git_record
+
+    signers = _trusted_signers(trusts)
+    try:
+        record_json, signature = fetch_git_record(records_uri, "", version)
+    except FetchError as exc:
+        _fail(str(exc))
+    signer = None
+    try:
+        if signers:
+            signer = verify_release(record_json, signature, signers)
+        record = ReleaseRecord.from_json(record_json)
+    except (SignatureError, ReleaseError) as exc:
+        _fail(str(exc))
+    if record.version != version:
+        _fail(f"record {version} names version {record.version}")
+    return record, signer
+
+
+def _fetch_old_record(records_uri: str, version: str):
+    """Fetch the record of the currently pinned version, without verifying it.
+
+    Args:
+        records_uri: The records repo uri.
+        version: The pinned version.
+
+    Returns:
+        The parsed record.
+
+    Exits with a one-line error when the old record is unavailable.
+    """
+    from gbcommon.catalogue.release import ReleaseError, ReleaseRecord
+    from gbserver.catalogue.store import FetchError, fetch_git_record
+
+    try:
+        record_json, _signature = fetch_git_record(records_uri, "", version)
+        record = ReleaseRecord.from_json(record_json)
+    except (FetchError, ReleaseError) as exc:
+        _fail(f"cannot read the pinned release {version}: {exc}")
+    if record.version != version:
+        _fail(f"record {version} names version {record.version}")
+    return record
+
+
+def _read_space(path: Path) -> tuple[str, list[dict]]:
+    """Read a space.yaml and its ``catalogues:`` entries.
+
+    Args:
+        path: The space.yaml path.
+
+    Returns:
+        ``(text, entries)``; a missing file is empty with no entries.  The
+        entries are plain dicts, so writing them back keeps every field.
+
+    Exits with a one-line error when the file is unreadable or malformed.
+    """
+    import yaml
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "", []
+    except (OSError, UnicodeDecodeError) as exc:
+        _fail(f"cannot read {path}: {exc}")
+    try:
+        data = yaml.safe_load(text) if text.strip() else None
+    except yaml.YAMLError as exc:
+        _fail(f"{path}: invalid YAML: {exc}")
+    if data is None:
+        return text, []
+    if not isinstance(data, dict):
+        _fail(f"{path}: expected a YAML mapping")
+    raw = data.get("catalogues")
+    if raw is None:
+        return text, []
+    if not isinstance(raw, list):
+        _fail(f"{path}: catalogues must be a list")
+    entries = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            _fail(f"{path}: catalogues[{index}] must be a mapping")
+        entries.append(dict(item))
+    return text, entries
+
+
+def _top_level_key(line: str) -> str | None:
+    """The top-level YAML key a line starts, or None."""
+    match = _TOP_LEVEL_KEY_RE.match(line)
+    return match.group(1).strip() if match else None
+
+
+def _catalogues_block(entries: list[dict]) -> str:
+    """Render the ``catalogues:`` block for ``entries``."""
+    import yaml
+
+    if not entries:
+        return "catalogues: []\n"
+    return "catalogues:\n" + yaml.safe_dump(entries, sort_keys=False)
+
+
+def _replace_catalogues(text: str, entries: list[dict]) -> str:
+    """Replace the top-level ``catalogues:`` block, leaving every other line.
+
+    The block runs from the ``catalogues:`` key to the next top-level key or
+    end of file.  When there is no such key, the block is appended.
+
+    Args:
+        text: The whole space.yaml.
+        entries: The new ``catalogues:`` list.
+
+    Returns:
+        The edited text.
+    """
+    block = _catalogues_block(entries)
+    lines = text.splitlines(keepends=True)
+    start = None
+    for index, line in enumerate(lines):
+        if _top_level_key(line) == "catalogues":
+            start = index
+            break
+    if start is None:
+        if text and not text.endswith(("\n", "\r")):
+            text += "\n"
+        return text + block
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        if _top_level_key(lines[index]) is not None:
+            end = index
+            break
+    # Column-0 comments and blank lines just above the next key belong to it.
+    while end > start + 1 and (
+        not lines[end - 1].strip() or lines[end - 1].startswith("#")
+    ):
+        end -= 1
+    return "".join(lines[:start]) + block + "".join(lines[end:])
+
+
+def _validate_entries(entries: list[dict], path: Path) -> None:
+    """Validate the new ``catalogues:`` list as the server would read it.
+
+    Args:
+        entries: The entries to validate.
+        path: The space.yaml, for the error message.
+
+    Exits with a one-line error when an entry is invalid.
+    """
+    from gbserver.catalogue.config import CatalogueError, parse_catalogue_entries
+
+    try:
+        parse_catalogue_entries(entries)
+    except CatalogueError as exc:
+        _fail(f"{path}: {exc}")
+
+
+def _write_space(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` atomically, keeping its permissions.
+
+    Args:
+        path: The space.yaml.
+        text: The complete new content.
+
+    Exits with a one-line error when the file cannot be written.
+    """
+    import os
+
+    try:
+        mode = path.stat().st_mode & 0o7777
+    except OSError:
+        mode = None
+    tmp = None
+    try:
+        descriptor, tmp = tempfile.mkstemp(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(text.encode("utf-8"))
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except OSError as exc:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        _fail(f"cannot write {path}: {exc}")
+
+
+def _verification_suffix(signer: str | None) -> str:
+    """The summary-line ending for a verified or unverified release."""
+    if signer:
+        return f"signed by {signer}"
+    return "release was not verified"
+
+
+def _print_step_changes(old_record, new_record) -> None:
+    """Print the steps whose content hash changed, and the added/removed ones.
+
+    Args:
+        old_record: The previously pinned release record.
+        new_record: The newly pinned release record.
+    """
+    old = {(step.name, step.major): step for step in old_record.steps}
+    new = {(step.name, step.major): step for step in new_record.steps}
+    for key in sorted(old.keys() & new.keys()):
+        if old[key].content_hash != new[key].content_hash:
+            click.echo(
+                f"changed {key[0]}@{key[1]} "
+                f"{old[key].content_hash} -> {new[key].content_hash}"
+            )
+    for key in sorted(new.keys() - old.keys()):
+        click.echo(f"added {key[0]}@{key[1]} {new[key].content_hash}")
+    for key in sorted(old.keys() - new.keys()):
+        click.echo(f"removed {key[0]}@{key[1]} {old[key].content_hash}")
 
 
 @click.group("catalogue")
@@ -511,3 +837,131 @@ def fetch(
         f"verified {parsed.catalogue} {parsed.version} ({parsed.commit}) "
         f"signed by {signer} via {channel}; tree at {bundle.tree}"
     )
+
+
+@cli.command()
+@click.argument("space_yaml", type=click.Path(dir_okay=False))
+@click.argument("name")
+@click.option(
+    "--uri",
+    required=True,
+    help="The catalogue's git URI to pin.",
+)
+@click.option(
+    "--records",
+    required=True,
+    metavar="GIT_URI",
+    help="The records repo holding <version>.json and <version>.sig.",
+)
+@click.option(
+    "--version",
+    help="The release version to pin; the highest in the records repo by default.",
+)
+@click.option(
+    "--trust",
+    "trusts",
+    multiple=True,
+    metavar="NAME=PUBLIC_PEM",
+    help="A trusted signer as NAME=PUBLIC_PEM; repeat for more than one.",
+)
+@click.option(
+    "--credential",
+    metavar="SECRET_NAME",
+    help="The space secret holding the git token of a private catalogue.",
+)
+def add(space_yaml, name, uri, records, version, trusts, credential):
+    """Pin catalogue NAME in SPACE_YAML from its release records."""
+    if not _NAME_RE.fullmatch(name):
+        _fail(f"invalid catalogue name {name!r}")
+    if credential and not _CREDENTIAL_RE.fullmatch(credential):
+        _fail(
+            f"--credential must be an env-var-like name ([A-Z_][A-Z0-9_]*), "
+            f"got {credential!r}"
+        )
+    path = Path(space_yaml)
+    text, entries = _read_space(path)
+    if any(entry.get("name") == name for entry in entries):
+        _fail(
+            f"catalogue {name!r} is already pinned in {path}; "
+            f"use 'gb catalogue update' to move it"
+        )
+    selected = _select_version(records, version)
+    record, signer = _fetch_release(records, selected, trusts)
+    entry = {
+        "name": name,
+        "uri": uri,
+        "version": record.version,
+        "commit": record.commit,
+    }
+    if credential:
+        entry["credential"] = credential
+    new_entries = [*entries, entry]
+    _validate_entries(new_entries, path)
+    _write_space(path, _replace_catalogues(text, new_entries))
+    click.echo(
+        f"added {name} {record.version} ({record.commit}) "
+        f"{_verification_suffix(signer)}"
+    )
+    for step in record.steps:
+        click.echo(f"{step.name}@{step.major} {step.content_hash}")
+
+
+@cli.command()
+@click.argument("space_yaml", type=click.Path(dir_okay=False))
+@click.argument("name")
+@click.option(
+    "--records",
+    required=True,
+    metavar="GIT_URI",
+    help="The records repo holding <version>.json and <version>.sig.",
+)
+@click.option(
+    "--version",
+    help="The release version to move to; the highest in the records repo by default.",
+)
+@click.option(
+    "--trust",
+    "trusts",
+    multiple=True,
+    metavar="NAME=PUBLIC_PEM",
+    help="A trusted signer as NAME=PUBLIC_PEM; repeat for more than one.",
+)
+def update(space_yaml, name, records, version, trusts):
+    """Move catalogue NAME's pin in SPACE_YAML to another release."""
+    path = Path(space_yaml)
+    text, entries = _read_space(path)
+    index = next(
+        (index for index, entry in enumerate(entries) if entry.get("name") == name),
+        None,
+    )
+    if index is None:
+        _fail(
+            f"catalogue {name!r} is not pinned in {path}; "
+            f"use 'gb catalogue add' to add it"
+        )
+    old_entry = entries[index]
+    old_version = str(old_entry.get("version") or "")
+    old_commit = str(old_entry.get("commit") or "")
+    selected = _select_version(records, version)
+    record, signer = _fetch_release(records, selected, trusts)
+    if old_version == record.version and old_commit == record.commit:
+        click.echo(
+            f"nothing to do: {name} is already at {record.version} ({record.commit})"
+        )
+        return
+    old_record = None
+    if old_version and old_version != record.version:
+        old_record = _fetch_old_record(records, old_version)
+    new_entry = dict(old_entry)
+    new_entry["version"] = record.version
+    new_entry["commit"] = record.commit
+    new_entries = list(entries)
+    new_entries[index] = new_entry
+    _validate_entries(new_entries, path)
+    _write_space(path, _replace_catalogues(text, new_entries))
+    click.echo(
+        f"updated {name} {old_version or '(none)'} -> {record.version} "
+        f"({record.commit}) {_verification_suffix(signer)}"
+    )
+    if old_record is not None:
+        _print_step_changes(old_record, record)
