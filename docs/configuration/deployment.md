@@ -35,6 +35,12 @@ Nothing deployment-specific is built into the code: a shared server sets its own
 | `hf_enterprise_organizations` | `GBSERVER_HF_ENTERPRISE_ORGANIZATIONS` | all (standalone: the bundled hf store's list) | HF orgs using Enterprise resource groups (JSON list or comma-separated). Advertised to the CLI. |
 | `hf_resource_group_suffix` | `GBSERVER_HF_RESOURCE_GROUP_SUFFIX` | — | Appended to space resource-group names (`gbspace-<space>-<suffix>`). |
 | `require_prod_safe_artifacts` | `GBSERVER_REQUIRE_PROD_SAFE_ARTIFACTS` | `false` | Reject artifact registrations whose URI isn't production-safe. |
+| `catalogues_enabled` | `GBSERVER_CATALOGUES_ENABLED` | `false` | Resolve the `catalogues:` list of a space.yaml; when false it is ignored with a warning. |
+| `catalogue_store_dir` | `GBSERVER_CATALOGUE_STORE_DIR` | `$GBSERVER_DATA_DIR/catalogues` (`~/.gbserver/catalogues`) | Where fetched catalogue commits are kept. |
+| `catalogue_allowed_hosts` | `GBSERVER_CATALOGUE_ALLOWED_HOSTS` | none | Hosts git catalogues may come from (JSON list or comma-separated); `git+file` counts as `localhost`. |
+| `catalogue_trusted_signers` | (YAML only) | none | List of `{name, public_key_file}`: signers whose release signatures are trusted. |
+| `catalogue_policy` | `GBSERVER_CATALOGUE_POLICY` | `fail` | `fail`, or `warn` to log and record a verification failure in lineage and continue. |
+| `development_server` | `GBSERVER_DEVELOPMENT_SERVER` | `false` | Accept unsigned `file://` catalogues, read live. |
 | `build_update` / `build_events` | `GBSERVER_BUILD_UPDATE` / `GBSERVER_BUILD_EVENTS` | `true` / `true` | Capabilities advertised to clients. |
 | `public_space_lh_subnamespace` | (YAML only) | `public` | Lakehouse namespace of the public space (removed with Lakehouse). |
 

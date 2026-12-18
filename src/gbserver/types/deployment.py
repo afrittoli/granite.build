@@ -39,6 +39,17 @@ MODE_SHARED = "shared"
 _MODES = (MODE_STANDALONE, MODE_SHARED)
 
 ServerMode = Literal["standalone", "shared"]
+CataloguePolicy = Literal["fail", "warn"]
+
+
+class CatalogueSignerConfig(BaseModel):
+    """A signer whose release signatures this server trusts."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    public_key_file: str
+    """Path to the signer's PEM public key."""
 
 
 class GBServerDeploymentSettings(BaseModel):
@@ -101,6 +112,26 @@ class GBServerDeploymentSettings(BaseModel):
     require_prod_safe_artifacts: bool = False
     """Reject artifact registrations whose URI is not production-safe."""
 
+    catalogues_enabled: bool = False
+    """Resolve ``catalogues:`` of a space.yaml; when false they are ignored."""
+
+    catalogue_store_dir: str = ""
+    """Where fetched catalogue commits are kept; empty: ``<data dir>/catalogues``,
+    the data dir being ``GBSERVER_DATA_DIR`` or ``~/.gbserver``."""
+
+    catalogue_allowed_hosts: List[str] = []
+    """Hosts git catalogues may be fetched from; empty refuses every git catalogue."""
+
+    catalogue_trusted_signers: List[CatalogueSignerConfig] = []
+    """Signers whose release signatures verify (YAML only)."""
+
+    catalogue_policy: CataloguePolicy = "fail"
+    """``fail``: a catalogue that does not verify fails the build; ``warn``: the
+    failure is logged and recorded in lineage, and the build continues."""
+
+    development_server: bool = False
+    """A development server accepts ``file://`` catalogues (unsigned, read live)."""
+
     # Capabilities advertised to clients (they gate which APIs the CLI uses).
     build_update: bool = True
     build_events: bool = True
@@ -127,13 +158,20 @@ ENV_VARS: Dict[str, str] = {
     "image_repository": "GBSERVER_IMAGE_REPOSITORY",
     "user_secret_group": "GBSERVER_USER_SECRET_GROUP",
     "require_prod_safe_artifacts": "GBSERVER_REQUIRE_PROD_SAFE_ARTIFACTS",
+    "catalogues_enabled": "GBSERVER_CATALOGUES_ENABLED",
+    "catalogue_store_dir": "GBSERVER_CATALOGUE_STORE_DIR",
+    "catalogue_allowed_hosts": "GBSERVER_CATALOGUE_ALLOWED_HOSTS",
+    "catalogue_policy": "GBSERVER_CATALOGUE_POLICY",
+    "development_server": "GBSERVER_DEVELOPMENT_SERVER",
     "build_update": "GBSERVER_BUILD_UPDATE",
     "build_events": "GBSERVER_BUILD_EVENTS",
 }
-YAML_ONLY_FIELDS = {"public_space_lh_subnamespace"}
+YAML_ONLY_FIELDS = {"public_space_lh_subnamespace", "catalogue_trusted_signers"}
 
 _BOOL_FIELDS = {
     "require_prod_safe_artifacts",
+    "catalogues_enabled",
+    "development_server",
     "build_update",
     "build_events",
 }
@@ -260,7 +298,7 @@ def _env_values(environ) -> Dict[str, Any]:
             values[field] = _parse_mode(raw, name)
         elif field in _BOOL_FIELDS:
             values[field] = parse_boolean(raw)
-        elif field == "hf_enterprise_organizations":
+        elif field in ("hf_enterprise_organizations", "catalogue_allowed_hosts"):
             raw = raw.strip()
             # A JSON list, or comma-separated names.
             values[field] = (
