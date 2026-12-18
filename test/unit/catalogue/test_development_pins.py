@@ -625,3 +625,69 @@ def test_build_creation_refuses_overrides_on_a_production_server(tmp_path):
             Build(build_dir=build_dir, workspace_dir=tmp_path / "ws")
     assert isinstance(err.value.__cause__, CatalogueError)
     assert "only by a development server" in str(err.value.__cause__)
+
+
+def _pinned_space(tmp_path, uri: str, credential: str = "ACME_TOKEN") -> Path:
+    space = tmp_path / "space.yaml"
+    space.write_text("name: test\n")
+    result = _invoke(
+        [
+            "add",
+            str(space),
+            "acme",
+            "--uri",
+            uri,
+            "--branch",
+            "dev",
+            "--credential",
+            credential,
+        ]
+    )
+    assert result.exit_code == 0, result.stderr
+    assert "credential ACME_TOKEN" in result.stdout
+    return space
+
+
+def test_cli_add_keeps_the_credential_only_for_the_same_uri(tmp_path):
+    uri = "git+https://git.example.com/acme"
+    space = _pinned_space(tmp_path, uri)
+    result = _invoke(["add", str(space), "acme", "--uri", uri, "--branch", "next"])
+    assert result.exit_code == 0, result.stderr
+    assert "; credential ACME_TOKEN" in result.stdout
+    (entry,) = yaml.safe_load(space.read_text())["catalogues"]
+    assert entry == {
+        "name": "acme",
+        "uri": uri,
+        "branch": "next",
+        "credential": "ACME_TOKEN",
+    }
+
+
+def test_cli_add_drops_the_credential_when_the_uri_changes(tmp_path):
+    space = _pinned_space(tmp_path, "git+https://git.example.com/acme")
+    other = "git+https://elsewhere.example.org/acme"
+    result = _invoke(["add", str(space), "acme", "--uri", other, "--branch", "dev"])
+    assert result.exit_code == 0, result.stderr
+    assert "credential ACME_TOKEN dropped because the uri changed" in result.stdout
+    (entry,) = yaml.safe_load(space.read_text())["catalogues"]
+    assert "credential" not in entry and entry["uri"] == other
+    # --credential names it again on purpose
+    result = _invoke(
+        [
+            "add",
+            str(space),
+            "acme",
+            "--uri",
+            other,
+            "--branch",
+            "dev",
+            "--credential",
+            "OTHER_TOKEN",
+        ]
+    )
+    assert result.exit_code == 0, result.stderr
+    assert "; credential OTHER_TOKEN" in result.stdout
+    assert (
+        yaml.safe_load(space.read_text())["catalogues"][0]["credential"]
+        == "OTHER_TOKEN"
+    )

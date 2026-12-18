@@ -1035,11 +1035,17 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch):
             "version": record.version,
             "commit": record.commit,
         }
+    dropped = ""
     if credential:
         entry["credential"] = credential
     elif index is not None and entries[index].get("credential"):
-        # Moving a branch pin keeps the catalogue's credential.
-        entry["credential"] = entries[index]["credential"]
+        if entries[index].get("uri") == uri:
+            # Moving a branch pin of the same uri keeps its credential.
+            entry["credential"] = entries[index]["credential"]
+        else:
+            # A new uri may be another host: the space's secret is not sent
+            # there unless --credential names it again.
+            dropped = str(entries[index]["credential"])
     new_entries = list(entries)
     if index is None:
         new_entries.append(entry)
@@ -1052,15 +1058,21 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch):
             path, text, _replace_catalogues(text, new_entries), new_entries
         ),
     )
+    access = f"; credential {entry['credential']}" if entry.get("credential") else ""
+    if dropped:
+        access += (
+            f"; credential {dropped} dropped because the uri changed "
+            "(give --credential to keep it)"
+        )
     if record is None:
         click.echo(
             f"added {name} branch {branch} (development pin: unreleased, "
-            "unverified, refused by production servers)"
+            f"unverified, refused by production servers){access}"
         )
         return
     click.echo(
         f"added {name} {record.version} ({record.commit}) "
-        f"{_verification_suffix(signer)}"
+        f"{_verification_suffix(signer)}{access}"
     )
     for step in record.steps:
         click.echo(f"{step.name}@{step.major} {step.content_hash}")
