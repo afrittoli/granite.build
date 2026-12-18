@@ -38,8 +38,10 @@ class CatalogueHit:
 
         Returns:
             Catalogue name, uri, version, commit, step name, major, content
-            hash and signer (``unreleased`` for a live catalogue), plus
-            ``verification_errors`` when verification failed under ``warn``.
+            hash and signer (``unreleased`` for a live catalogue), the
+            verification outcome (``verified``, ``failed`` or ``off``) and the
+            record source used, plus ``verification_errors`` when verification
+            failed under ``warn``.
         """
         entry = self.catalogue.entry
         unreleased = self.catalogue.unreleased
@@ -52,7 +54,10 @@ class CatalogueHit:
             "major": self.step.major,
             "content_hash": self.step.content_hash,
             "signer": self.catalogue.signer,
+            "record_source": "" if unreleased else self.catalogue.record_source,
         }
+        if not unreleased:
+            record["verification"] = self.catalogue.verification
         if self.catalogue.errors:
             record["verification_errors"] = list(self.catalogue.errors)
         return record

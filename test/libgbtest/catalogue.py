@@ -2,7 +2,9 @@
 
 """Release a toy catalogue into a local bare git repo, signed with a test key.
 
-Used by the catalogue resolution tests; nothing here touches the network.
+The release record and its signature are published to a separate bare repo
+that holds only records, as a ``git`` record source would serve them.  Used
+by the catalogue resolution tests; nothing here touches the network.
 """
 
 import os
@@ -48,18 +50,28 @@ class ReleasedCatalogue:
     Attributes:
         bare: The bare repo directory.
         uri: Its ``git+file://`` URI.
+        records: The bare repo holding the release records.
+        records_uri: Its ``git+file://`` URI (a git record source for it).
         version: The released version.
         commit: The release commit (the one the record names).
         private_key: The signing key file.
         public_key: The matching public key file.
+        pristine: The tree the record was built from (for packaging tests).
+        record_json: The canonical JSON bytes that were signed.
+        signature: The base64 signature over ``record_json``.
     """
 
     bare: Path
     uri: str
+    records: Path
+    records_uri: str
     version: str
     commit: str
     private_key: Path
     public_key: Path
+    pristine: Path
+    record_json: bytes
+    signature: str
 
     def entry(self, name: str) -> dict:
         """A space.yaml ``catalogues:`` entry pinning this release."""
@@ -69,6 +81,25 @@ class ReleasedCatalogue:
             "version": self.version,
             "commit": self.commit,
         }
+
+    def record_sources(self) -> list:
+        """The ``catalogue_record_sources`` settings entry for this release."""
+        return git_record_source(self)
+
+
+def git_record_source(released: ReleasedCatalogue, path: str = "") -> dict:
+    """The ``catalogue_record_sources`` settings fragment of a git record source.
+
+    The release's records are published to ``released.records``, a bare git
+    repo that holds only ``<version>.json`` / ``<version>.sig`` files at the
+    tip of its default branch.
+    """
+    return {
+        "uri": released.uri,
+        "sources": [
+            {"kind": "git", "uri": released.records_uri, "path": path},
+        ],
+    }
 
 
 def new_keypair(directory: Path, stem: str = "test") -> tuple[Path, Path]:
@@ -81,7 +112,9 @@ def new_keypair(directory: Path, stem: str = "test") -> tuple[Path, Path]:
 def _set_version(catalogue_yaml: Path, version: str) -> None:
     lines = catalogue_yaml.read_text(encoding="utf-8").splitlines()
     catalogue_yaml.write_text(
-        "\n".join(f"version: {version}" if x.startswith("version:") else x for x in lines)
+        "\n".join(
+            f"version: {version}" if x.startswith("version:") else x for x in lines
+        )
         + "\n",
         encoding="utf-8",
     )
@@ -96,7 +129,12 @@ def release_catalogue(
     sign: bool = True,
     key: Optional[tuple[Path, Path]] = None,
 ) -> ReleasedCatalogue:
-    """Release a catalogue: commit, record, sign, commit the record, clone bare.
+    """Release a catalogue: commit the tree, record it, sign, publish both.
+
+    The catalogue goes to a bare git repo of its own; the record and its
+    signature go to a separate bare repo that holds only records (the shape
+    of a ``git`` record source), as ``<version>.json`` / ``<version>.sig`` at
+    the tip of its default branch.
 
     Args:
         tmp: A scratch directory.
@@ -126,20 +164,28 @@ def release_catalogue(
     commit = git(work, "rev-parse", "HEAD")
     record = build_release_record(pristine, commit).to_canonical_json()
     private, public = key or new_keypair(tmp, key_stem)
-    releases = work / "releases"
-    releases.mkdir()
-    (releases / f"{version}.json").write_bytes(record)
     signature = sign_blob(record, private.read_bytes()) if sign else ""
-    (releases / f"{version}.sig").write_text(signature, encoding="utf-8")
-    git(work, "add", "-A")
-    git(work, "commit", "-q", "-m", f"release record {version}")
     bare = tmp / f"{label}.git"
     git(tmp, "clone", "-q", "--bare", str(work), str(bare))
+    records_work = tmp / f"{label}-records-src"
+    records_work.mkdir()
+    (records_work / f"{version}.json").write_bytes(record)
+    (records_work / f"{version}.sig").write_text(signature, encoding="utf-8")
+    git(records_work, "init", "-q", "-b", "main")
+    git(records_work, "add", "-A")
+    git(records_work, "commit", "-q", "-m", f"release record {version}")
+    records = tmp / f"{label}-records.git"
+    git(tmp, "clone", "-q", "--bare", str(records_work), str(records))
     return ReleasedCatalogue(
         bare=bare,
         uri=f"git+file://{bare}",
+        records=records,
+        records_uri=f"git+file://{records}",
         version=version,
         commit=commit,
         private_key=private,
         public_key=public,
+        pristine=pristine,
+        record_json=record,
+        signature=signature,
     )

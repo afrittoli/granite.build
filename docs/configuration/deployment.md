@@ -37,12 +37,36 @@ Nothing deployment-specific is built into the code: a shared server sets its own
 | `require_prod_safe_artifacts` | `GBSERVER_REQUIRE_PROD_SAFE_ARTIFACTS` | `false` | Reject artifact registrations whose URI isn't production-safe. |
 | `catalogues_enabled` | `GBSERVER_CATALOGUES_ENABLED` | `false` | Resolve the `catalogues:` list of a space.yaml; when false it is ignored with a warning. |
 | `catalogue_store_dir` | `GBSERVER_CATALOGUE_STORE_DIR` | `$GBSERVER_DATA_DIR/catalogues` (`~/.gbserver/catalogues`) | Where fetched catalogue commits are kept. |
-| `catalogue_allowed_hosts` | `GBSERVER_CATALOGUE_ALLOWED_HOSTS` | none | Hosts git catalogues may come from (JSON list or comma-separated); `git+file` counts as `localhost`. |
-| `catalogue_trusted_signers` | (YAML only) | none | List of `{name, public_key_file}`: signers whose release signatures are trusted. |
-| `catalogue_policy` | `GBSERVER_CATALOGUE_POLICY` | `fail` | `fail`, or `warn` to log and record a verification failure in lineage and continue. |
+| `catalogue_allowed_hosts` | `GBSERVER_CATALOGUE_ALLOWED_HOSTS` | none | Hosts catalogues and their record sources may come from (JSON list or comma-separated); `git+file` counts as `localhost`. |
+| `catalogue_trusted_signers` | (YAML only) | none | List of `{name, public_key_file, catalogues}`: signers whose release signatures are trusted. `catalogues` lists the catalogue URIs the signer may sign; empty means any. |
+| `catalogue_record_sources` | (YAML only) | none | List of `{uri, sources}`: where the release record of the catalogue at `uri` is read from. See below. |
+| `catalogue_policy` | `GBSERVER_CATALOGUE_POLICY` | `fail` | `fail`; `warn` to log and record a verification failure in lineage and continue; `off` to fetch the pinned commit and verify nothing. |
 | `development_server` | `GBSERVER_DEVELOPMENT_SERVER` | `false` | Accept unsigned `file://` catalogues, read live. |
 | `build_update` / `build_events` | `GBSERVER_BUILD_UPDATE` / `GBSERVER_BUILD_EVENTS` | `true` / `true` | Capabilities advertised to clients. |
 | `public_space_lh_subnamespace` | (YAML only) | `public` | Lakehouse namespace of the public space (removed with Lakehouse). |
+
+A git catalogue's release record and signature are not read from the catalogue's own repo. They
+come from the sources listed for the catalogue's URI, tried in order; the first whose record verifies
+is used, and lineage records which one. A source is an OCI artifact tagged with the pinned version, a
+Python package of that version on a simple index, or a git repo that holds only records
+(`<path>/<version>.json` and `.sig` at the tip of its default branch). A git source with the
+catalogue's own URI is refused. Every source's host must be in `catalogue_allowed_hosts`.
+
+```yaml
+catalogue_allowed_hosts: [github.com, registry.example.com]
+catalogue_trusted_signers:
+  - name: acme-ci
+    public_key_file: /etc/gbserver/keys/acme-ci.pub
+    catalogues: [git+https://github.com/acme/eval-steps]
+catalogue_record_sources:
+  - uri: git+https://github.com/acme/eval-steps
+    sources:
+      - kind: oci
+        registry: https://registry.example.com
+        repository: acme/eval-steps
+      - kind: git
+        uri: git+https://github.com/acme/eval-steps-releases
+```
 
 With the Helm chart, set these under `deploymentSettings:` in your values file
 (see [`k8s/chart/values.yaml`](../../k8s/chart/values.yaml)). A blank env var counts as unset.

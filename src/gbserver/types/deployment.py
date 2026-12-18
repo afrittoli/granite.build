@@ -21,10 +21,10 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 import yaml
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from gbcommon.utils.env import parse_boolean
 
@@ -39,7 +39,7 @@ MODE_SHARED = "shared"
 _MODES = (MODE_STANDALONE, MODE_SHARED)
 
 ServerMode = Literal["standalone", "shared"]
-CataloguePolicy = Literal["fail", "warn"]
+CataloguePolicy = Literal["fail", "warn", "off"]
 
 
 class CatalogueSignerConfig(BaseModel):
@@ -50,6 +50,76 @@ class CatalogueSignerConfig(BaseModel):
     name: str
     public_key_file: str
     """Path to the signer's PEM public key."""
+
+    catalogues: List[str] = []
+    """Catalogue URIs this signer may sign; empty means any catalogue."""
+
+
+class OciRecordSource(BaseModel):
+    """Release records published as OCI artifacts, tagged with the version."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["oci"]
+    registry: str
+    """The registry base URL, e.g. ``https://registry.example.com``."""
+    repository: str
+    """The repository path, e.g. ``acme/catalogue``."""
+
+
+class PypiRecordSource(BaseModel):
+    """Release records published in the wheel of the released version."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["pypi"]
+    index: str
+    """The PEP 503 simple index URL."""
+    package: str
+    """The distribution name, e.g. ``gb-catalogue-acme-eval``."""
+
+
+class GitRecordSource(BaseModel):
+    """Release records in a git repo that holds only records."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["git"]
+    uri: str
+    """The records repo, with the same schemes as a catalogue uri."""
+    path: str = ""
+    """Directory holding the records inside the repo ("" for the root)."""
+
+
+RecordSource = Annotated[
+    Union[OciRecordSource, PypiRecordSource, GitRecordSource],
+    Field(discriminator="kind"),
+]
+"""Where a catalogue's release records are published (discriminated on ``kind``)."""
+
+
+class CatalogueRecordSourcesConfig(BaseModel):
+    """The record sources of one catalogue uri.
+
+    ``uri`` is matched exactly against the ``uri`` of a space.yaml
+    ``catalogues:`` pin; the pin's release record is fetched from these
+    sources, in order, and verified.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    uri: str
+    sources: List[RecordSource] = []
+
+    @model_validator(mode="after")
+    def _reject_own_repo(self) -> "CatalogueRecordSourcesConfig":
+        for source in self.sources:
+            if isinstance(source, GitRecordSource) and source.uri == self.uri:
+                raise ValueError(
+                    f"a record source must not be the catalogue's own repo "
+                    f"({self.uri})"
+                )
+        return self
 
 
 class GBServerDeploymentSettings(BaseModel):
@@ -123,11 +193,18 @@ class GBServerDeploymentSettings(BaseModel):
     """Hosts git catalogues may be fetched from; empty refuses every git catalogue."""
 
     catalogue_trusted_signers: List[CatalogueSignerConfig] = []
-    """Signers whose release signatures verify (YAML only)."""
+    """Signers whose release signatures verify (YAML only).  A signer with a
+    non-empty ``catalogues`` list is used only for pins whose ``uri`` is in it."""
+
+    catalogue_record_sources: List[CatalogueRecordSourcesConfig] = []
+    """Where each catalogue's release records are published (YAML only),
+    keyed by the catalogue uri of a pin."""
 
     catalogue_policy: CataloguePolicy = "fail"
     """``fail``: a catalogue that does not verify fails the build; ``warn``: the
-    failure is logged and recorded in lineage, and the build continues."""
+    failure is logged and recorded in lineage, and the build continues; ``off``:
+    no release record is fetched and nothing is verified, the pinned commit's
+    tree is served as released by nobody."""
 
     development_server: bool = False
     """A development server accepts ``file://`` catalogues (unsigned, read live)."""
@@ -166,7 +243,11 @@ ENV_VARS: Dict[str, str] = {
     "build_update": "GBSERVER_BUILD_UPDATE",
     "build_events": "GBSERVER_BUILD_EVENTS",
 }
-YAML_ONLY_FIELDS = {"public_space_lh_subnamespace", "catalogue_trusted_signers"}
+YAML_ONLY_FIELDS = {
+    "public_space_lh_subnamespace",
+    "catalogue_trusted_signers",
+    "catalogue_record_sources",
+}
 
 _BOOL_FIELDS = {
     "require_prod_safe_artifacts",

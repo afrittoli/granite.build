@@ -76,6 +76,7 @@ class TestBuildRunnerCatalogueToyAccuracy(AbstractYamlBuildRunnerTest):
                         name="acme-ci", public_key_file=str(released.public_key)
                     )
                 ],
+                catalogue_record_sources=[released.record_sources()],
             )
         )
         self._settings.__enter__()

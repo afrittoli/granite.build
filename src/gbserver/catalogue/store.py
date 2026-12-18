@@ -2,17 +2,17 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The on-disk store of fetched catalogue commits, and the git fetch into it.
+"""The on-disk store of fetched catalogue commits, and the git fetches into it.
 
 Layout, for a catalogue uri and a pinned commit::
 
     <store>/<sha256 of uri>/<commit>/                 the tree (no .git)
-    <store>/<sha256 of uri>/<commit>.meta/<version>.json   the release record
-    <store>/<sha256 of uri>/<commit>.meta/<version>.sig    its signature
     <store>/<sha256 of uri>/<commit>.meta/<version>.result.json  verification
 
 Nothing is fetched twice: a later resolution of the same (uri, commit) reads
-the store without touching the network.
+the store without touching the network.  Release records are no longer read
+from the catalogue repo: they are fetched from the configured record sources
+(:func:`fetch_git_record` for the git ones) each time a pin is verified.
 """
 
 import hashlib
@@ -43,6 +43,10 @@ _GIT_TIMEOUT_SECONDS = 300
 
 class FetchError(RuntimeError):
     """A pinned commit or its release record could not be fetched."""
+
+
+class NoRecord(FetchError):
+    """A record source holds no record for the pinned version."""
 
 
 def catalogue_host(uri: str) -> str:
@@ -127,6 +131,67 @@ def _fetch_urls(uri: str, secrets: Optional[Mapping[str, str]]) -> List[Tuple]:
     return attempts
 
 
+def fetch_git_record(
+    uri: str,
+    path: str,
+    version: str,
+    secrets: Optional[Mapping[str, str]] = None,
+) -> Tuple[bytes, str]:
+    """Fetch ``(record json, signature)`` for ``version`` from a records repo.
+
+    The repo holds only release records; both files are read at the tip of its
+    default branch, from a depth-1 fetch of ``HEAD``, with the same URL and
+    credential handling as a catalogue fetch.
+
+    Args:
+        uri: The records repo uri (``git+https``, ``git+ssh`` or ``git+file``).
+        path: The directory holding the records inside the repo ("" for root).
+        version: The pinned version.
+        secrets: The space's own secrets, for git credentials.
+
+    Returns:
+        The record's JSON bytes and its base64 signature text.
+
+    Raises:
+        NoRecord: If the repo's tip holds no record for ``version``.
+        FetchError: If the repo cannot be fetched.
+    """
+    prefix = f"{path.strip('/')}/" if path.strip("/") else ""
+    work = Path(tempfile.mkdtemp(prefix="gb-records-"))
+    try:
+        errors: List[str] = []
+        for label, url, env in _fetch_urls(uri, secrets):
+            try:
+                _run_git(["init", "-q", "."], work, {})
+                _run_git(
+                    ["fetch", "-q", "--depth", "1", "--no-tags", url, "HEAD"],
+                    work,
+                    env,
+                )
+            except FetchError as exc:
+                errors.append(f"{label}: {exc}")
+                shutil.rmtree(work, ignore_errors=True)
+                work.mkdir()
+                continue
+            try:
+                blob = _run_git(
+                    ["show", f"FETCH_HEAD:{prefix}{version}.json"], work, {}
+                )
+                signature = _run_git(
+                    ["show", f"FETCH_HEAD:{prefix}{version}.sig"], work, {}
+                )
+            except FetchError as exc:
+                raise NoRecord(
+                    f"no record {prefix}{version}.json at the tip of {uri}"
+                ) from exc
+            # Undecodable bytes become U+FFFD, so the signature check refuses
+            # them as a verification failure of this source.
+            return blob, signature.decode("utf-8", errors="replace")
+        raise FetchError("; ".join(errors) or f"cannot fetch {uri}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 class CatalogueStore:
     """Fetched catalogue commits, kept by (uri, commit)."""
 
@@ -149,19 +214,6 @@ class CatalogueStore:
         """Whether the tree of ``commit`` is in the store."""
         return self.tree_dir(uri, commit).is_dir()
 
-    def read_record(
-        self, uri: str, commit: str, version: str
-    ) -> Optional[Tuple[bytes, str]]:
-        """The stored ``(record json, signature)`` of ``version``, or None."""
-        meta = self.meta_dir(uri, commit)
-        try:
-            return (
-                (meta / f"{version}.json").read_bytes(),
-                (meta / f"{version}.sig").read_text(encoding="utf-8"),
-            )
-        except OSError:
-            return None
-
     def read_result(self, uri: str, commit: str, version: str) -> Optional[Dict]:
         """The stored verification result of ``version``, or None."""
         try:
@@ -178,9 +230,7 @@ class CatalogueStore:
         """Keep a verification result next to the tree (atomically)."""
         meta = self.meta_dir(uri, commit)
         meta.mkdir(parents=True, exist_ok=True)
-        self._atomic_write(
-            meta / f"{version}.result.json", json.dumps(result).encode()
-        )
+        self._atomic_write(meta / f"{version}.result.json", json.dumps(result).encode())
 
     @staticmethod
     def _atomic_write(target: Path, data: bytes) -> None:
@@ -197,28 +247,23 @@ class CatalogueStore:
         self,
         uri: str,
         commit: str,
-        version: str,
         secrets: Optional[Mapping[str, str]] = None,
     ) -> None:
-        """Fetch what is missing of (uri, commit) and its ``version`` record.
+        """Fetch the tree of ``commit`` if it is missing.
 
-        The tree is a shallow fetch of exactly ``commit``.  The record and its
-        signature are committed after the release commit, so they are read from
-        the tip of the repo's default branch; they are authenticated by the
-        signature and by naming the pinned commit, not by where they were found.
+        The tree is a shallow fetch of exactly ``commit``; release records are
+        not part of the catalogue repo and are fetched from the configured
+        record sources instead.
 
         Args:
             uri: The catalogue uri (``git+https``, ``git+ssh`` or ``git+file``).
             commit: The pinned commit.
-            version: The pinned version.
             secrets: The space's own secrets, for git credentials.
 
         Raises:
-            FetchError: If the commit or the record cannot be fetched.
+            FetchError: If the commit cannot be fetched.
         """
-        need_tree = not self.has_tree(uri, commit)
-        need_record = self.read_record(uri, commit, version) is None
-        if not (need_tree or need_record):
+        if self.has_tree(uri, commit):
             return
         base = self._base(uri)
         base.mkdir(parents=True, exist_ok=True)
@@ -227,66 +272,32 @@ class CatalogueStore:
             errors = []
             for label, url, env in _fetch_urls(uri, secrets):
                 try:
-                    self._fetch_from(
-                        url, env, work, commit, version, need_tree, need_record
-                    )
+                    self._fetch_from(url, env, work, commit)
                 except FetchError as exc:
                     errors.append(f"{label}: {exc}")
                     shutil.rmtree(work, ignore_errors=True)
                     work.mkdir()
                     continue
-                self._install(uri, commit, version, work, need_tree)
+                self._install(uri, commit, work)
                 return
             raise FetchError("; ".join(errors) or "no way to fetch")
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
     @staticmethod
-    def _fetch_from(
-        url: str,
-        env: Mapping[str, str],
-        work: Path,
-        commit: str,
-        version: str,
-        need_tree: bool,
-        need_record: bool,
-    ) -> None:
+    def _fetch_from(url: str, env: Mapping[str, str], work: Path, commit: str) -> None:
         _run_git(["init", "-q", "."], work, {})
-        if need_record:
-            _run_git(
-                ["fetch", "-q", "--depth", "1", "--no-tags", url, "HEAD"], work, env
-            )
-            for ext in ("json", "sig"):
-                blob = _run_git(
-                    ["show", f"FETCH_HEAD:releases/{version}.{ext}"], work, {}
-                )
-                (work / f".record.{ext}").write_bytes(blob)
-        if need_tree:
-            _run_git(
-                ["fetch", "-q", "--depth", "1", "--no-tags", url, commit], work, env
-            )
-            _run_git(["checkout", "-q", "--detach", "FETCH_HEAD"], work, {})
-            head = _run_git(["rev-parse", "HEAD"], work, {}).decode().strip()
-            if head != commit:
-                raise FetchError(f"fetched {head}, not the pinned commit")
+        _run_git(["fetch", "-q", "--depth", "1", "--no-tags", url, commit], work, env)
+        _run_git(["checkout", "-q", "--detach", "FETCH_HEAD"], work, {})
+        head = _run_git(["rev-parse", "HEAD"], work, {}).decode().strip()
+        if head != commit:
+            raise FetchError(f"fetched {head}, not the pinned commit")
 
-    def _install(
-        self, uri: str, commit: str, version: str, work: Path, need_tree: bool
-    ) -> None:
-        meta = self.meta_dir(uri, commit)
-        if (work / ".record.json").is_file():
-            meta.mkdir(parents=True, exist_ok=True)
-            for ext in ("json", "sig"):
-                self._atomic_write(
-                    meta / f"{version}.{ext}", (work / f".record.{ext}").read_bytes()
-                )
-        if need_tree:
-            shutil.rmtree(work / ".git", ignore_errors=True)
-            (work / ".record.json").unlink(missing_ok=True)
-            (work / ".record.sig").unlink(missing_ok=True)
-            try:
-                os.rename(work, self.tree_dir(uri, commit))
-            except OSError:
-                # Another process installed the same commit first: keep theirs.
-                if not self.has_tree(uri, commit):
-                    raise
+    def _install(self, uri: str, commit: str, work: Path) -> None:
+        shutil.rmtree(work / ".git", ignore_errors=True)
+        try:
+            os.rename(work, self.tree_dir(uri, commit))
+        except OSError:
+            # Another process installed the same commit first: keep theirs.
+            if not self.has_tree(uri, commit):
+                raise

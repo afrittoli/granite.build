@@ -8,8 +8,20 @@ import shutil
 from pathlib import Path
 
 import pytest
-from libgbtest.catalogue import ReleasedCatalogue, git, release_catalogue
+from libgbtest.catalogue import (
+    ReleasedCatalogue,
+    git,
+    new_keypair,
+    release_catalogue,
+)
+from pydantic import ValidationError
 
+from gbcommon.catalogue.distribution import (
+    DistributionError,
+    ReleaseBundle,
+    build_wheel,
+)
+from gbcommon.catalogue.signing import sign_blob
 from gbserver.catalogue import (
     CatalogueEntry,
     CatalogueError,
@@ -18,20 +30,36 @@ from gbserver.catalogue import (
     CatalogueStore,
 )
 from gbserver.catalogue.store import catalogue_host, uri_digest
-from gbserver.types.deployment import CatalogueSignerConfig, GBServerDeploymentSettings
+from gbserver.types.deployment import (
+    CatalogueSignerConfig,
+    GBServerDeploymentSettings,
+)
 
 
-def _settings(tmp_path: Path, released=None, **overrides) -> GBServerDeploymentSettings:
+def _settings(
+    tmp_path: Path,
+    released=None,
+    *,
+    records: ReleasedCatalogue = None,
+    **overrides,
+) -> GBServerDeploymentSettings:
     signers = []
     if released is not None:
         signers = [
-            CatalogueSignerConfig(name="acme-ci", public_key_file=str(released.public_key))
+            CatalogueSignerConfig(
+                name="acme-ci", public_key_file=str(released.public_key)
+            )
         ]
+    if records is None:
+        records = released
     values = dict(
         catalogues_enabled=True,
         catalogue_store_dir=str(tmp_path / "store"),
         catalogue_allowed_hosts=["localhost"],
         catalogue_trusted_signers=signers,
+        catalogue_record_sources=(
+            [records.record_sources()] if records is not None else []
+        ),
     )
     values.update(overrides)
     return GBServerDeploymentSettings(**values)
@@ -46,6 +74,22 @@ def _open(tmp_path, released, entry=None, **settings):
     return resolver.open(entry or _entry(released))
 
 
+def _records_repo(tmp_path: Path, name: str, files: dict) -> Path:
+    """A bare git repo holding only the given ``{path: text}`` records."""
+    work = tmp_path / f"{name}-src"
+    work.mkdir()
+    for path, data in files.items():
+        target = work / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data if isinstance(data, bytes) else data.encode())
+    git(work, "init", "-q", "-b", "main")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "records")
+    bare = tmp_path / f"{name}.git"
+    git(tmp_path, "clone", "-q", "--bare", str(work), str(bare))
+    return bare
+
+
 # -- git resolver ---------------------------------------------------------
 
 
@@ -53,7 +97,9 @@ def test_git_catalogue_is_fetched_verified_and_stored(tmp_path):
     released = release_catalogue(tmp_path)
     opened = _open(tmp_path, released)
     assert opened.signer == "acme-ci" and not opened.errors and not opened.unreleased
-    assert opened.root == tmp_path / "store" / uri_digest(released.uri) / released.commit
+    assert (
+        opened.root == tmp_path / "store" / uri_digest(released.uri) / released.commit
+    )
     assert (opened.root / "catalogue.yaml").is_file()
     assert not (opened.root / ".git").exists()
     step = opened.find_step("eval/toy-accuracy", None)
@@ -147,8 +193,9 @@ def test_unsupported_scheme(tmp_path):
 def test_untrusted_signer_fails(tmp_path):
     released = release_catalogue(tmp_path)
     other = release_catalogue(tmp_path, key_stem="other")
+    settings = _settings(tmp_path, other, records=released)
     with pytest.raises(CatalogueError, match="no trusted signer"):
-        CatalogueResolver(_settings(tmp_path, other)).open(_entry(released))
+        CatalogueResolver(settings).open(_entry(released))
 
 
 def test_no_trusted_signers_configured_fails(tmp_path):
@@ -181,15 +228,21 @@ def test_pinned_version_must_match_record(tmp_path):
 
 def test_missing_record_fails(tmp_path):
     released = release_catalogue(tmp_path)
-    with pytest.raises(CatalogueError, match="cannot fetch"):
+    with pytest.raises(CatalogueError) as err:
         _open(tmp_path, released, _entry(released, version="9.9.9"))
+    assert "no record 9.9.9.json" in str(err.value)
+    assert released.records_uri in str(err.value)
 
 
 def test_record_naming_another_commit_fails(tmp_path):
     released = release_catalogue(tmp_path)
     work = next(tmp_path.glob("*-work"))
-    later = git(work, "rev-parse", "HEAD")  # the commit holding the record
-    # Pinning the record commit: the tree is fetched but the record names another.
+    (work / "extra.txt").write_text("later")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "later")
+    git(work, "push", "-q", str(released.bare), "main")
+    later = git(work, "rev-parse", "HEAD")
+    # Pinning the later commit: the tree is fetched but the record names another.
     with pytest.raises(CatalogueError, match="names commit"):
         _open(tmp_path, released, _entry(released, commit=later))
 
@@ -210,7 +263,9 @@ def test_changing_trusted_signers_reverifies(tmp_path):
     released = release_catalogue(tmp_path)
     other = release_catalogue(tmp_path, key_stem="other")
     with pytest.raises(CatalogueError):
-        CatalogueResolver(_settings(tmp_path, other)).open(_entry(released))
+        CatalogueResolver(_settings(tmp_path, other, records=released)).open(
+            _entry(released)
+        )
     assert _open(tmp_path, released).signer == "acme-ci"
 
 
@@ -226,6 +281,217 @@ def test_verification_is_done_once_per_commit(tmp_path, monkeypatch):
     assert calls == []
 
 
+# -- record sources ---------------------------------------------------------
+
+
+def test_git_record_source_passes(tmp_path):
+    released = release_catalogue(tmp_path)
+    opened = _open(tmp_path, released)
+    assert opened.signer == "acme-ci" and not opened.errors
+    assert opened.verification == "verified"
+    assert opened.record_source == f"git {released.records_uri}"
+
+
+def test_no_record_source_configured_fails(tmp_path):
+    released = release_catalogue(tmp_path)
+    with pytest.raises(CatalogueError) as err:
+        _open(tmp_path, released, catalogue_record_sources=[])
+    assert f"no record source is configured for {released.uri}" in str(err.value)
+
+
+def test_first_source_missing_and_second_passing(tmp_path):
+    released = release_catalogue(tmp_path)
+    empty = _records_repo(tmp_path, "empty-records", {"0.0.1.json": "{}"})
+    sources = {
+        "uri": released.uri,
+        "sources": [
+            {"kind": "git", "uri": f"git+file://{empty}"},
+            {"kind": "git", "uri": released.records_uri},
+        ],
+    }
+    opened = _open(tmp_path, released, catalogue_record_sources=[sources])
+    assert opened.signer == "acme-ci" and not opened.errors
+    assert opened.record_source == f"git {released.records_uri}"
+
+
+def test_record_from_the_wrong_signer_fails(tmp_path):
+    released = release_catalogue(tmp_path)
+    rogue_key = new_keypair(tmp_path, "rogue")
+    signature = sign_blob(released.record_json, rogue_key[0].read_bytes())
+    rogue = _records_repo(
+        tmp_path,
+        "rogue-records",
+        {
+            f"{released.version}.json": released.record_json,
+            f"{released.version}.sig": signature,
+        },
+    )
+    sources = {
+        "uri": released.uri,
+        "sources": [{"kind": "git", "uri": f"git+file://{rogue}"}],
+    }
+    with pytest.raises(CatalogueError, match="no trusted signer"):
+        _open(tmp_path, released, catalogue_record_sources=[sources])
+
+
+def test_signer_limited_to_another_catalogues_uri_is_not_used(tmp_path):
+    released = release_catalogue(tmp_path)
+    other = release_catalogue(tmp_path, key_stem="other")
+    settings = _settings(
+        tmp_path,
+        released,
+        catalogue_trusted_signers=[
+            # The right key, but only for another catalogue's uri.
+            CatalogueSignerConfig(
+                name="acme-ci",
+                public_key_file=str(released.public_key),
+                catalogues=[other.uri],
+            )
+        ],
+    )
+    with pytest.raises(CatalogueError, match="no trusted signers are configured"):
+        CatalogueResolver(settings).open(_entry(released))
+
+
+def test_signer_limited_to_this_catalogues_uri_is_used(tmp_path):
+    released = release_catalogue(tmp_path)
+    other = release_catalogue(tmp_path, key_stem="other")
+    settings = _settings(
+        tmp_path,
+        released,
+        catalogue_trusted_signers=[
+            CatalogueSignerConfig(
+                name="acme-ci",
+                public_key_file=str(released.public_key),
+                catalogues=[released.uri],
+            ),
+            CatalogueSignerConfig(
+                name="other-ci",
+                public_key_file=str(other.public_key),
+                catalogues=[other.uri],
+            ),
+        ],
+    )
+    opened = CatalogueResolver(settings).open(_entry(released))
+    assert opened.signer == "acme-ci" and not opened.errors
+
+
+def test_own_repo_git_source_is_refused_at_settings_validation():
+    with pytest.raises(ValidationError, match="must not be the catalogue's own repo"):
+        GBServerDeploymentSettings(
+            catalogue_record_sources=[
+                {
+                    "uri": "git+file:///x.git",
+                    "sources": [{"kind": "git", "uri": "git+file:///x.git"}],
+                }
+            ]
+        )
+
+
+def test_record_source_host_not_allowed_makes_no_network_attempt(tmp_path):
+    released = release_catalogue(tmp_path)
+    sources = {
+        "uri": released.uri,
+        "sources": [{"kind": "git", "uri": "git+https://evil.example.com/r"}],
+    }
+    with pytest.raises(CatalogueError) as err:
+        _open(tmp_path, released, catalogue_record_sources=[sources])
+    assert "evil.example.com" in str(err.value)
+    assert "catalogue_allowed_hosts" in str(err.value)
+    assert not (tmp_path / "store").exists()  # refused before any fetch
+
+
+def test_changing_the_source_list_reverifies(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    empty = _records_repo(tmp_path, "empty-records", {"0.0.1.json": "{}"})
+    _open(tmp_path, released)
+    calls = []
+    monkeypatch.setattr(
+        "gbserver.catalogue.resolver.verify_release",
+        lambda *a, **k: calls.append(1) or "acme-ci",
+    )
+    _open(tmp_path, released)
+    assert calls == []  # same sources: the kept result is reused
+    sources = {
+        "uri": released.uri,
+        "sources": [
+            {"kind": "git", "uri": f"git+file://{empty}"},
+            {"kind": "git", "uri": released.records_uri},
+        ],
+    }
+    opened = _open(tmp_path, released, catalogue_record_sources=[sources])
+    assert calls  # a changed source list re-verifies
+    assert opened.signer == "acme-ci"
+
+
+def test_oci_record_source(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    bundle = ReleaseBundle(
+        tree=tmp_path / "unused-tree",
+        record_json=released.record_json,
+        signature=released.signature,
+    )
+    seen = {}
+
+    def fake_pull(registry, repository, reference, dest):
+        seen["call"] = (registry, repository, reference)
+        return bundle
+
+    monkeypatch.setattr("gbserver.catalogue.resolver.pull_oci", fake_pull)
+    sources = {
+        "uri": released.uri,
+        "sources": [
+            {
+                "kind": "oci",
+                "registry": "https://localhost:5000",
+                "repository": "acme/eval",
+            }
+        ],
+    }
+    opened = _open(tmp_path, released, catalogue_record_sources=[sources])
+    assert opened.signer == "acme-ci" and not opened.errors
+    assert opened.record_source == "oci https://localhost:5000/acme/eval"
+    assert seen["call"] == ("https://localhost:5000", "acme/eval", released.version)
+
+
+def test_pypi_record_source(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    wheel = build_wheel(
+        released.pristine,
+        released.record_json,
+        released.signature,
+        tmp_path / "wheels",
+    )
+    seen = {}
+
+    def fake_fetch(index, package, version, dest):
+        seen["call"] = (index, package, version)
+        return wheel
+
+    monkeypatch.setattr("gbserver.catalogue.resolver.fetch_wheel", fake_fetch)
+    sources = {
+        "uri": released.uri,
+        "sources": [
+            {
+                "kind": "pypi",
+                "index": "http://localhost:8081/simple",
+                "package": "gb-catalogue-acme-eval-steps",
+            }
+        ],
+    }
+    opened = _open(tmp_path, released, catalogue_record_sources=[sources])
+    assert opened.signer == "acme-ci" and not opened.errors
+    assert (
+        opened.record_source
+        == "pypi gb-catalogue-acme-eval-steps at http://localhost:8081/simple"
+    )
+    assert seen["call"] == (
+        "http://localhost:8081/simple",
+        "gb-catalogue-acme-eval-steps",
+        released.version,
+    )
+
+
 # -- verification: policy warn -------------------------------------------
 
 
@@ -234,11 +500,14 @@ def test_warn_continues_and_records_the_failure(tmp_path):
     opened = _open(tmp_path, released, catalogue_policy="warn")
     assert opened.signer == "unverified"
     assert opened.errors and "no trusted signer" in opened.errors[0]
-    hit = CataloguePool([_entry(released)], CatalogueResolver(
-        _settings(tmp_path, released, catalogue_policy="warn"))
+    hit = CataloguePool(
+        [_entry(released)],
+        CatalogueResolver(_settings(tmp_path, released, catalogue_policy="warn")),
     ).lookup("eval/toy-accuracy")
     lineage = hit.lineage()
     assert lineage["signer"] == "unverified"
+    assert lineage["verification"] == "failed"
+    assert lineage["record_source"] == ""
     assert lineage["verification_errors"]
 
 
@@ -258,6 +527,41 @@ def test_warn_with_a_good_release_records_nothing(tmp_path):
     released = release_catalogue(tmp_path)
     opened = _open(tmp_path, released, catalogue_policy="warn")
     assert opened.errors == () and opened.signer == "acme-ci"
+    assert opened.verification == "verified"
+
+
+# -- verification: policy off --------------------------------------------
+
+
+def test_off_serves_the_tree_without_verification(tmp_path):
+    released = release_catalogue(tmp_path)
+    # No signers and no record sources are needed (nor read) under ``off``.
+    settings = _settings(
+        tmp_path,
+        catalogue_policy="off",
+        catalogue_trusted_signers=[],
+        catalogue_record_sources=[],
+    )
+    opened = CatalogueResolver(settings).open(_entry(released))
+    assert opened.signer == "unverified" and opened.verification == "off"
+    assert opened.record_source == "" and opened.errors == ()
+    step = opened.find_step("eval/toy-accuracy", None)
+    assert step is not None and step.content_hash.startswith("sha256:")
+    hit = CataloguePool([_entry(released)], CatalogueResolver(settings)).lookup(
+        "eval/toy-accuracy"
+    )
+    lineage = hit.lineage()
+    assert lineage["signer"] == "unverified" and lineage["verification"] == "off"
+    assert lineage["record_source"] == ""
+    assert "verification_errors" not in lineage
+
+
+def test_off_ignores_a_broken_record_source(tmp_path):
+    released = release_catalogue(tmp_path, sign=False)
+    # A record that would not verify is not even fetched under ``off``.
+    opened = _open(tmp_path, released, catalogue_policy="off")
+    assert opened.signer == "unverified" and opened.verification == "off"
+    assert not opened.errors
 
 
 # -- file resolver --------------------------------------------------------
@@ -312,6 +616,7 @@ def test_default_settings():
     s = GBServerDeploymentSettings()
     assert s.catalogues_enabled is False
     assert s.catalogue_allowed_hosts == [] and s.catalogue_trusted_signers == []
+    assert s.catalogue_record_sources == []
     assert s.catalogue_policy == "fail" and s.development_server is False
 
 
@@ -328,8 +633,7 @@ def test_settings_from_env_and_yaml(tmp_path):
     key.write_text("x")
     cfg = tmp_path / "d.yaml"
     cfg.write_text(
-        "catalogue_trusted_signers:\n"
-        f"  - {{name: ci, public_key_file: {key}}}\n"
+        "catalogue_trusted_signers:\n" f"  - {{name: ci, public_key_file: {key}}}\n"
     )
     s = load_deployment_settings(
         environ={
@@ -344,3 +648,70 @@ def test_settings_from_env_and_yaml(tmp_path):
     assert s.catalogue_allowed_hosts == ["git.a.com", "git.b.com"]
     assert s.catalogue_policy == "warn"
     assert s.catalogue_trusted_signers[0].name == "ci"
+
+
+def test_version_missing_from_the_only_source_fails(tmp_path):
+    released = release_catalogue(tmp_path)
+    other = _records_repo(
+        tmp_path, "other-records", {"9.9.9.json": "{}", "9.9.9.sig": ""}
+    )
+    sources = {
+        "uri": released.uri,
+        "sources": [{"kind": "git", "uri": f"git+file://{other}"}],
+    }
+    with pytest.raises(CatalogueError, match=f"git git\\+file://{other}"):
+        _open(tmp_path, released, catalogue_record_sources=[sources])
+
+
+def test_unreachable_source_is_not_cached_and_passes_later(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    bundle = ReleaseBundle(
+        tree=tmp_path / "unused-tree",
+        record_json=released.record_json,
+        signature=released.signature,
+    )
+    calls = {"n": 0}
+
+    def flaky_pull(registry, repository, reference, dest):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise DistributionError("registry unreachable")
+        return bundle
+
+    monkeypatch.setattr("gbserver.catalogue.resolver.pull_oci", flaky_pull)
+    sources = {
+        "uri": released.uri,
+        "sources": [
+            {
+                "kind": "oci",
+                "registry": "https://localhost:5000",
+                "repository": "acme/eval-steps",
+            }
+        ],
+    }
+    settings = dict(catalogue_record_sources=[sources])
+    with pytest.raises(CatalogueError, match="registry unreachable"):
+        _open(tmp_path, released, **settings)
+    opened = _open(tmp_path, released, **settings)
+    assert opened.signer == "acme-ci" and not opened.errors
+    # A pass is cached: a third open does not fetch the record again.
+    _open(tmp_path, released, **settings)
+    assert calls["n"] == 2
+
+
+def test_undecodable_signature_is_a_verification_failure(tmp_path):
+    released = release_catalogue(tmp_path)
+    bad = _records_repo(
+        tmp_path,
+        "bad-sig-records",
+        {
+            f"{released.version}.json": released.record_json,
+            f"{released.version}.sig": b"\xff\xfe",
+        },
+    )
+    sources = {
+        "uri": released.uri,
+        "sources": [{"kind": "git", "uri": f"git+file://{bad}"}],
+    }
+    with pytest.raises(CatalogueError, match=f"git git\\+file://{bad}"):
+        _open(tmp_path, released, catalogue_record_sources=[sources])

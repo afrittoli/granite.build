@@ -44,6 +44,7 @@ def _settings(tmp_path: Path, released, **kwargs) -> GBServerDeploymentSettings:
         catalogue_trusted_signers=[
             CatalogueSignerConfig(name="ci", public_key_file=str(released.public_key))
         ],
+        catalogue_record_sources=[released.record_sources()],
         **kwargs,
     )
 
@@ -96,7 +97,9 @@ def test_space_without_catalogues_clears_the_previous_ones(tmp_path, monkeypatch
         plain = tmp_path / "plain"
         plain.mkdir()
         (plain / "space.yaml").write_text(
-            yaml.safe_dump({"name": "p", "secret_manager": {"type": "local", "config": {}}})
+            yaml.safe_dump(
+                {"name": "p", "secret_manager": {"type": "local", "config": {}}}
+            )
         )
         Space(f"file://{plain}")
         assert SpaceURI._thread_local.catalogues is None

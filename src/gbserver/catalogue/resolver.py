@@ -5,12 +5,23 @@
 """Open a pinned catalogue: fetch it, verify it, and say what steps it has."""
 
 import hashlib
+import json
 import os
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Mapping, Optional, Tuple
+from urllib.parse import urlparse
 
 from gbcommon.catalogue.contenthash import ContentHashError, step_content_hash
+from gbcommon.catalogue.distribution import (
+    DistributionError,
+    ReleaseBundle,
+    fetch_wheel,
+    pull_oci,
+    unpack_wheel,
+)
 from gbcommon.catalogue.release import (
     ReleaseError,
     ReleaseRecord,
@@ -27,9 +38,17 @@ from gbserver.catalogue.settings import catalogue_settings
 from gbserver.catalogue.store import (
     CatalogueStore,
     FetchError,
+    NoRecord,
     catalogue_host,
+    fetch_git_record,
 )
-from gbserver.types.deployment import GBServerDeploymentSettings
+from gbserver.types.deployment import (
+    GBServerDeploymentSettings,
+    GitRecordSource,
+    OciRecordSource,
+    PypiRecordSource,
+    RecordSource,
+)
 from gbserver.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -38,6 +57,12 @@ logger = get_logger(__name__)
 UNRELEASED = "unreleased"
 #: Lineage's value for a signer under ``warn`` when verification failed.
 UNVERIFIED = "unverified"
+#: Lineage's value for verification that succeeded.
+VERIFIED = "verified"
+#: Lineage's value for verification that failed (served under ``warn``).
+FAILED = "failed"
+#: Lineage's value for verification under policy ``off``.
+OFF = "off"
 
 _GIT_SCHEMES = ("git+https", "git+ssh", "git+file")
 
@@ -51,8 +76,13 @@ class OpenCatalogue:
         root: The directory holding the catalogue tree.
         record: The release record (None for a live ``file://`` catalogue).
         signer: The signer that verified the record; ``unreleased`` for a live
-            catalogue, ``unverified`` when verification failed under ``warn``.
+            catalogue, ``unverified`` when verification failed under ``warn``
+            or was turned off by policy.
         errors: Verification failures (non-empty only under ``warn``).
+        verification: ``verified``, ``failed`` (under ``warn``) or ``off``;
+            empty for a live ``file://`` catalogue.
+        record_source: A short description of the record source that was used
+            (``""`` when none was).
     """
 
     entry: CatalogueEntry
@@ -60,6 +90,8 @@ class OpenCatalogue:
     record: Optional[ReleaseRecord]
     signer: str
     errors: Tuple[str, ...] = field(default=())
+    verification: str = field(default="")
+    record_source: str = field(default="")
 
     @property
     def unreleased(self) -> bool:
@@ -70,9 +102,7 @@ class OpenCatalogue:
         """The majors of step ``name`` this catalogue has, ascending."""
         if self.record is not None:
             return sorted(s.major for s in self.record.steps if s.name == name)
-        return sorted(
-            d.major for _, d in discover_steps(self.root) if d.name == name
-        )
+        return sorted(d.major for _, d in discover_steps(self.root) if d.name == name)
 
     def find_step(self, name: str, major: Optional[int]) -> Optional[StepRecord]:
         """The step ``name@major`` (the highest major when None), or None."""
@@ -109,6 +139,34 @@ def _signers_fingerprint(signers: List[TrustedSigner]) -> str:
     return digest.hexdigest()
 
 
+def _sources_fingerprint(sources: List[RecordSource]) -> str:
+    """The fingerprint of a configured source list (a change re-verifies)."""
+    canonical = json.dumps(
+        [source.model_dump() for source in sources], sort_keys=True
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _describe_source(source: RecordSource) -> str:
+    """A short, stable description of a record source, for errors and lineage."""
+    if isinstance(source, OciRecordSource):
+        return f"oci {source.registry}/{source.repository}"
+    if isinstance(source, PypiRecordSource):
+        return f"pypi {source.package} at {source.index}"
+    if source.path:
+        return f"git {source.uri}/{source.path}"
+    return f"git {source.uri}"
+
+
+def _source_host(source: RecordSource) -> str:
+    """The host a record source is reached on (``git+file`` is localhost)."""
+    if isinstance(source, OciRecordSource):
+        return (urlparse(source.registry).hostname or "").lower()
+    if isinstance(source, PypiRecordSource):
+        return (urlparse(source.index).hostname or "").lower()
+    return catalogue_host(source.uri)
+
+
 class CatalogueResolver:
     """Fetch, verify and open the catalogues a space pins."""
 
@@ -137,14 +195,16 @@ class CatalogueResolver:
         configured = self.settings.catalogue_store_dir
         if configured:
             return CatalogueStore(Path(configured))
-        data_dir = os.environ.get("GBSERVER_DATA_DIR") or str(
-            Path.home() / ".gbserver"
-        )
+        data_dir = os.environ.get("GBSERVER_DATA_DIR") or str(Path.home() / ".gbserver")
         return CatalogueStore(Path(data_dir) / "catalogues")
 
     def _signers(self, entry: CatalogueEntry) -> List[TrustedSigner]:
         signers = []
         for cfg in self.settings.catalogue_trusted_signers:
+            # A signer may be limited to catalogue uris; match on the uri,
+            # never on the space's local name for the catalogue.
+            if cfg.catalogues and entry.uri not in cfg.catalogues:
+                continue
             try:
                 pem = Path(cfg.public_key_file).read_bytes()
             except OSError as exc:
@@ -156,6 +216,13 @@ class CatalogueResolver:
                 ) from exc
             signers.append(TrustedSigner(name=cfg.name, public_key_pem=pem))
         return signers
+
+    def _record_sources(self, entry: CatalogueEntry) -> List[RecordSource]:
+        """The configured record sources of the pin's uri, in order."""
+        for config in self.settings.catalogue_record_sources:
+            if config.uri == entry.uri:
+                return list(config.sources)
+        return []
 
     def open(self, entry: CatalogueEntry) -> OpenCatalogue:
         """Open a pinned catalogue.
@@ -207,19 +274,43 @@ class CatalogueResolver:
         allowed = {h.lower() for h in self.settings.catalogue_allowed_hosts}
         if host not in allowed:
             raise fail(f"host {host or '(none)'!r} is not in catalogue_allowed_hosts")
+        policy = self.settings.catalogue_policy
+        sources = [] if policy == "off" else self._record_sources(entry)
+        for source in sources:
+            # Refused before any network access, like the catalogue host.
+            source_host = _source_host(source)
+            if source_host not in allowed:
+                raise fail(
+                    f"record source host {source_host or '(none)'!r} is not in "
+                    "catalogue_allowed_hosts"
+                )
         store = self.store()
         try:
-            store.fetch(entry.uri, entry.commit, entry.version, self._secrets)
+            store.fetch(entry.uri, entry.commit, self._secrets)
         except FetchError as exc:
             raise fail(f"cannot fetch: {exc}") from exc
         root = store.tree_dir(entry.uri, entry.commit)
+        if policy == "off":
+            # Nothing is fetched or verified: the tree is the record.
+            try:
+                record = build_release_record(root, entry.commit)
+            except ReleaseError as exc:
+                raise fail(f"cannot read the catalogue tree: {exc}") from exc
+            return OpenCatalogue(entry, root, record, UNVERIFIED, (), verification=OFF)
         signers = self._signers(entry)
         fingerprint = _signers_fingerprint(signers)
+        sources_fingerprint = _sources_fingerprint(sources)
         result = store.read_result(entry.uri, entry.commit, entry.version)
-        if result is None or result.get("signers") != fingerprint:
-            result = self._verify(entry, root, store, signers)
+        if (
+            result is None
+            or result.get("signers") != fingerprint
+            or result.get("sources") != sources_fingerprint
+        ):
+            result, keep = self._verify(entry, root, signers, sources)
             result["signers"] = fingerprint
-            store.write_result(entry.uri, entry.commit, entry.version, result)
+            result["sources"] = sources_fingerprint
+            if keep:
+                store.write_result(entry.uri, entry.commit, entry.version, result)
         errors = tuple(result.get("errors") or ())
         if errors and self.settings.catalogue_policy != "warn":
             raise fail("; ".join(errors))
@@ -237,58 +328,136 @@ class CatalogueResolver:
         except (KeyError, ReleaseError, AttributeError) as exc:
             raise fail(f"no usable release record: {exc}") from exc
         return OpenCatalogue(
-            entry, root, record, result.get("signer") or UNVERIFIED, errors
+            entry,
+            root,
+            record,
+            result.get("signer") or UNVERIFIED,
+            errors,
+            verification=FAILED if errors else VERIFIED,
+            record_source=result.get("record_source") or "",
         )
 
-    @staticmethod
     def _verify(
+        self,
         entry: CatalogueEntry,
         root: Path,
-        store: CatalogueStore,
         signers: List[TrustedSigner],
-    ) -> dict:
-        """Check record, pin, tree and signature; return what to keep."""
+        sources: List[RecordSource],
+    ) -> Tuple[dict, bool]:
+        """Check record, pin, tree and signature; return what to keep.
+
+        Returns:
+            The result to keep, and whether it may be cached: a pass is
+            cached; a failure is not cached when a source had no record or
+            could not be reached, because the next try may pass.
+        """
         errors: List[str] = []
+        no_record = False
         signer: Optional[str] = None
         record: Optional[ReleaseRecord] = None
-        stored = store.read_record(entry.uri, entry.commit, entry.version)
-        if stored is None:
-            errors.append(f"no release record releases/{entry.version}.json")
+        record_source = ""
+        if not signers:
+            errors.append("no trusted signers are configured")
+        elif not sources:
+            errors.append(f"no record source is configured for {entry.uri}")
+            no_record = True
         else:
-            blob, signature = stored
-            if not signers:
-                errors.append("no trusted signers are configured")
+            failures: List[str] = []
+            for source in sources:
+                source_errors, signer, record, missing = self._try_source(
+                    entry, root, source, signers
+                )
+                if not source_errors:
+                    # The first source that passes is used; earlier failures
+                    # of sources that were not used are not reported.
+                    record_source = _describe_source(source)
+                    break
+                for error in source_errors:
+                    failures.append(f"{_describe_source(source)}: {error}")
+                no_record = no_record or missing
+                signer = None
+                record = None
             else:
-                try:
-                    signer = verify_release(blob, signature.strip(), signers)
-                except (SignatureError, ReleaseError) as exc:
-                    errors.append(str(exc))
-            try:
-                record = ReleaseRecord.from_json(blob)
-            except ReleaseError as exc:
-                errors.append(f"unreadable release record: {exc}")
-        if record is not None:
-            if record.version != entry.version:
-                errors.append(
-                    f"release record is for version {record.version}, "
-                    f"not {entry.version}"
-                )
-            if record.commit != entry.commit:
-                errors.append(
-                    f"release record names commit {record.commit}, not {entry.commit}"
-                )
-            try:
-                verify_tree(root, record)
-            except ReleaseError as exc:
-                errors.append(str(exc))
-        else:
+                errors.extend(failures)
+        if record is None:
             # Only reachable under policy warn: serve what the tree itself says.
             try:
                 record = build_release_record(root, entry.commit)
             except ReleaseError as exc:
                 errors.append(f"cannot read the catalogue tree: {exc}")
-        return {
-            "errors": errors,
-            "signer": signer if not errors else None,
-            "record": record.to_canonical_json().decode("utf-8") if record else "",
-        }
+        return (
+            {
+                "errors": errors,
+                "signer": signer if not errors else None,
+                "record": record.to_canonical_json().decode("utf-8") if record else "",
+                "record_source": record_source,
+            },
+            not errors or not no_record,
+        )
+
+    def _try_source(
+        self,
+        entry: CatalogueEntry,
+        root: Path,
+        source: RecordSource,
+        signers: List[TrustedSigner],
+    ) -> Tuple[List[str], Optional[str], Optional[ReleaseRecord], bool]:
+        """Fetch and verify the record from one source.
+
+        Returns:
+            The source's errors (empty when it passed), the signer that
+            verified the record, the record, and whether the source held no
+            record for the version or could not be reached.
+        """
+        try:
+            blob, signature = self._fetch_record(entry, source)
+        except NoRecord as exc:
+            return [str(exc)], None, None, True
+        except (FetchError, DistributionError) as exc:
+            # Unreachable or not yet published: may pass on the next try.
+            return [str(exc)], None, None, True
+        errors: List[str] = []
+        signer: Optional[str] = None
+        try:
+            signer = verify_release(blob, signature.strip(), signers)
+        except (SignatureError, ReleaseError) as exc:
+            errors.append(str(exc))
+        try:
+            record = ReleaseRecord.from_json(blob)
+        except ReleaseError as exc:
+            errors.append(f"unreadable release record: {exc}")
+            return errors, signer, None, False
+        if record.version != entry.version:
+            errors.append(
+                f"release record is for version {record.version}, not {entry.version}"
+            )
+        if record.commit != entry.commit:
+            errors.append(
+                f"release record names commit {record.commit}, not {entry.commit}"
+            )
+        try:
+            verify_tree(root, record)
+        except ReleaseError as exc:
+            errors.append(str(exc))
+        return errors, signer, record, False
+
+    def _fetch_record(
+        self, entry: CatalogueEntry, source: RecordSource
+    ) -> Tuple[bytes, str]:
+        """Fetch ``(record json, signature)`` for the pin from one source."""
+        if isinstance(source, GitRecordSource):
+            return fetch_git_record(
+                source.uri, source.path, entry.version, self._secrets
+            )
+        work = Path(tempfile.mkdtemp(prefix="gb-record-"))
+        try:
+            if isinstance(source, OciRecordSource):
+                bundle: ReleaseBundle = pull_oci(
+                    source.registry, source.repository, entry.version, work
+                )
+            else:
+                wheel = fetch_wheel(source.index, source.package, entry.version, work)
+                bundle = unpack_wheel(wheel, work / "unpacked")
+            return bundle.record_json, bundle.signature
+        finally:
+            shutil.rmtree(work, ignore_errors=True)

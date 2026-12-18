@@ -280,6 +280,7 @@ def test_released_git_catalogue_resolves_through_space_uri(tmp_path):
         catalogue_trusted_signers=[
             CatalogueSignerConfig(name="ci", public_key_file=str(released.public_key))
         ],
+        catalogue_record_sources=[released.record_sources()],
     )
     pool = CataloguePool(
         parse_catalogue_entries([released.entry("acme-eval")]),
@@ -299,6 +300,8 @@ def test_released_git_catalogue_resolves_through_space_uri(tmp_path):
         "major": 1,
         "content_hash": lineage["content_hash"],
         "signer": "ci",
+        "verification": "verified",
+        "record_source": f"git {released.records_uri}",
     }
 
 
@@ -311,6 +314,13 @@ def test_entries_are_validated():
         )
     with pytest.raises(CatalogueError, match="commit"):
         parse_catalogue_entries(
-            [{"name": "a", "uri": "git+https://h/r", "version": "1.0.0", "commit": "abc"}]
+            [
+                {
+                    "name": "a",
+                    "uri": "git+https://h/r",
+                    "version": "1.0.0",
+                    "commit": "abc",
+                }
+            ]
         )
     assert parse_catalogue_entries(None) == []
