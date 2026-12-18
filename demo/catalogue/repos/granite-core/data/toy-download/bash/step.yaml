@@ -1,0 +1,19 @@
+name: toy-download
+version: v1
+type: custom
+implements: data/toy-download@1
+config: {}
+# No named inputs: a toy dataset step with no data inputs.
+inputs:
+  allow_unknown: true
+
+environment_configs:
+  Bash:
+    launchers:
+      toy-download:
+        type: nohup
+        monitors:
+        - log_monitor
+    monitors:
+      log_monitor:
+        ref: space://monitors/bash

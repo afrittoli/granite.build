@@ -1,0 +1,17 @@
+name: data/toy-download
+major: 1
+description: Write a small synthetic three-column dataset as CSV.
+config:
+  type: object
+  additionalProperties: false
+  properties:
+    rows:
+      type: integer
+      minimum: 1
+      default: 3
+      description: Number of data rows to write
+inputs: {}
+outputs:
+  data:
+    type: dataset
+    description: Directory holding data.csv with the generated rows.

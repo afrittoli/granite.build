@@ -1,0 +1,4 @@
+name: acme-eval
+version: 1.0.0
+requires:
+  gbserver: ">=0.1"

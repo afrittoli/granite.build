@@ -1,0 +1,19 @@
+name: toy-accuracy
+version: v1
+type: custom
+implements: eval/toy-accuracy@1
+config: {}
+# No named inputs: a toy scoring step with no data inputs.
+inputs:
+  allow_unknown: true
+
+environment_configs:
+  Bash:
+    launchers:
+      toy-accuracy:
+        type: nohup
+        monitors:
+        - log_monitor
+    monitors:
+      log_monitor:
+        ref: space://monitors/bash

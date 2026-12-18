@@ -1,0 +1,17 @@
+name: eval/toy-latency
+major: 1
+description: Measure synthetic request latencies and write a p50/p95 report.
+config:
+  type: object
+  additionalProperties: false
+  properties:
+    requests:
+      type: integer
+      minimum: 1
+      default: 5
+      description: Number of synthetic requests to measure
+inputs: {}
+outputs:
+  results:
+    type: fileset
+    description: Directory holding results.json with the p50 and p95 latencies.

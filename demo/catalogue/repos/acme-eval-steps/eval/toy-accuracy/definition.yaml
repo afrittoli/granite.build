@@ -1,0 +1,27 @@
+name: eval/toy-accuracy
+major: 1
+description: Score a toy model on synthetic examples and write an accuracy report.
+config:
+  type: object
+  additionalProperties: false
+  properties:
+    limit:
+      type: integer
+      minimum: 1
+      default: 10
+      description: Number of examples to score
+    threshold:
+      type: number
+      minimum: 0
+      maximum: 1
+      default: 0.5
+      description: Score above which an example counts as correct
+    seed:
+      type: integer
+      default: 0
+      description: Seed for the pseudo-random score generator
+inputs: {}
+outputs:
+  results:
+    type: fileset
+    description: Directory holding results.json with the accuracy report.

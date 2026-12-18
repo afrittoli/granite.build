@@ -1,0 +1,19 @@
+name: echo
+version: v1
+type: custom
+implements: misc/echo@1
+config: {}
+# No named inputs: a toy echo step with no data inputs.
+inputs:
+  allow_unknown: true
+
+environment_configs:
+  Bash:
+    launchers:
+      echo:
+        type: nohup
+        monitors:
+        - log_monitor
+    monitors:
+      log_monitor:
+        ref: space://monitors/bash

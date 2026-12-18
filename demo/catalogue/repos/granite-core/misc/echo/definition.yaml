@@ -1,0 +1,13 @@
+name: misc/echo
+major: 1
+description: Print a configurable message.
+config:
+  type: object
+  additionalProperties: false
+  properties:
+    message:
+      type: string
+      default: hello
+      description: Message to print
+inputs: {}
+outputs: {}
