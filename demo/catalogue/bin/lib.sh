@@ -113,6 +113,17 @@ git_commit_as() {
     git -C "$dir" commit -q -m "$message"
 }
 
+# The Python that runs gb and gbserver: GB_PYTHON, else the repo's .venv, else
+# python3. It needs the repo's dependencies (PyYAML, click, ...).
+if [ -z "${GB_PYTHON:-}" ] && [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+  GB_PYTHON="$REPO_ROOT/.venv/bin/python"
+fi
+export GB_PYTHON="${GB_PYTHON:-python3}"
+if ! "$GB_PYTHON" -c 'import yaml, click' 2>/dev/null; then
+  echo "lib.sh: $GB_PYTHON cannot import yaml and click; set GB_PYTHON to the repo's virtualenv Python" >&2
+  exit 1
+fi
+
 # gb_python ARGS... -- run the Python that runs bin/gb, with gbcommon on the path.
 gb_python() {
   PYTHONPATH="$REPO_ROOT/src" "${GB_PYTHON:-python3}" "$@"
