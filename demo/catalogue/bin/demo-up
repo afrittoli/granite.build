@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Bring up the local catalogue demo: stand-in git hosts, Python indexes and OCI
+# registries, all bound to 127.0.0.1.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib.sh
+source "$SCRIPT_DIR/lib.sh"
+
+DEMO_USER=demo
+DEMO_PASSWORD=demo
+FORGEJO_ADMIN=demo-admin
+FORGEJO_EMAIL=demo@localhost
+
+main() {
+  command -v openssl >/dev/null 2>&1 || die "openssl is required"
+  command -v python3 >/dev/null 2>&1 || die "python3 is required"
+
+  cd "$DEMO_DIR"
+  detect_compose
+
+  ensure_state_dirs
+  ensure_htpasswd public-pypi
+  ensure_htpasswd internal-pypi
+
+  log "starting containers"
+  "${COMPOSE[@]}" up -d
+
+  wait_for_services
+
+  ensure_forgejo_admin public-git
+  ensure_forgejo_admin internal-git
+
+  ensure_token public-git
+  ensure_token internal-git
+
+  ensure_orgs public-git acme granite community
+  ensure_orgs internal-git mirrors security platform
+
+  ensure_signing_keys
+
+  print_summary
+}
+
+ensure_state_dirs() {
+  mkdir -p "$STATE_DIR/keys"
+  chmod 0700 "$STATE_DIR" "$STATE_DIR/keys"
+
+  local svc
+  for svc in public-pypi internal-pypi; do
+    mkdir -p "$STATE_DIR/$svc/packages"
+    chmod 0755 "$STATE_DIR/$svc"
+    # The container may run as an unprivileged user; uploads land here.
+    chmod 0777 "$STATE_DIR/$svc/packages"
+  done
+}
+
+# ensure_htpasswd SVC -- write .state/SVC/.htpasswd with demo:demo.
+ensure_htpasswd() {
+  local svc=${1:?service required}
+  local file="$STATE_DIR/$svc/.htpasswd"
+
+  if command -v htpasswd >/dev/null 2>&1 \
+    && htpasswd -bB -c "$file" "$DEMO_USER" "$DEMO_PASSWORD" >/dev/null 2>&1; then
+    :
+  elif command -v openssl >/dev/null 2>&1; then
+    # Apache MD5, which passlib/pypiserver accepts without the bcrypt package.
+    printf '%s:%s\n' "$DEMO_USER" "$(openssl passwd -apr1 "$DEMO_PASSWORD")" > "$file"
+  else
+    die "need 'htpasswd' or 'openssl' to create $file"
+  fi
+
+  chmod 0644 "$file"
+  log "wrote $file"
+}
+
+# ensure_admin_password -- print the shared Forgejo admin password, creating it once.
+ensure_admin_password() {
+  local file="$STATE_DIR/forgejo-admin-password"
+
+  if [[ ! -s "$file" ]]; then
+    openssl rand -hex 16 > "$file"
+    log "generated Forgejo admin password in $file"
+  fi
+  chmod 0600 "$file"
+
+  cat "$file"
+}
+
+# ensure_forgejo_admin SVC -- create the demo-admin user (idempotently).
+ensure_forgejo_admin() {
+  local svc=${1:?service required}
+  local password out
+
+  password=$(ensure_admin_password)
+
+  if out=$(compose_exec "$svc" forgejo admin user create \
+      --admin \
+      --username "$FORGEJO_ADMIN" \
+      --password "$password" \
+      --email "$FORGEJO_EMAIL" \
+      --must-change-password=false 2>&1); then
+    log "created Forgejo admin '$FORGEJO_ADMIN' on $svc"
+  elif printf '%s' "$out" | grep -i 'already exists' >/dev/null; then
+    log "Forgejo admin '$FORGEJO_ADMIN' already exists on $svc"
+  else
+    printf '%s\n' "$out" >&2
+    die "failed to create the Forgejo admin user on $svc"
+  fi
+}
+
+# create_api_token SVC -- create the demo-up token and print the API response.
+create_api_token() {
+  local svc=${1:?service required}
+  local payload='{"name":"demo-up","scopes":["all"]}'
+
+  forgejo_api "$svc" POST "/api/v1/users/$FORGEJO_ADMIN/tokens" "$payload"
+}
+
+# ensure_token SVC -- store an API token for demo-admin in .state/SVC.token.
+ensure_token() {
+  local svc=${1:?service required}
+  local file="$STATE_DIR/$svc.token" body token
+
+  if [[ -s "$file" ]]; then
+    log "reusing API token for $svc"
+    return 0
+  fi
+
+  if ! body=$(create_api_token "$svc" 2>&1); then
+    if printf '%s' "$body" | grep -i 'already exists' >/dev/null; then
+      # The token file was lost but the server still knows the token name.
+      log "token 'demo-up' already exists on $svc; recreating it"
+      forgejo_api "$svc" DELETE \
+        "/api/v1/users/$FORGEJO_ADMIN/tokens/demo-up" >/dev/null 2>&1 || true
+      if ! body=$(create_api_token "$svc" 2>&1); then
+        printf '%s\n' "$body" >&2
+        die "failed to create an API token on $svc"
+      fi
+    else
+      printf '%s\n' "$body" >&2
+      die "failed to create an API token on $svc"
+    fi
+  fi
+
+  if ! token=$(printf '%s' "$body" | python3 -c '
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    raise SystemExit(1)
+print(data.get("token") or data.get("sha1") or "")
+'); then
+    printf '%s\n' "$body" >&2
+    die "could not parse the API token response from $svc"
+  fi
+  [[ -n "$token" ]] || die "API token response from $svc contained no token"
+
+  printf '%s\n' "$token" > "$file"
+  chmod 0600 "$file"
+  log "created API token for $svc"
+}
+
+# ensure_org SVC ORG -- create an organisation, ignoring "already exists".
+ensure_org() {
+  local svc=${1:?service required}
+  local org=${2:?organisation required}
+  local payload body
+
+  payload=$(printf '{"username":"%s","full_name":"%s"}' "$org" "$org")
+
+  if body=$(forgejo_api "$svc" POST /api/v1/orgs "$payload" 2>&1); then
+    log "created organisation '$org' on $svc"
+  elif printf '%s' "$body" | grep -i 'already exists' >/dev/null; then
+    log "organisation '$org' already exists on $svc"
+  else
+    printf '%s\n' "$body" >&2
+    die "failed to create organisation '$org' on $svc"
+  fi
+}
+
+# ensure_orgs SVC ORG... -- create several organisations on one service.
+ensure_orgs() {
+  local svc=${1:?service required}
+  shift
+  local org
+
+  for org in "$@"; do
+    ensure_org "$svc" "$org"
+  done
+}
+
+# ensure_key NAME -- create an EC P-256 PKCS#8 key and its SPKI public key.
+ensure_key() {
+  local name=${1:?key name required}
+  local key="$STATE_DIR/keys/$name.key"
+  local pub="$STATE_DIR/keys/$name.pub"
+
+  if [[ -s "$key" ]]; then
+    chmod 0600 "$key"
+    if [[ ! -s "$pub" ]]; then
+      openssl ec -in "$key" -pubout -out "$pub" 2>/dev/null
+      chmod 0644 "$pub"
+    fi
+    log "reusing signing key '$name'"
+    return 0
+  fi
+
+  # ecparam emits SEC1; convert to PKCS#8 explicitly, as the demo expects.
+  openssl ecparam -name prime256v1 -genkey -noout \
+    | openssl pkcs8 -topk8 -nocrypt -out "$key"
+  chmod 0600 "$key"
+  openssl ec -in "$key" -pubout -out "$pub" 2>/dev/null
+  chmod 0644 "$pub"
+  log "generated signing key '$name'"
+}
+
+ensure_signing_keys() {
+  local name
+  for name in acme-ci granite-ci org-security mallory; do
+    ensure_key "$name"
+  done
+}
+
+wait_for_services() {
+  log "waiting for Forgejo (up to 120s each)"
+  wait_http "$(service_url public-git)/api/healthz" 120
+  wait_http "$(service_url internal-git)/api/healthz" 120
+
+  log "waiting for pypiserver (up to 120s each)"
+  wait_http "http://$DEMO_USER:$DEMO_PASSWORD@127.0.0.1:8081/simple/" 120
+  wait_http "http://$DEMO_USER:$DEMO_PASSWORD@127.0.0.1:8082/simple/" 120
+
+  log "waiting for zot (up to 120s each)"
+  wait_http "$(service_url public-oci)/v2/" 120
+  wait_http "$(service_url internal-oci)/v2/" 120
+}
+
+print_summary() {
+  printf '\n'
+  printf '%-14s %-30s %s\n' 'SERVICE' 'URL' 'STANDS IN FOR'
+  printf '%-14s %-30s %s\n' 'public-git' 'http://127.0.0.1:3001/' 'github.com'
+  printf '%-14s %-30s %s\n' 'internal-git' 'http://127.0.0.1:3002/' 'internal git host'
+  printf '%-14s %-30s %s\n' 'public-pypi' 'http://127.0.0.1:8081/simple/' 'PyPI'
+  printf '%-14s %-30s %s\n' 'internal-pypi' 'http://127.0.0.1:8082/simple/' 'internal Python index'
+  printf '%-14s %-30s %s\n' 'public-oci' 'http://127.0.0.1:5001/v2/' 'public OCI registry'
+  printf '%-14s %-30s %s\n' 'internal-oci' 'http://127.0.0.1:5002/v2/' 'internal OCI registry'
+  printf '\n'
+  printf 'Forgejo admin:    %s (password: %s/forgejo-admin-password)\n' \
+    "$FORGEJO_ADMIN" "$STATE_DIR"
+  printf 'PyPI credentials: %s:%s\n' "$DEMO_USER" "$DEMO_PASSWORD"
+  printf 'Signing keys:     %s/keys/\n' "$STATE_DIR"
+  printf 'Stop:  bin/demo-down    Reset: bin/demo-reset --yes\n'
+}
+
+main "$@"

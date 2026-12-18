@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Stop the local catalogue demo. Containers and networks go away; volumes and
+# .state/ (admin password, API tokens, signing keys) are kept.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib.sh
+source "$SCRIPT_DIR/lib.sh"
+
+cd "$DEMO_DIR"
+detect_compose
+
+"${COMPOSE[@]}" down
+
+log "containers stopped; volumes and $STATE_DIR kept"

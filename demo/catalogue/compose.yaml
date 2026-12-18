@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Local stand-ins for the services a Granite.build catalogue demo talks to.
+# Every published port is bound to 127.0.0.1: nothing here is reachable off
+# the host, and no service is configured to call a public index or registry.
+
+name: gb-demo-catalogue
+
+services:
+  # ---------------------------------------------------------------- git hosts
+  public-git:
+    image: codeberg.org/forgejo/forgejo:11
+    restart: unless-stopped
+    environment:
+      FORGEJO__database__DB_TYPE: sqlite3
+      FORGEJO__database__PATH: /data/gitea/gitea.db
+      FORGEJO__server__ROOT_URL: http://localhost:3001/
+      FORGEJO__server__DOMAIN: localhost
+      FORGEJO__server__HTTP_PORT: "3000"
+      FORGEJO__server__DISABLE_SSH: "true"
+      FORGEJO__server__START_SSH_SERVER: "false"
+      FORGEJO__security__INSTALL_LOCK: "true"
+      FORGEJO__service__DISABLE_REGISTRATION: "true"
+      FORGEJO__service__ENABLE_NOTIFY_MAIL: "false"
+      FORGEJO__mailer__ENABLED: "false"
+      FORGEJO__actions__ENABLED: "false"
+      FORGEJO__openid__ENABLE_OPENID_SIGNIN: "false"
+      FORGEJO__openid__ENABLE_OPENID_SIGNUP: "false"
+      FORGEJO__picture__DISABLE_GRAVATAR: "true"
+      FORGEJO__picture__ENABLE_FEDERATED_AVATAR: "false"
+    volumes:
+      - public-git-data:/data
+    ports:
+      - "127.0.0.1:3001:3000"
+
+  internal-git:
+    image: codeberg.org/forgejo/forgejo:11
+    restart: unless-stopped
+    environment:
+      FORGEJO__database__DB_TYPE: sqlite3
+      FORGEJO__database__PATH: /data/gitea/gitea.db
+      FORGEJO__server__ROOT_URL: http://localhost:3002/
+      FORGEJO__server__DOMAIN: localhost
+      FORGEJO__server__HTTP_PORT: "3000"
+      FORGEJO__server__DISABLE_SSH: "true"
+      FORGEJO__server__START_SSH_SERVER: "false"
+      FORGEJO__security__INSTALL_LOCK: "true"
+      FORGEJO__service__DISABLE_REGISTRATION: "true"
+      FORGEJO__service__ENABLE_NOTIFY_MAIL: "false"
+      FORGEJO__mailer__ENABLED: "false"
+      FORGEJO__actions__ENABLED: "false"
+      FORGEJO__openid__ENABLE_OPENID_SIGNIN: "false"
+      FORGEJO__openid__ENABLE_OPENID_SIGNUP: "false"
+      FORGEJO__picture__DISABLE_GRAVATAR: "true"
+      FORGEJO__picture__ENABLE_FEDERATED_AVATAR: "false"
+    volumes:
+      - internal-git-data:/data
+    ports:
+      - "127.0.0.1:3002:3000"
+
+  # ------------------------------------------------------------ Python indexes
+  # The htpasswd file lives in the bind-mounted .state directory; the setup
+  # script creates it before the container starts. --disable-fallback keeps
+  # pypiserver from redirecting missing packages to public PyPI.
+  public-pypi:
+    image: docker.io/pypiserver/pypiserver:latest
+    restart: unless-stopped
+    command:
+      - "run"
+      - "-p"
+      - "8080"
+      - "-a"
+      - "update"
+      - "-P"
+      - "/data/.htpasswd"
+      - "--disable-fallback"
+      - "/data/packages"
+    volumes:
+      - ./.state/public-pypi:/data:z
+    ports:
+      - "127.0.0.1:8081:8080"
+
+  internal-pypi:
+    image: docker.io/pypiserver/pypiserver:latest
+    restart: unless-stopped
+    command:
+      - "run"
+      - "-p"
+      - "8080"
+      - "-a"
+      - "update"
+      - "-P"
+      - "/data/.htpasswd"
+      - "--disable-fallback"
+      - "/data/packages"
+    volumes:
+      - ./.state/internal-pypi:/data:z
+    ports:
+      - "127.0.0.1:8082:8080"
+
+  # ----------------------------------------------------------- OCI registries
+  public-oci:
+    image: ghcr.io/project-zot/zot-minimal:latest
+    restart: unless-stopped
+    volumes:
+      - ./zot/config.json:/etc/zot/config.json:ro,z
+      - public-oci-data:/var/lib/registry
+    ports:
+      - "127.0.0.1:5001:5000"
+
+  internal-oci:
+    image: ghcr.io/project-zot/zot-minimal:latest
+    restart: unless-stopped
+    volumes:
+      - ./zot/config.json:/etc/zot/config.json:ro,z
+      - internal-oci-data:/var/lib/registry
+    ports:
+      - "127.0.0.1:5002:5000"
+
+volumes:
+  public-git-data:
+  internal-git-data:
+  public-oci-data:
+  internal-oci-data:
