@@ -10,10 +10,12 @@ by the catalogue resolution tests; nothing here touches the network.
 import os
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+from gbcommon.catalogue.approval import build_approval
 from gbcommon.catalogue.release import build_release_record
 from gbcommon.catalogue.signing import generate_keypair, sign_blob
 
@@ -189,3 +191,79 @@ def release_catalogue(
         record_json=record,
         signature=signature,
     )
+
+
+def approve_release(
+    released: ReleasedCatalogue,
+    key: "Path | tuple[Path, Path]",
+    approvals_bare: Path,
+    path: str = "",
+    approved_by: str = "security",
+) -> bytes:
+    """Sign an approval of ``released`` and publish it to a bare git repo.
+
+    The approval goes to ``<path>/<catalogue>/<version>.json`` and ``.sig`` at
+    the tip of ``main`` in ``approvals_bare``, which is created when missing
+    (the layout of a ``git`` approval source).
+
+    Args:
+        released: The release to approve.
+        key: The approver's private key file, or a ``(private, public)`` pair.
+        approvals_bare: The approvals repo (a bare git repo).
+        path: The directory holding the approvals inside the repo.
+        approved_by: Written as the approval's ``approved_by``.
+
+    Returns:
+        The signed approval bytes.
+    """
+    private = key[0] if isinstance(key, tuple) else key
+    approval = build_approval(released.record_json, approved_by)
+    data = approval.to_canonical_json()
+    signature = sign_blob(data, Path(private).read_bytes())
+    approvals_bare = Path(approvals_bare)
+    if not approvals_bare.exists():
+        git(
+            approvals_bare.parent,
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            str(approvals_bare),
+        )
+    work = Path(tempfile.mkdtemp(prefix="approvals-", dir=approvals_bare.parent))
+    try:
+        git(work, "init", "-q", "-b", "main")
+        git(work, "remote", "add", "origin", str(approvals_bare))
+        if git(approvals_bare, "for-each-ref", "refs/heads/main"):
+            git(work, "fetch", "-q", "origin", "main")
+            git(work, "reset", "-q", "--hard", "FETCH_HEAD")
+        prefix = work / path.strip("/") if path.strip("/") else work
+        target = prefix / approval.catalogue / f"{approval.version}.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        target.with_suffix(".sig").write_text(signature + "\n", encoding="ascii")
+        git(work, "add", "-A")
+        git(
+            work,
+            "commit",
+            "-q",
+            "-m",
+            f"approve {approval.catalogue} {approval.version}",
+        )
+        git(work, "push", "-q", "origin", "HEAD:main")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return data
+
+
+def git_approval_source(
+    released: ReleasedCatalogue, approvals_bare: Path, path: str = ""
+) -> dict:
+    """The ``catalogue_record_sources`` entry of ``released`` with a git
+    approval source that reads ``approvals_bare``."""
+    entry = git_record_source(released)
+    entry["approval_sources"] = [
+        {"kind": "git", "uri": f"git+file://{approvals_bare}", "path": path}
+    ]
+    return entry

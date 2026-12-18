@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
+from gbcommon.catalogue.approval import ApprovalError, verify_approval
 from gbcommon.catalogue.contenthash import ContentHashError, step_content_hash
 from gbcommon.catalogue.distribution import (
     DistributionError,
@@ -31,7 +32,12 @@ from gbcommon.catalogue.release import (
     load_catalogue,
     verify_tree,
 )
-from gbcommon.catalogue.signing import SignatureError, TrustedSigner, verify_release
+from gbcommon.catalogue.signing import (
+    SignatureError,
+    TrustedSigner,
+    verify_blob,
+    verify_release,
+)
 from gbserver.catalogue.config import CatalogueEntry
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.settings import catalogue_settings
@@ -41,10 +47,13 @@ from gbserver.catalogue.store import (
     FetchError,
     NoRecord,
     catalogue_host,
+    fetch_git_files,
     fetch_git_record,
     space_scope,
 )
 from gbserver.types.deployment import (
+    ApprovalSource,
+    CatalogueSignerConfig,
     GBServerDeploymentSettings,
     GitRecordSource,
     OciRecordSource,
@@ -66,6 +75,11 @@ VERIFIED = "verified"
 FAILED = "failed"
 #: Lineage's value for verification under policy ``off``.
 OFF = "off"
+#: Lineage's ``approval`` values.
+APPROVED = "approved"
+APPROVAL_MISSING = "missing"
+APPROVAL_FAILED = "failed"
+APPROVAL_NOT_REQUIRED = "not-required"
 
 _GIT_SCHEMES = ("git+https", "git+ssh", "git+file")
 
@@ -86,6 +100,12 @@ class OpenCatalogue:
             empty for a live ``file://`` catalogue.
         record_source: A short description of the record source that was used
             (``""`` when none was).
+        approval: ``approved``, ``missing`` or ``failed`` (the last two only
+            under ``warn``) when the server requires approvals,
+            ``not-required`` when it does not; empty for a live ``file://``
+            catalogue.
+        approver: The approver whose key verified the approval ("" if none).
+        approval_source: A short description of the approval source used.
     """
 
     entry: CatalogueEntry
@@ -95,6 +115,9 @@ class OpenCatalogue:
     errors: Tuple[str, ...] = field(default=())
     verification: str = field(default="")
     record_source: str = field(default="")
+    approval: str = field(default="")
+    approver: str = field(default="")
+    approval_source: str = field(default="")
 
     @property
     def unreleased(self) -> bool:
@@ -150,6 +173,21 @@ def _sources_fingerprint(sources: List[RecordSource]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _approvals_fingerprint(
+    required: bool, approvers: List[TrustedSigner], sources: List[ApprovalSource]
+) -> str:
+    """The fingerprint of the approval settings (a change re-verifies)."""
+    canonical = json.dumps(
+        {
+            "required": required,
+            "approvers": _signers_fingerprint(approvers),
+            "sources": [source.model_dump() for source in sources],
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def _describe_source(source: RecordSource) -> str:
     """A short, stable description of a record source, for errors and lineage."""
     if isinstance(source, OciRecordSource):
@@ -168,6 +206,20 @@ def _source_host(source: RecordSource) -> str:
     if isinstance(source, PypiRecordSource):
         return (urlparse(source.index).hostname or "").lower()
     return catalogue_host(source.uri)
+
+
+def _verifying_key(blob: bytes, signature: str, signers: List[TrustedSigner]) -> bytes:
+    """The public key of the first signer whose key verifies ``blob``.
+
+    The same signer :func:`verify_release` names (it tries them in order).
+    """
+    for signer in signers:
+        try:
+            verify_blob(blob, signature, signer.public_key_pem)
+        except SignatureError:
+            continue
+        return signer.public_key_pem
+    raise SignatureError("no trusted signer verified the release record")
 
 
 class CatalogueResolver:
@@ -207,8 +259,20 @@ class CatalogueResolver:
         return CatalogueStore(Path(data_dir) / "catalogues")
 
     def _signers(self, entry: CatalogueEntry) -> List[TrustedSigner]:
+        return self._load_keys(entry, self.settings.catalogue_trusted_signers, "signer")
+
+    def _approvers(self, entry: CatalogueEntry) -> List[TrustedSigner]:
+        """The approvers that may approve releases of the pin's uri."""
+        return self._load_keys(entry, self.settings.catalogue_approvers, "approver")
+
+    def _load_keys(
+        self,
+        entry: CatalogueEntry,
+        configs: List[CatalogueSignerConfig],
+        role: str,
+    ) -> List[TrustedSigner]:
         signers = []
-        for cfg in self.settings.catalogue_trusted_signers:
+        for cfg in configs:
             # A signer may be limited to catalogue uris; match on the uri,
             # never on the space's local name for the catalogue.
             if cfg.catalogues and entry.uri not in cfg.catalogues:
@@ -218,7 +282,7 @@ class CatalogueResolver:
             except OSError as exc:
                 raise CatalogueError(
                     entry.name,
-                    f"cannot read the public key of signer {cfg.name!r}: {exc}",
+                    f"cannot read the public key of {role} {cfg.name!r}: {exc}",
                     entry.version,
                     entry.commit,
                 ) from exc
@@ -230,6 +294,13 @@ class CatalogueResolver:
         for config in self.settings.catalogue_record_sources:
             if config.uri == entry.uri:
                 return list(config.sources)
+        return []
+
+    def _approval_sources(self, entry: CatalogueEntry) -> List[ApprovalSource]:
+        """The configured approval sources of the pin's uri, in order."""
+        for config in self.settings.catalogue_record_sources:
+            if config.uri == entry.uri:
+                return list(config.approval_sources)
         return []
 
     def _scope(self, entry: CatalogueEntry) -> str:
@@ -297,6 +368,14 @@ class CatalogueResolver:
         return self._open_git(entry)
 
     def _open_file(self, entry: CatalogueEntry) -> OpenCatalogue:
+        if self.settings.catalogue_require_approval:
+            raise CatalogueError(
+                entry.name,
+                "file:// catalogues cannot be used when this server requires "
+                "approvals",
+                entry.version,
+                entry.commit,
+            )
         if not self.settings.development_server:
             raise CatalogueError(
                 entry.name,
@@ -331,6 +410,16 @@ class CatalogueResolver:
                     f"record source host {source_host or '(none)'!r} is not in "
                     "catalogue_allowed_hosts"
                 )
+        require_approval = policy != "off" and self.settings.catalogue_require_approval
+        approval_sources = self._approval_sources(entry) if require_approval else []
+        for approval_source in approval_sources:
+            # Refused before any network access, like the record sources.
+            source_host = _source_host(approval_source)
+            if source_host not in allowed:
+                raise fail(
+                    f"approval source host {source_host or '(none)'!r} is not in "
+                    "catalogue_allowed_hosts"
+                )
         store = self.store()
         scope = self._scope(entry)
         credential = self._credential(entry)
@@ -345,24 +434,49 @@ class CatalogueResolver:
                 record = build_release_record(root, entry.commit)
             except ReleaseError as exc:
                 raise fail(f"cannot read the catalogue tree: {exc}") from exc
-            return OpenCatalogue(entry, root, record, UNVERIFIED, (), verification=OFF)
+            return OpenCatalogue(
+                entry,
+                root,
+                record,
+                UNVERIFIED,
+                (),
+                verification=OFF,
+                approval=APPROVAL_NOT_REQUIRED,
+            )
         signers = self._signers(entry)
+        approvers = self._approvers(entry) if require_approval else []
         fingerprint = _signers_fingerprint(signers)
         sources_fingerprint = _sources_fingerprint(sources)
+        approvals_fingerprint = _approvals_fingerprint(
+            require_approval, approvers, approval_sources
+        )
         result = store.read_result(entry.uri, entry.commit, entry.version, scope)
         if (
             result is None
             or result.get("signers") != fingerprint
             or result.get("sources") != sources_fingerprint
+            or result.get("approvals") != approvals_fingerprint
         ):
             result, keep = self._verify(entry, root, signers, sources)
+            verified = result.pop("_verified", None)
+            if require_approval:
+                approval, approval_keep = self._approve(
+                    entry, verified, approvers, approval_sources
+                )
+                result.update(approval)
+                keep = keep and approval_keep
+            else:
+                result["approval"] = APPROVAL_NOT_REQUIRED
             result["signers"] = fingerprint
             result["sources"] = sources_fingerprint
+            result["approvals"] = approvals_fingerprint
             if keep:
                 store.write_result(
                     entry.uri, entry.commit, entry.version, result, scope
                 )
-        errors = tuple(result.get("errors") or ())
+        errors = tuple(result.get("errors") or ()) + tuple(
+            result.get("approval_errors") or ()
+        )
         if errors and self.settings.catalogue_policy != "warn":
             raise fail("; ".join(errors))
         if errors:
@@ -384,8 +498,95 @@ class CatalogueResolver:
             record,
             result.get("signer") or UNVERIFIED,
             errors,
-            verification=FAILED if errors else VERIFIED,
+            verification=FAILED if result.get("errors") else VERIFIED,
             record_source=result.get("record_source") or "",
+            approval=result.get("approval") or APPROVAL_NOT_REQUIRED,
+            approver=result.get("approver") or "",
+            approval_source=result.get("approval_source") or "",
+        )
+
+    def _approve(
+        self,
+        entry: CatalogueEntry,
+        verified: Optional[Tuple[bytes, bytes]],
+        approvers: List[TrustedSigner],
+        sources: List[ApprovalSource],
+    ) -> Tuple[dict, bool]:
+        """Find a verifying approval of the release ``_verify`` passed.
+
+        Args:
+            entry: The pin.
+            verified: The exact signed record bytes and the public key that
+                verified them; None when the release did not verify.
+            approvers: The approvers of the pin's uri.
+            sources: The approval sources of the pin's uri, in order.
+
+        Returns:
+            The approval fields of the result, and whether they may be cached:
+            only an approval that verified is cached, so an approval
+            published or fixed after a failure is found on the next try.
+        """
+        if verified is None:
+            # The release errors are reported; under policy warn, lineage
+            # also says why no approval was looked for.
+            errors = []
+            if self.settings.catalogue_policy == "warn":
+                errors = ["approval: not checked because the release did not verify"]
+            return {"approval": APPROVAL_MISSING, "approval_errors": errors}, False
+        blob, signer_pem = verified
+        record = ReleaseRecord.from_json(blob)
+        failures: List[str] = []
+        found = False
+        if not sources:
+            failures.append(f"no approval source is configured for {entry.uri}")
+        for source in sources:
+            label = _describe_source(source)
+            prefix = f"{source.path.strip('/')}/" if source.path.strip("/") else ""
+            path = f"{prefix}{record.catalogue}/{record.version}"
+            try:
+                approval_json, signature = fetch_git_files(
+                    source.uri, [f"{path}.json", f"{path}.sig"]
+                )
+            except NoRecord:
+                failures.append(f"{label}: no approval {path}.json at the tip")
+                continue
+            except FetchError as exc:
+                failures.append(f"{label}: {exc}")
+                continue
+            found = True
+            try:
+                approver = verify_approval(
+                    approval_json,
+                    signature.decode("utf-8", errors="replace").strip(),
+                    blob,
+                    approvers,
+                    signer_pem,
+                )
+            except ApprovalError as exc:
+                failures.append(f"{label}: {exc}")
+                continue
+            return (
+                {
+                    "approval": APPROVED,
+                    "approver": approver,
+                    "approval_source": label,
+                },
+                True,
+            )
+        names = ", ".join(a.name for a in approvers) or "(none)"
+        reason = (
+            f"release {record.catalogue} {record.version} is not approved: this "
+            f"server requires an approval signed by one of {names}; "
+            + "; ".join(failures)
+        )
+        if self.settings.catalogue_policy == "warn":
+            reason = f"approval: {reason}"
+        return (
+            {
+                "approval": APPROVAL_FAILED if found else APPROVAL_MISSING,
+                "approval_errors": [reason],
+            },
+            False,
         )
 
     def _verify(
@@ -407,6 +608,7 @@ class CatalogueResolver:
         signer: Optional[str] = None
         record: Optional[ReleaseRecord] = None
         record_source = ""
+        verified: Optional[Tuple[bytes, bytes]] = None
         if not signers:
             errors.append("no trusted signers are configured")
         elif not sources:
@@ -415,7 +617,7 @@ class CatalogueResolver:
         else:
             failures: List[str] = []
             for source in sources:
-                source_errors, signer, record, missing = self._try_source(
+                source_errors, signer, record, missing, verified = self._try_source(
                     entry, root, source, signers
                 )
                 if not source_errors:
@@ -428,6 +630,7 @@ class CatalogueResolver:
                 no_record = no_record or missing
                 signer = None
                 record = None
+                verified = None
             else:
                 errors.extend(failures)
         if record is None:
@@ -442,6 +645,9 @@ class CatalogueResolver:
                 "signer": signer if not errors else None,
                 "record": record.to_canonical_json().decode("utf-8") if record else "",
                 "record_source": record_source,
+                # Popped before the result is stored: the exact signed bytes
+                # and the key that verified them, for the approval check.
+                "_verified": verified if not errors else None,
             },
             not errors or not no_record,
         )
@@ -452,32 +658,42 @@ class CatalogueResolver:
         root: Path,
         source: RecordSource,
         signers: List[TrustedSigner],
-    ) -> Tuple[List[str], Optional[str], Optional[ReleaseRecord], bool]:
+    ) -> Tuple[
+        List[str],
+        Optional[str],
+        Optional[ReleaseRecord],
+        bool,
+        Optional[Tuple[bytes, bytes]],
+    ]:
         """Fetch and verify the record from one source.
 
         Returns:
             The source's errors (empty when it passed), the signer that
-            verified the record, the record, and whether the source held no
-            record for the version or could not be reached.
+            verified the record, the record, whether the source held no
+            record for the version or could not be reached, and the exact
+            record bytes with the public key that verified them (None when
+            the signature did not verify).
         """
         try:
             blob, signature = self._fetch_record(entry, source)
         except NoRecord as exc:
-            return [str(exc)], None, None, True
+            return [str(exc)], None, None, True, None
         except (FetchError, DistributionError) as exc:
             # Unreachable or not yet published: may pass on the next try.
-            return [str(exc)], None, None, True
+            return [str(exc)], None, None, True, None
         errors: List[str] = []
         signer: Optional[str] = None
+        verified: Optional[Tuple[bytes, bytes]] = None
         try:
             signer = verify_release(blob, signature.strip(), signers)
+            verified = (blob, _verifying_key(blob, signature.strip(), signers))
         except (SignatureError, ReleaseError) as exc:
             errors.append(str(exc))
         try:
             record = ReleaseRecord.from_json(blob)
         except ReleaseError as exc:
             errors.append(f"unreadable release record: {exc}")
-            return errors, signer, None, False
+            return errors, signer, None, False, None
         if record.version != entry.version:
             errors.append(
                 f"release record is for version {record.version}, not {entry.version}"
@@ -490,7 +706,7 @@ class CatalogueResolver:
             verify_tree(root, record)
         except ReleaseError as exc:
             errors.append(str(exc))
-        return errors, signer, record, False
+        return errors, signer, record, False, verified
 
     def _fetch_record(
         self, entry: CatalogueEntry, source: RecordSource

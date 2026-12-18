@@ -26,7 +26,13 @@ from libgbtest.buildrunner.buildtest import (
     AbstractYamlBuildRunnerTest,
     get_test_data_dir_for,
 )
-from libgbtest.catalogue import REPO_ROOT, release_catalogue
+from libgbtest.catalogue import (
+    REPO_ROOT,
+    approve_release,
+    git_approval_source,
+    new_keypair,
+    release_catalogue,
+)
 
 from gbcommon.types.constants import get_gb_home_dir
 from gbserver.catalogue import override_catalogue_settings
@@ -48,6 +54,8 @@ class _CatalogueToyAccuracyBase(AbstractYamlBuildRunnerTest):
     """
 
     CONFIG: dict = {}
+    #: Require an approval, signed by a second key, and publish one.
+    REQUIRE_APPROVAL: bool = False
 
     def _edit_spec(self, spec: dict) -> None:
         """Adjust the loaded buildtest.yaml before it is written."""
@@ -81,6 +89,21 @@ class _CatalogueToyAccuracyBase(AbstractYamlBuildRunnerTest):
         spec["space_uri"] = f"file://{space}"
         self._edit_spec(spec)
         (self._spec_dir / "buildtest.yaml").write_text(yaml.safe_dump(spec))
+        approval_settings: dict = {}
+        record_sources = released.record_sources()
+        if self.REQUIRE_APPROVAL:
+            security = new_keypair(self._work, "org-security")
+            approvals = self._work / "approvals.git"
+            approve_release(released, security, approvals, path="approvals")
+            record_sources = git_approval_source(released, approvals, "approvals")
+            approval_settings = dict(
+                catalogue_require_approval=True,
+                catalogue_approvers=[
+                    CatalogueSignerConfig(
+                        name="org-security", public_key_file=str(security[1])
+                    )
+                ],
+            )
         self._settings = override_catalogue_settings(
             GBServerDeploymentSettings(
                 catalogues_enabled=True,
@@ -91,7 +114,8 @@ class _CatalogueToyAccuracyBase(AbstractYamlBuildRunnerTest):
                         name="acme-ci", public_key_file=str(released.public_key)
                     )
                 ],
-                catalogue_record_sources=[released.record_sources()],
+                catalogue_record_sources=[record_sources],
+                **approval_settings,
             )
         )
         self._settings.__enter__()
@@ -162,3 +186,20 @@ class TestBuildRunnerCatalogueToyAccuracyInvalidConfig(_CatalogueToyAccuracyBase
             assert not list(
                 workdir.glob(f"llm-build-{build_id}")
             ), f"build {build_id} launched a job"
+
+
+@pytest.mark.xdist_group(name="buildtest_local")
+class TestBuildRunnerCatalogueToyAccuracyApproved(TestBuildRunnerCatalogueToyAccuracy):
+    """The same build on a server that requires approvals: the release is
+    approved by a second key, published in a git approvals repo."""
+
+    REQUIRE_APPROVAL = True
+
+    def _verify_build_results(self, build_ids, test_spec, tested_class, test_cancel):
+        """Check the build, then that the stored verification has the approval."""
+        super()._verify_build_results(build_ids, test_spec, tested_class, test_cancel)
+        results = sorted((self._work / "store").glob("*/*/*.meta/*.result.json"))
+        assert results, "no stored verification result"
+        stored = json.loads(results[0].read_text())
+        assert stored["approval"] == "approved", stored
+        assert stored["approver"] == "org-security", stored

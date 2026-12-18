@@ -98,6 +98,25 @@ RecordSource = Annotated[
 """Where a catalogue's release records are published (discriminated on ``kind``)."""
 
 
+class GitApprovalSource(BaseModel):
+    """Approvals in a git repo, ``<path>/<catalogue>/<version>.json`` and ``.sig``
+    at the tip of its default branch (``<catalogue>`` is the release record's)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["git"]
+    uri: str
+    """The approvals repo, with the same schemes as a catalogue uri."""
+    path: str = ""
+    """Directory holding the approvals inside the repo ("" for the root)."""
+
+
+# Discriminated on ``kind``: git is the only kind so far, and a one-member
+# Union cannot carry a discriminator, so the alias is the model itself.
+ApprovalSource = GitApprovalSource
+"""Where approvals of a catalogue's releases are published."""
+
+
 class CatalogueRecordSourcesConfig(BaseModel):
     """The record sources of one catalogue uri.
 
@@ -110,6 +129,8 @@ class CatalogueRecordSourcesConfig(BaseModel):
 
     uri: str
     sources: List[RecordSource] = []
+    approval_sources: List[ApprovalSource] = []
+    """Where approvals of the catalogue's releases are read from, in order."""
 
     @model_validator(mode="after")
     def _reject_own_repo(self) -> "CatalogueRecordSourcesConfig":
@@ -206,8 +227,30 @@ class GBServerDeploymentSettings(BaseModel):
     no release record is fetched and nothing is verified, the pinned commit's
     tree is served as released by nobody."""
 
+    catalogue_require_approval: bool = False
+    """Serve a released catalogue only with an approval of its release, signed
+    by one of ``catalogue_approvers`` with a key other than the release's."""
+
+    catalogue_approvers: List[CatalogueSignerConfig] = []
+    """Approvers whose approval signatures verify (YAML only), the shape of
+    ``catalogue_trusted_signers``; ``catalogues`` limits one to those URIs."""
+
     development_server: bool = False
     """A development server accepts ``file://`` catalogues (unsigned, read live)."""
+
+    @model_validator(mode="after")
+    def _check_approvals(self) -> "GBServerDeploymentSettings":
+        if self.catalogue_require_approval:
+            if self.catalogue_policy == "off":
+                raise ValueError(
+                    "approvals cannot be required when catalogue_policy is off"
+                )
+            if not self.catalogue_approvers:
+                raise ValueError(
+                    "approvals cannot be required when no catalogue_approvers "
+                    "are configured"
+                )
+        return self
 
     # Capabilities advertised to clients (they gate which APIs the CLI uses).
     build_update: bool = True
@@ -239,6 +282,7 @@ ENV_VARS: Dict[str, str] = {
     "catalogue_store_dir": "GBSERVER_CATALOGUE_STORE_DIR",
     "catalogue_allowed_hosts": "GBSERVER_CATALOGUE_ALLOWED_HOSTS",
     "catalogue_policy": "GBSERVER_CATALOGUE_POLICY",
+    "catalogue_require_approval": "GBSERVER_CATALOGUE_REQUIRE_APPROVAL",
     "development_server": "GBSERVER_DEVELOPMENT_SERVER",
     "build_update": "GBSERVER_BUILD_UPDATE",
     "build_events": "GBSERVER_BUILD_EVENTS",
@@ -247,11 +291,13 @@ YAML_ONLY_FIELDS = {
     "public_space_lh_subnamespace",
     "catalogue_trusted_signers",
     "catalogue_record_sources",
+    "catalogue_approvers",
 }
 
 _BOOL_FIELDS = {
     "require_prod_safe_artifacts",
     "catalogues_enabled",
+    "catalogue_require_approval",
     "development_server",
     "build_update",
     "build_events",

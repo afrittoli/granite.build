@@ -184,7 +184,8 @@ with open(sys.argv[1], encoding="utf-8") as handle:
     log "skipping the approval (--no-approve)"
     approval='skipped (--no-approve)'
   else
-    approval=$(write_approval "$name" "$version" "$record_commit" "$record_file")
+    approval=$(write_approval "$name" "$version" "$record_file" \
+      "${record_file%.json}.sig")
   fi
 
   printf '\n'
@@ -244,16 +245,16 @@ mirror_git() {
   fi
 }
 
-# write_approval NAME VERSION COMMIT RECORD_FILE -- sign and commit an approval.
-# Prints the approval commit.
+# write_approval NAME VERSION RECORD_FILE SIGNATURE_FILE -- sign and commit an
+# approval of the release record.  Prints the approval commit.
 write_approval() {
   local name=${1:?catalogue name required}
   local version=${2:?version required}
-  local commit=${3:?commit required}
-  local record_file=${4:?record file required}
+  local record_file=${3:?record file required}
+  local signature_file=${4:?release signature file required}
   local work="$STATE_DIR/work/security/approvals"
   local key="$STATE_DIR/keys/org-security.key"
-  local token url record_sha256 rel sig approval_commit
+  local token url rel sig approval_commit
 
   require_file "$key"
   require_file "$STATE_DIR/internal-git.token"
@@ -277,41 +278,21 @@ write_approval() {
     git -C "$work" reset -q --hard origin/main
   fi
 
-  record_sha256=$(sha256_file "$record_file")
   rel="approvals/$name/$version.json"
   sig="approvals/$name/$version.sig"
-  mkdir -p "$work/approvals/$name"
+  require_file "$signature_file"
 
-  # Write the compact, key-sorted approval and sign those exact bytes with
-  # gbcommon.catalogue.signing.sign_blob (the crypto used by every other
-  # signature in the demo).
-  gb_python - "$work/$rel" "$name" "$version" "$commit" "$record_sha256" "$key" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-from gbcommon.catalogue.signing import sign_blob
-
-out = Path(sys.argv[1])
-catalogue, version, commit, record_sha256, key_path = sys.argv[2:7]
-
-data = json.dumps(
-    {
-        "catalogue": catalogue,
-        "version": version,
-        "commit": commit,
-        "record_sha256": record_sha256,
-        "approved_by": "org-security",
-    },
-    sort_keys=True,
-    separators=(",", ":"),
-).encode("utf-8")
-
-out.parent.mkdir(parents=True, exist_ok=True)
-out.write_bytes(data)
-signature = sign_blob(data, Path(key_path).read_bytes())
-out.with_suffix(".sig").write_text(signature + "\n", encoding="ascii")
-PY
+  # gb catalogue approve writes the canonical approval of the exact record
+  # bytes verified above, and its signature, to approvals/<name>/<version>;
+  # it refuses a key that also signed the release.
+  if ! gb_cli catalogue approve \
+      --record "$record_file" \
+      --signature "$signature_file" \
+      --key "$key" \
+      --approver org-security \
+      --out "$work/approvals" >/dev/null; then
+    die "failed to sign the approval of $name $version"
+  fi
 
   git -C "$work" add -- "$rel" "$sig"
   git_commit_as "$work" "Org Security" "security@demo.localhost" \

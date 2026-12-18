@@ -303,6 +303,9 @@ def test_released_git_catalogue_resolves_through_space_uri(tmp_path):
         "signer": "ci",
         "verification": "verified",
         "record_source": f"git {released.records_uri}",
+        "approval": "not-required",
+        "approver": "",
+        "approval_source": "",
     }
 
 
