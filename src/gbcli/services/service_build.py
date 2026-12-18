@@ -92,6 +92,12 @@ from gbcli.utils.utils import (
     get_current_epoch,
     remove_suffix,
 )
+from gbcommon.catalogue.overrides import (
+    STEP_OVERRIDES_FILE,
+    StepOverrideError,
+    dump_step_overrides,
+    parse_with_step,
+)
 from gbcommon.types.buildconfig import BuildConfig
 from gbcommon.types.constants import BUILD_YAML_BASE_KEYS
 
@@ -285,7 +291,18 @@ def build_start(
     validation_type: str = "static",
     dry_run: bool = False,
     save_build_file: Optional[str] = None,
+    with_steps: Optional[Sequence[str]] = (),
 ) -> str:
+
+    # --with-step <step>=<catalogue-uri>: parsed before anything else so a
+    # malformed value fails without contacting the server.
+    try:
+        step_overrides = [parse_with_step(value) for value in with_steps or ()]
+        overrides_text = dump_step_overrides(step_overrides) if step_overrides else None
+    except StepOverrideError as e:
+        if callback is not None:
+            callback(callback_event="error", callback_args={"reason": str(e)})
+        return None
 
     gbserver_build_update = bool(cli_config().capabilities.build_update)
     if gbserver_build_update == False:
@@ -403,6 +420,12 @@ def build_start(
     experiment_folder = prepare_build_local_contents(
         build_file_path, branch_name, filename
     )
+    if overrides_text is not None:
+        # The overrides travel in the build archive, so they are stored with
+        # the build and a restart uses them again.
+        Path(experiment_folder, STEP_OVERRIDES_FILE).write_text(
+            overrides_text, encoding="utf-8"
+        )
 
     if callback and not quiet:
         callback(callback_event="prepared_contents", callback_args={"steps": 100})
@@ -2570,12 +2593,20 @@ def get_build_url_from_build_id(user_token: str, build_id: str, callback=None) -
     return build_url
 
 
-def create_build_archive(build_path: Path, zip_buffer, build_filename: str) -> str:
+def create_build_archive(
+    build_path: Path,
+    zip_buffer,
+    build_filename: str,
+    extra_files: Optional[Sequence[Path]] = None,
+) -> str:
+    """Archive the build file, plus ``extra_files`` at the archive root by name."""
     with open(build_path, "r") as build_path_file:
         build_path_file_read = build_path_file.read()
 
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zipf:
         zipf.writestr(build_filename, build_path_file_read)
+        for extra in extra_files or ():
+            zipf.writestr(Path(extra).name, Path(extra).read_text(encoding="utf-8"))
 
     build_archive = b64encode(zip_buffer.getvalue()).decode("utf-8")
 
@@ -2785,7 +2816,13 @@ def validate_helper(
     logger.debug("Calling gbserver validate endpoint..")
     # allocate memory to store build archive
     zip_buffer = io.BytesIO()
-    build_archive = create_build_archive(build_yaml_path, zip_buffer, BUILD_FILENAME)
+    overrides_path = Path(experiment_folder, STEP_OVERRIDES_FILE)
+    build_archive = create_build_archive(
+        build_yaml_path,
+        zip_buffer,
+        BUILD_FILENAME,
+        extra_files=[overrides_path] if overrides_path.is_file() else None,
+    )
 
     try:
         validate_response = validate_build(

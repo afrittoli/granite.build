@@ -21,6 +21,7 @@ from gbcommon.uri.uri import URI
 from gbserver.build.buildentity import BuildEntity
 from gbserver.build.space import Space
 from gbserver.build.target import Target
+from gbserver.catalogue import install_recorded_commits, install_step_overrides
 from gbserver.types.buildconfig import (
     BUILD_FILENAME,
     BuildConfig,
@@ -340,6 +341,11 @@ class Build(BuildEntity):
                     raise BuildFailure(
                         f"failed to copy build directory from {build_dir} to {new_build_dir}"
                     )
+            # The build's --with-step overrides (development server only) must
+            # be in force before any target resolves its steps.
+            install_step_overrides(new_build_dir)
+            # A restart serves the branch commits its first run recorded.
+            install_recorded_commits(new_build_dir)
             build_yaml_path = new_build_dir / BUILD_FILENAME
             logger.info("loading %s from path %s", BUILD_FILENAME, build_yaml_path)
             config = BuildConfig.from_yaml(
