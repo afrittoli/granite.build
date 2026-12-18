@@ -14,7 +14,7 @@ from copy import deepcopy
 from enum import Enum
 from glob import glob
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Self, Set
+from typing import Any, Dict, List, Optional, Self, Set, Tuple
 
 import yaml
 
@@ -403,6 +403,7 @@ class TargetStep(BuildEntity):
             self.context = context
             sync_or_copy(str(self.step.dir) + "/", targetstep_dir)
             merge_config_dirs(self.step.dir, targetstep.config_dir, targetstep_dir)  # type: ignore[arg-type]
+            self._copy_catalogue_shared_files(targetstep_dir)
             self.step = Step(str(targetstep_dir))
         super().__init__(
             build_id=build_id,
@@ -755,6 +756,91 @@ class TargetStep(BuildEntity):
             "merged_step_dir": temp_path,
             "ignore_paths_final_fill": ignore_paths,
         }
+
+    def _copy_catalogue_shared_files(self: Self, targetstep_dir: Path) -> None:
+        """Copy a catalogue step's ``shared_files`` into its working copy.
+
+        The step is served from its implementation directory, so files it
+        shares with other steps of the catalogue are outside it. Each declared
+        path is copied to the same catalogue-relative path next to each
+        ``step.yaml`` in ``targetstep_dir``, the directory that is launched.
+        The paths are covered by the step's content hash, so they were
+        verified with the release.
+
+        Links are followed: the working copy holds the files they resolve
+        to, so a link keeps working once the step is copied elsewhere.
+
+        Raises:
+            ValueError: If a declared path is empty or the catalogue root, if
+                it or anything reached through it resolves outside the
+                catalogue tree, or if a link inside it forms a cycle.
+        """
+        defn = self.catalogue_definition
+        if defn is None or not defn.shared_files:
+            return
+        root_str = SpaceURI.catalogue_root(str(self.step_uri))
+        if root_str is None:
+            return
+        root = Path(root_str).resolve()
+        # The launch copies the directory holding step.yaml (see
+        # merge_handle_configs), and the working copy can hold more than one,
+        # so the shared files go next to each of them.
+        bases = {p.parent for p in Path(targetstep_dir).glob(f"**/{STEP_FILE_NAME}")}
+        for entry in defn.shared_files:
+            relative = Path(entry)
+            if (
+                relative.is_absolute()
+                or ".." in relative.parts
+                or relative == Path(".")
+            ):
+                raise ValueError(
+                    f"catalogue step {self.step_uri}: shared path {entry!r} "
+                    "must name a file or directory inside the catalogue"
+                )
+            files = self._shared_files_under(root, root / relative, entry)
+            for base in sorted(bases) or [Path(targetstep_dir)]:
+                for rel, src in files:
+                    target = base / relative / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, target)
+                    shutil.copymode(src, target)
+
+    def _shared_files_under(
+        self: Self, root: Path, path: Path, entry: str
+    ) -> List[Tuple[Path, Path]]:
+        """The regular files reached from ``path``, following links.
+
+        Returns:
+            ``(path relative to the declared entry, resolved source)`` pairs.
+
+        Raises:
+            ValueError: If ``path`` or anything under it resolves outside
+                ``root``, or a link leads back into a directory being walked.
+        """
+
+        def refuse(why: str) -> ValueError:
+            return ValueError(
+                f"catalogue step {self.step_uri}: shared path {entry!r} {why}"
+            )
+
+        out: List[Tuple[Path, Path]] = []
+
+        def walk(current: Path, rel: Path, ancestors: Tuple[Path, ...]) -> None:
+            resolved = current.resolve()
+            if not resolved.is_relative_to(root):
+                raise refuse(f"reaches {rel}, which is outside the catalogue")
+            if resolved.is_dir():
+                if resolved in ancestors:
+                    raise refuse(f"has a link cycle at {rel}")
+                for child in sorted(current.iterdir()):
+                    walk(child, rel / child.name, ancestors + (resolved,))
+            elif resolved.is_file():
+                out.append((rel, resolved))
+            else:
+                raise refuse(f"reaches {rel}, which is not a file")
+
+        walk(path, Path(), ())
+        return out
 
     def _load_catalogue_definition(self: Self) -> Optional[StepDefinition]:
         """Load the ``definition.yaml`` of this catalogue step.

@@ -213,6 +213,11 @@ class SpaceURI(URI):
                 **getattr(SpaceURI._thread_local, "catalogue_step_dirs", {}),
                 uristr: str(hit.step_dir),
             }
+            # The catalogue tree's root, for copying the step's shared_files.
+            SpaceURI._thread_local.catalogue_roots = {
+                **getattr(SpaceURI._thread_local, "catalogue_roots", {}),
+                uristr: str(hit.catalogue.root),
+            }
             return uri
         return None
 
@@ -292,6 +297,19 @@ class SpaceURI(URI):
             catalogue.
         """
         return getattr(cls._thread_local, "catalogue_step_dirs", {}).get(uristr)
+
+    @classmethod
+    def catalogue_root(cls, uristr: str) -> Optional[str]:
+        """The root of the catalogue tree ``uristr`` resolved from.
+
+        Args:
+            uristr: The ``space://steps/...`` URI as resolved.
+
+        Returns:
+            The catalogue root, or ``None`` when it did not come from a
+            catalogue.
+        """
+        return getattr(cls._thread_local, "catalogue_roots", {}).get(uristr)
 
     @staticmethod
     def _reject_parent_segments(uri_suffix: str, uristr: str) -> None:

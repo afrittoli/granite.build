@@ -20,6 +20,8 @@ config:
       type: integer
       default: 0
       description: Seed for the pseudo-random score generator
+shared_files:
+  - shared/acme_eval
 inputs: {}
 outputs:
   results:

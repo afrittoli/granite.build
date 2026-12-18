@@ -3,11 +3,12 @@
 """Tests for catalogue step config validation and GB_CONFIG_* export."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
-from gbcommon.catalogue.definition import parse_definition, validate_config
 
+from gbcommon.catalogue.definition import parse_definition, validate_config
 from gbserver.build.targetstep import TargetStep
 from gbserver.catalogue.stepconfig import (
     config_env,
@@ -321,3 +322,115 @@ class TestLaunchEnvPrecedence:
         assert composed["FROM_BASH"] == "yes"
         assert composed["LLMB_BASH_LAUNCH_ID"] == "launch"
         assert composed["GB_BASH_LAUNCH_ID"] == "launch"
+
+
+class TestCopyCatalogueSharedFiles:
+    def _step(self, monkeypatch, root: Path, shared: tuple) -> TargetStep:
+        step = object.__new__(TargetStep)
+        step.step_uri = STEP_URI
+        step.catalogue_definition = SimpleNamespace(shared_files=shared)
+        monkeypatch.setattr(
+            "gbserver.build.targetstep.SpaceURI.catalogue_root",
+            classmethod(lambda cls, uristr: str(root)),
+        )
+        return step
+
+    def test_shared_dir_lands_next_to_step_yaml(self, tmp_path: Path, monkeypatch):
+        root = tmp_path / "catalogue"
+        (root / "shared" / "pkg").mkdir(parents=True)
+        (root / "shared" / "pkg" / "mod.py").write_text("X = 1\n")
+        work = tmp_path / "work"
+        (work / "abc" / "bash").mkdir(parents=True)
+        (work / "abc" / "bash" / "step.yaml").write_text("name: s\n")
+        step = self._step(monkeypatch, root, ("shared/pkg",))
+        step._copy_catalogue_shared_files(work)
+        assert (
+            work / "abc" / "bash" / "shared" / "pkg" / "mod.py"
+        ).read_text() == "X = 1\n"
+
+    def test_path_outside_the_catalogue_is_refused(self, tmp_path: Path, monkeypatch):
+        root = tmp_path / "catalogue"
+        root.mkdir()
+        (tmp_path / "secret.txt").write_text("no")
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / "step.yaml").write_text("name: s\n")
+        step = self._step(monkeypatch, root, ("../secret.txt",))
+        with pytest.raises(ValueError, match="inside the catalogue"):
+            step._copy_catalogue_shared_files(work)
+        assert not (work / "secret.txt").exists()
+
+    def test_no_shared_files_copies_nothing(self, tmp_path: Path, monkeypatch):
+        work = tmp_path / "work"
+        work.mkdir()
+        step = self._step(monkeypatch, tmp_path, ())
+        step._copy_catalogue_shared_files(work)
+        assert list(work.iterdir()) == []
+
+    def test_symlink_in_shared_dir_is_not_followed(self, tmp_path: Path, monkeypatch):
+        outside = tmp_path / "host-secret.txt"
+        outside.write_text("server secret\n")
+        root = tmp_path / "cat"
+        (root / "shared" / "pkg").mkdir(parents=True)
+        (root / "shared" / "pkg" / "leak.txt").symlink_to(outside)
+        work = tmp_path / "work"
+        (work / "abc" / "bash").mkdir(parents=True)
+        (work / "abc" / "bash" / "step.yaml").write_text("name: x\n")
+        step = self._step(monkeypatch, root, ("shared/pkg",))
+        with pytest.raises(ValueError, match="outside the catalogue"):
+            step._copy_catalogue_shared_files(work)
+        assert not (work / "abc" / "bash" / "shared").exists()
+
+    def _work(self, tmp_path: Path) -> Path:
+        work = tmp_path / "work"
+        (work / "abc" / "bash").mkdir(parents=True)
+        (work / "abc" / "bash" / "step.yaml").write_text("name: x\n")
+        return work
+
+    def test_link_to_a_file_elsewhere_in_the_catalogue_is_copied_as_its_content(
+        self, tmp_path: Path, monkeypatch
+    ):
+        # shared/pkg/report.py -> ../../common/report.py; common/ is not shared.
+        root = tmp_path / "cat"
+        (root / "common").mkdir(parents=True)
+        (root / "common" / "report.py").write_text("X = 1\n")
+        (root / "shared" / "pkg").mkdir(parents=True)
+        (root / "shared" / "pkg" / "report.py").symlink_to("../../common/report.py")
+        work = self._work(tmp_path)
+        step = self._step(monkeypatch, root, ("shared/pkg",))
+        step._copy_catalogue_shared_files(work)
+        copied = work / "abc" / "bash" / "shared" / "pkg" / "report.py"
+        assert not copied.is_symlink() and copied.read_text() == "X = 1\n"
+
+    def test_link_outside_reached_through_a_linked_dir_is_refused(
+        self, tmp_path: Path, monkeypatch
+    ):
+        # shared/l1 -> ../real (inside); real/evil -> a file outside.
+        outside = tmp_path / "host-secret.txt"
+        outside.write_text("server secret\n")
+        root = tmp_path / "cat"
+        (root / "real").mkdir(parents=True)
+        (root / "real" / "evil").symlink_to(outside)
+        (root / "shared").mkdir()
+        (root / "shared" / "l1").symlink_to("../real")
+        work = self._work(tmp_path)
+        step = self._step(monkeypatch, root, ("shared",))
+        with pytest.raises(ValueError, match="outside the catalogue"):
+            step._copy_catalogue_shared_files(work)
+        assert not (work / "abc" / "bash" / "shared").exists()
+
+    @pytest.mark.parametrize("entry", ["", "."])
+    def test_the_catalogue_root_is_refused(self, tmp_path: Path, monkeypatch, entry):
+        root = tmp_path / "cat"
+        root.mkdir()
+        step = self._step(monkeypatch, root, (entry,))
+        with pytest.raises(ValueError, match="must name a file or directory"):
+            step._copy_catalogue_shared_files(self._work(tmp_path))
+
+    def test_a_link_cycle_is_refused(self, tmp_path: Path, monkeypatch):
+        root = tmp_path / "cat"
+        (root / "shared").mkdir(parents=True)
+        (root / "shared" / "loop").symlink_to("..")
+        step = self._step(monkeypatch, root, ("shared",))
+        with pytest.raises(ValueError, match="cycle"):
+            step._copy_catalogue_shared_files(self._work(tmp_path))

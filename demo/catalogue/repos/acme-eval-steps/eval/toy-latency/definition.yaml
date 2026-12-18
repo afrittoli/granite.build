@@ -10,6 +10,8 @@ config:
       minimum: 1
       default: 5
       description: Number of synthetic requests to measure
+shared_files:
+  - shared/acme_eval
 inputs: {}
 outputs:
   results:

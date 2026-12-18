@@ -1,0 +1,26 @@
+granite.build:
+  name: eval-smoke
+  targets:
+    accuracy:
+      allow_unknown: true
+      environment_uri: space://environments/bash
+      outputs:
+        results:
+          uri: "$${RESULTS_URI}/accuracy"
+          type: fileset
+      steps:
+        - step_uri: space://steps/eval/toy-accuracy@1
+          config:
+            limit: "$${LIMIT}"
+            threshold: "$${THRESHOLD}"
+    latency:
+      allow_unknown: true
+      environment_uri: space://environments/bash
+      outputs:
+        results:
+          uri: "$${RESULTS_URI}/latency"
+          type: fileset
+      steps:
+        - step_uri: space://steps/eval/toy-latency@1
+          config:
+            requests: "$${REQUESTS}"
