@@ -13,6 +13,12 @@ import threading
 from pathlib import Path
 from typing import Optional, Self, Union
 
+from gbcommon.catalogue.steptemplate import (
+    STEP_TEMPLATE_FILE_NAME,
+    StepTemplateError,
+    render_step_template_text,
+)
+from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
 from gbserver.asset.asset import Asset
 from gbserver.build.entity import Entity
@@ -63,6 +69,13 @@ class Step(Entity):
         stepasset_dir = th_stepcache_dir / self.urihash()
         self.stepasset.sync(dest=stepasset_dir, force=force_fetch)
         files = find_files_shallowest_first(stepasset_dir, STEP_FILE_NAME)
+        if not files:
+            # A catalogue implementation may hold only a step-template.yaml;
+            # its step.yaml is rendered into the synced copy (never into the
+            # catalogue tree, whose content hash is what a release verifies).
+            rendered = self._render_step_template(stepasset_dir, stepuri)
+            if rendered is not None:
+                files = [str(rendered)]
 
         # Scenario 1: if step uri is empty, it wont have step.yaml -> thus get
         # base step_default.yaml and
@@ -158,6 +171,55 @@ class Step(Entity):
 
     def urihash(self: Self) -> str:
         return self.stepasset.urihash()
+
+    def _render_step_template(
+        self: Self, stepasset_dir: Path, stepuri: Union[URI, str]
+    ) -> Optional[Path]:
+        """Render a catalogue step's ``step-template.yaml`` into the synced copy.
+
+        The resolver recorded, for a URI that resolved to a template-only
+        catalogue implementation, where the template and the tree its
+        ``gb-include`` paths resolve in live, and which image reference fills
+        ``${IMAGE_REF}`` (``SpaceURI.catalogue_step_template``).  The
+        ``step.yaml`` is rendered from the catalogue tree — the template's
+        includes are relative to it, not to this synced copy — and written
+        beside the synced ``step-template.yaml``, so this cache and every
+        working copy made from it hold a ``step.yaml`` like any other step.
+
+        Args:
+            stepasset_dir: The directory the step asset was synced to.
+            stepuri: The step URI as given (the key of the resolver's
+                record).
+
+        Returns:
+            The rendered ``step.yaml``'s path, or ``None`` when the URI did
+            not resolve from a template-only catalogue implementation or the
+            synced copy holds no template (the caller then falls back to the
+            base step's ``step_default.yaml``).
+
+        Raises:
+            ValueError: If the template cannot be rendered; the message
+                names the template file.
+        """
+        record = SpaceURI.catalogue_step_template(URI.get_uristr(stepuri))
+        if record is None:
+            return None
+        templates = find_files_shallowest_first(stepasset_dir, STEP_TEMPLATE_FILE_NAME)
+        if not templates:
+            return None
+        target = Path(templates[0]).parent / STEP_FILE_NAME
+        try:
+            text = render_step_template_text(
+                Path(record["template"]),
+                image_ref=record.get("image_ref") or None,
+                root=Path(record["root"]),
+            )
+        except StepTemplateError as exc:
+            raise ValueError(
+                f"cannot render the step of {URI.get_uristr(stepuri)}: {exc}"
+            ) from None
+        target.write_text(text, encoding="utf-8")
+        return target
 
     def assimilate(self: Self) -> None:
         pass
