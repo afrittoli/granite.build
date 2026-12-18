@@ -15,6 +15,7 @@ space is generated per test because the pinned commit does not exist before the
 release.  Nothing leaves the machine.
 """
 
+import json
 import shutil
 import tempfile
 from pathlib import Path
@@ -27,6 +28,7 @@ from libgbtest.buildrunner.buildtest import (
 )
 from libgbtest.catalogue import REPO_ROOT, release_catalogue
 
+from gbcommon.types.constants import get_gb_home_dir
 from gbserver.catalogue import override_catalogue_settings
 from gbserver.types.deployment import CatalogueSignerConfig, GBServerDeploymentSettings
 
@@ -38,9 +40,17 @@ pytestmark = [
 ]
 
 
-@pytest.mark.xdist_group(name="buildtest_local")
-class TestBuildRunnerCatalogueToyAccuracy(AbstractYamlBuildRunnerTest):
-    """eval/toy-accuracy@1 resolved from a pinned, signed, git+file catalogue."""
+class _CatalogueToyAccuracyBase(AbstractYamlBuildRunnerTest):
+    """Release the toy catalogue, pin it in a fresh space, trust the test key.
+
+    Subclasses set ``CONFIG`` (the step's config in build.yaml) and may change
+    the expectations in ``_edit_spec``.
+    """
+
+    CONFIG: dict = {}
+
+    def _edit_spec(self, spec: dict) -> None:
+        """Adjust the loaded buildtest.yaml before it is written."""
 
     def setup_method(self, method):
         """Release the catalogue, write the space and spec, trust the test key."""
@@ -62,9 +72,14 @@ class TestBuildRunnerCatalogueToyAccuracy(AbstractYamlBuildRunnerTest):
         fixture = get_test_data_dir_for(__file__) / "catalogue-toy-accuracy"
         self._spec_dir = self._work / "spec"
         self._spec_dir.mkdir()
-        shutil.copy(fixture / "build.yaml", self._spec_dir / "build.yaml")
+        build = yaml.safe_load((fixture / "build.yaml").read_text())
+        build["granite.build"]["targets"]["accuracy"]["steps"][0]["config"] = dict(
+            self.CONFIG
+        )
+        (self._spec_dir / "build.yaml").write_text(yaml.safe_dump(build))
         spec = yaml.safe_load((fixture / "buildtest.yaml").read_text())
         spec["space_uri"] = f"file://{space}"
+        self._edit_spec(spec)
         (self._spec_dir / "buildtest.yaml").write_text(yaml.safe_dump(spec))
         self._settings = override_catalogue_settings(
             GBServerDeploymentSettings(
@@ -93,3 +108,57 @@ class TestBuildRunnerCatalogueToyAccuracy(AbstractYamlBuildRunnerTest):
     def _get_yaml_spec_dir(self) -> Path:
         """Return the generated dir holding build.yaml and buildtest.yaml."""
         return self._spec_dir
+
+
+@pytest.mark.xdist_group(name="buildtest_local")
+class TestBuildRunnerCatalogueToyAccuracy(_CatalogueToyAccuracyBase):
+    """eval/toy-accuracy@1 resolved from a pinned, signed, git+file catalogue.
+
+    The configured values reach the step as GB_CONFIG_LIMIT and
+    GB_CONFIG_THRESHOLD; the step writes them into its results.json.
+    """
+
+    CONFIG = {"limit": 20, "threshold": 0.7}
+
+    def _verify_build_results(self, build_ids, test_spec, tested_class, test_cancel):
+        """Check the build, then the values the step wrote into results.json."""
+        super()._verify_build_results(build_ids, test_spec, tested_class, test_cancel)
+        if test_cancel:
+            return
+        # The bash environment's default workspace (no workspace.output_dir).
+        workdir = Path(get_gb_home_dir()) / "workdir"
+        for build_id in build_ids:
+            found = sorted(
+                workdir.glob(f"llm-build-{build_id}/**/results/results.json")
+            )
+            assert found, f"no results.json for build {build_id} under {workdir}"
+            report = json.loads(found[-1].read_text())
+            assert report["limit"] == self.CONFIG["limit"], report
+            assert report["threshold"] == self.CONFIG["threshold"], report
+
+
+@pytest.mark.xdist_group(name="buildtest_local")
+class TestBuildRunnerCatalogueToyAccuracyInvalidConfig(_CatalogueToyAccuracyBase):
+    """limit: 0 is below the definition's minimum: validation fails before launch."""
+
+    CONFIG = {"limit": 0}
+
+    def _edit_spec(self, spec: dict) -> None:
+        """No target runs: the build is invalid."""
+        spec["expected_status"] = "invalid"
+        spec["targets"] = []
+        spec["target_expectations"] = []
+
+    def _verify_build_results(self, build_ids, test_spec, tested_class, test_cancel):
+        """Check the build is invalid, names the field, and launched nothing."""
+        super()._verify_build_results(build_ids, test_spec, tested_class, test_cancel)
+        workdir = Path(get_gb_home_dir()) / "workdir"
+        for build_id in build_ids:
+            events = self.storage.event_storage.get_sorted_build_events(
+                build_id=build_id
+            )
+            text = " ".join(repr(e) for e in events)
+            assert "config.limit" in text and "minimum of 1" in text, text[-2000:]
+            assert not list(
+                workdir.glob(f"llm-build-{build_id}")
+            ), f"build {build_id} launched a job"
