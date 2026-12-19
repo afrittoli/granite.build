@@ -23,6 +23,17 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 
 ORG=acme REPO=eval-steps
 
+# The production space pins the catalogue by its public source URI: the
+# git+http form of the public repo (loopback, so the server accepts git+http).
+# The server's catalogue_mirrors map that source to the internal git mirror
+# where bin/seed-repos and bin/promote push it, so the tree is fetched from
+# the mirror and the public host is never reached: a mirrored pin is not even
+# fetched from its own uri.  The public and internal git hosts are both
+# 127.0.0.1, so the public host cannot be dropped from the server's
+# catalogue_allowed_hosts to prove the point; the mirror-only fetch does.
+public_uri="git+http://${PUBLIC_GIT_URL#*://}/$ORG/$REPO.git"
+mirror_uri="git+http://${INTERNAL_GIT_URL#*://}/mirrors/$ORG-$REPO.git"
+
 # Start the production server.
 say "Starting the production server on port 8092 (catalogue_policy: fail, approval required, mirrors to internal git)."
 prod start
@@ -44,8 +55,8 @@ git ls-remote --exit-code "$git_auth" >/dev/null 2>&1 || \
 version=$(latest_version "$ORG" "$REPO")
 commit=$(record_field "$ORG" "$REPO" "$version" commit)
 
-say "a. The space pins acme-eval $version at its released commit. The production server requires an approval, which is missing."
-pin acme-eval "$ORG" "$REPO" "$version" "$commit"
+say "a. The space pins acme-eval $version by its public source URI, at its released commit. The production server requires an approval, which is missing."
+pin_uri acme-eval "$public_uri" "$version" "$commit"
 show_pin
 build=$(build_file restricted '{limit: 5}')
 # The approvals repo is reachable but holds no approval for this release, so
@@ -82,10 +93,12 @@ check "lineage says the release was verified" test "$(lineage_field_prod "$id" v
 check "lineage says the catalogue is public" test "$(lineage_field_prod "$id" access)" = public
 check "lineage names approval approved" test "$(lineage_field_prod "$id" approval)" = approved
 check "lineage names approver org-security" test "$(lineage_field_prod "$id" approver)" = org-security
-# The location should be the internal git mirror (file://), not the public URI.
+# The location is the internal git mirror the server's catalogue_mirrors map
+# the public source to (where bin/promote pushed the release), not the public
+# URI, which is never fetched.
 location=$(lineage_field_prod "$id" location)
 check "lineage shows the internal git mirror location" \
-  test "$location" = "git+file://$STATE_DIR/git/acme/eval-steps.git"
+  test "$location" = "$mirror_uri"
 
 say "d. Demonstrate PyPI cross-scheme fallback: pin the same release via its wheel on the internal PyPI."
 pypi_build=$(build_file restricted-pypi '{limit: 3}')

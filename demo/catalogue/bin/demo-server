@@ -65,17 +65,29 @@ DEPLOYMENT="$SERVER_DIR/deployment.yaml"
 # records approvals; the repository is public, so the server needs no credential
 # to read it), the development profile from the git+file bare mirror under
 # .state.
+#
+# The production profile also accepts acme/eval-steps pinned by its public
+# source URI (git+http, loopback only), the form scenario 06 pins: the mirrors
+# match such a pin by source, but the signers' and approvers' catalogues and the
+# record sources match the pin's uri exactly, so they list the public URI too.
+# The pin's own host is never fetched - a mirrored pin is served from its
+# catalogue_mirrors locations only - and it is loopback like the internal host
+# (both 127.0.0.1), so it stays in catalogue_allowed_hosts.
 write_deployment() {
   local out=${1:-$DEPLOYMENT}
   mkdir -p "$SERVER_DIR"
   local git="$STATE_DIR/git"
   local internal="${INTERNAL_GIT_URL#*://}"
+  local public_acme="git+http://${PUBLIC_GIT_URL#*://}/acme/eval-steps.git"
   local allowed_hosts="[localhost]"
   local approvals="git+file://$git/security/approvals.git"
   local mirrors=""
+  local public_scopes=""
+  local public_records=""
   if [[ "$SERVER_PROFILE" == "production" ]]; then
     allowed_hosts="[localhost, 127.0.0.1]"
     approvals="git+http://$internal/security/approvals.git"
+    public_scopes="      - $public_acme"
     mirrors=$(cat <<EOF
 catalogue_mirrors:
   - source: $PUBLIC_GIT_URL/acme/eval-steps
@@ -84,6 +96,17 @@ catalogue_mirrors:
   - source: $PUBLIC_GIT_URL/granite/core
     locations:
       - git+http://$internal/mirrors/granite-core.git
+EOF
+)
+    public_records=$(cat <<EOF
+  - uri: $public_acme
+    sources:
+      - kind: git
+        uri: git+file://$git/acme/eval-steps-releases.git
+    approval_sources:
+      - kind: git
+        uri: $approvals
+        path: approvals
 EOF
 )
   fi
@@ -99,6 +122,7 @@ catalogue_trusted_signers:
     public_key_file: $STATE_DIR/keys/acme-ci.pub
     catalogues:
       - git+file://$git/acme/eval-steps.git
+$public_scopes
       - git+file://$git/community/eval-steps.git
     sources:
       - $PUBLIC_GIT_URL/acme/eval-steps
@@ -107,6 +131,7 @@ catalogue_trusted_signers:
     public_key_file: $STATE_DIR/keys/org-security.pub
     catalogues:
       - git+file://$git/acme/eval-steps.git
+$public_scopes
       - git+file://$git/community/eval-steps.git
       - git+file://$git/granite/core.git
     sources:
@@ -122,6 +147,7 @@ catalogue_approvers:
     public_key_file: $STATE_DIR/keys/org-security.pub
     catalogues:
       - git+file://$git/acme/eval-steps.git
+$public_scopes
       - git+file://$git/community/eval-steps.git
       - git+file://$git/granite/core.git
     sources:
@@ -137,6 +163,7 @@ catalogue_record_sources:
       - kind: git
         uri: $approvals
         path: approvals
+$public_records
   - uri: git+file://$git/granite/core.git
     sources:
       - kind: git
