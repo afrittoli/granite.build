@@ -33,13 +33,14 @@ def _keypair(tmp_path: Path, name: str = "key") -> tuple[Path, Path]:
     return private_path, public_path
 
 
-def _record_json() -> bytes:
-    """Return a small valid canonical release record."""
+def _record_json(source: str = "https://git.example.com/acme/eval-steps") -> bytes:
+    """Return a small valid canonical release record (v2 unless no source)."""
     return ReleaseRecord(
         catalogue="acme-eval",
         version="1.2.0",
         commit=_COMMIT,
         steps=(),
+        source=source,
     ).to_canonical_json()
 
 
@@ -175,3 +176,26 @@ def test_verify_release_parses_after_verifying(tmp_path: Path) -> None:
     invalid = b"this is not a release record"
     with pytest.raises(ReleaseError):
         verify_release(invalid, sign_blob(invalid, private_path.read_bytes()), signers)
+
+
+def test_signature_covers_the_source(tmp_path: Path) -> None:
+    """A signed record whose source is changed no longer verifies."""
+    private_path, public_path = _keypair(tmp_path)
+    signers = [TrustedSigner("ci", public_path.read_bytes())]
+    signed = _record_json("https://git.example.com/acme/eval-steps")
+    signature = sign_blob(signed, private_path.read_bytes())
+    moved = _record_json("https://git.example.com/community/eval-steps")
+
+    assert verify_release(signed, signature, signers) == "ci"
+    with pytest.raises(SignatureError):
+        verify_release(moved, signature, signers)
+
+
+def test_verify_release_accepts_a_signed_v1_record(tmp_path: Path) -> None:
+    """Signing does not look at the schema; the server's policy refuses v1."""
+    private_path, public_path = _keypair(tmp_path)
+    signers = [TrustedSigner("ci", public_path.read_bytes())]
+    v1 = _record_json(source="")
+    assert b"gb-release-record/v1" in v1
+
+    assert verify_release(v1, sign_blob(v1, private_path.read_bytes()), signers) == "ci"

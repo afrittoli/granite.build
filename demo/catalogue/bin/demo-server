@@ -46,9 +46,11 @@ DEPLOYMENT="$SERVER_DIR/deployment.yaml"
 
 # write_deployment -- the server's catalogue settings.  Paths are written at
 # run time under .state, never committed.
-# The community entry is a copy of acme's steps. The server expects its
+# Each signer is trusted only for releases whose signed source is one of its
+# sources (the repos on the public demo git host that release-job releases
+# from).  The community entry is a copy of acme's steps. The server expects its
 # releases to be signed by acme-ci; scenario 5 signs one with the mallory key,
-# which no signer entry trusts.
+# which no signer entry trusts for that source.
 write_deployment() {
   local out=${1:-$DEPLOYMENT}
   mkdir -p "$SERVER_DIR"
@@ -65,9 +67,13 @@ catalogue_trusted_signers:
     catalogues:
       - git+file://$git/acme/eval-steps.git
       - git+file://$git/community/eval-steps.git
+    sources:
+      - $PUBLIC_GIT_URL/acme/eval-steps
+      - $PUBLIC_GIT_URL/community/eval-steps
   - name: granite-ci
     public_key_file: $STATE_DIR/keys/granite-ci.pub
     catalogues: [git+file://$git/granite/core.git]
+    sources: [$PUBLIC_GIT_URL/granite/core]
 catalogue_record_sources:
   - uri: git+file://$git/acme/eval-steps.git
     sources:

@@ -38,11 +38,11 @@ Nothing deployment-specific is built into the code: a shared server sets its own
 | `catalogues_enabled` | `GBSERVER_CATALOGUES_ENABLED` | `false` | Resolve the `catalogues:` list of a space.yaml; when false it is ignored with a warning. |
 | `catalogue_store_dir` | `GBSERVER_CATALOGUE_STORE_DIR` | `$GBSERVER_DATA_DIR/catalogues` (`~/.gbserver/catalogues`) | Where fetched catalogue commits are kept. |
 | `catalogue_allowed_hosts` | `GBSERVER_CATALOGUE_ALLOWED_HOSTS` | none | Hosts catalogues and their record sources may come from (JSON list or comma-separated); `git+file` counts as `localhost`. |
-| `catalogue_trusted_signers` | (YAML only) | none | List of `{name, public_key_file, catalogues}`: signers whose release signatures are trusted. `catalogues` lists the catalogue URIs the signer may sign; empty means any. |
+| `catalogue_trusted_signers` | (YAML only) | none | List of `{name, public_key_file, catalogues, sources}`: signers whose release signatures are trusted. `catalogues` lists the catalogue URIs the signer may sign; `sources` lists the git repos it may sign releases of, matched against the release record's signed `source`. Empty means any; a signer with neither is logged as a warning at startup. See below. |
 | `catalogue_record_sources` | (YAML only) | none | List of `{uri, sources}`: where the release record of the catalogue at `uri` is read from. See below. |
 | `catalogue_policy` | `GBSERVER_CATALOGUE_POLICY` | `fail` | `fail`; `warn` to log and record a verification failure in lineage and continue; `off` to fetch the pinned commit and verify nothing. |
 | `catalogue_require_approval` | `GBSERVER_CATALOGUE_REQUIRE_APPROVAL` | `false` | Serve a released catalogue only with a verified approval of its release. Needs `catalogue_approvers` and a policy other than `off`; `file://` catalogues are refused. See below. |
-| `catalogue_approvers` | (YAML only) | none | List of `{name, public_key_file, catalogues}`: approvers whose approval signatures are trusted, the same shape as `catalogue_trusted_signers`. |
+| `catalogue_approvers` | (YAML only) | none | List of `{name, public_key_file, catalogues, sources}`: approvers whose approval signatures are trusted, the same shape as `catalogue_trusted_signers`. |
 | `development_server` | `GBSERVER_DEVELOPMENT_SERVER` | `false` | Accept unsigned `file://` catalogues, branch pins and `--with-step` overrides. See [Development catalogue pins](#development-catalogue-pins). |
 | `build_update` / `build_events` | `GBSERVER_BUILD_UPDATE` / `GBSERVER_BUILD_EVENTS` | `true` / `true` | Capabilities advertised to clients. |
 | `public_space_lh_subnamespace` | (YAML only) | `public` | Lakehouse namespace of the public space (removed with Lakehouse). |
@@ -68,12 +68,27 @@ as OCI 1.1 referrers. Registries without the referrers API are read through the 
 The publishing commands refuse public services (pypi.org, files.pythonhosted.org, docker.io,
 ghcr.io, quay.io, gcr.io, public.ecr.aws, mcr.microsoft.com and their subdomains).
 
+A release record (`gb-release-record/v2`) names its `source`: the git repo the release was cut
+from, given to `gb catalogue release ... --source GIT_URI` and stored in canonical form
+(`https://host/owner/repo` for a remote repo, `file:///abs/path` without `.git` for a local one; a
+leading `git+`, `.git`, user information, port and `@ref` are dropped). The signature covers it, so
+the source cannot be changed after signing. A signer with a `sources` list verifies only records
+whose source is one of them (each compared after canonicalising, so
+`git+ssh://git@github.com/acme/eval-steps.git` matches `https://github.com/acme/eval-steps`); with
+no eligible signer the catalogue fails with `no trusted signer for source <source>`. This applies to
+every channel: git record sources, wheels and OCI artifacts. An approver's `sources` list limits
+the releases it may approve in the same way (`no trusted approver for source <source>`). A record
+without a source (`gb-release-record/v1`, cut before `--source` existed) fails under `fail` and is
+served with the error in lineage's `verification_errors` under `warn`; re-release it with
+`--source`. Changing a signer's or approver's `sources` verifies again.
+
 ```yaml
 catalogue_allowed_hosts: [github.com, registry.example.com]
 catalogue_trusted_signers:
   - name: acme-ci
     public_key_file: /etc/gbserver/keys/acme-ci.pub
     catalogues: [git+https://github.com/acme/eval-steps]
+    sources: [https://github.com/acme/eval-steps]
 catalogue_record_sources:
   - uri: git+https://github.com/acme/eval-steps
     sources:

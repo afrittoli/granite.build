@@ -55,6 +55,17 @@ class CatalogueSignerConfig(BaseModel):
     """Catalogue identity URIs this signer may sign (a pin's ``uri`` without a
     PyPI ``==version`` or an OCI ``@digest``); empty means any catalogue."""
 
+    sources: List[str] = []
+    """Git URIs of the repos this signer may sign releases of, compared with a
+    release record's signed ``source`` after canonicalising both (so
+    ``git+https://host/o/r.git`` and ``https://host/o/r`` match); empty means
+    any source."""
+
+    @property
+    def unscoped(self) -> bool:
+        """Whether the signer may sign any catalogue from any source."""
+        return not self.sources and not self.catalogues
+
 
 class OciRecordSource(BaseModel):
     """Release records published as OCI artifacts, tagged with the version."""
@@ -233,7 +244,10 @@ class GBServerDeploymentSettings(BaseModel):
 
     catalogue_trusted_signers: List[CatalogueSignerConfig] = []
     """Signers whose release signatures verify (YAML only).  A signer with a
-    non-empty ``catalogues`` list is used only for pins whose identity URI is in it."""
+    non-empty ``catalogues`` list is used only for pins whose identity URI is in
+    it; one with a non-empty ``sources`` list only for release records whose
+    signed ``source`` is in it.  A record without a source (schema v1) is
+    refused under ``fail``."""
 
     catalogue_record_sources: List[CatalogueRecordSourcesConfig] = []
     """Where each catalogue's release records are published (YAML only),
@@ -251,7 +265,8 @@ class GBServerDeploymentSettings(BaseModel):
 
     catalogue_approvers: List[CatalogueSignerConfig] = []
     """Approvers whose approval signatures verify (YAML only), the shape of
-    ``catalogue_trusted_signers``; ``catalogues`` limits one to those URIs."""
+    ``catalogue_trusted_signers``; ``catalogues`` limits one to those URIs,
+    ``sources`` to releases whose signed ``source`` is one of those repos."""
 
     development_server: bool = False
     """A development server accepts ``file://`` catalogues (unsigned, read live),
@@ -513,6 +528,22 @@ def defaulted_shared_settings(settings: GBServerDeploymentSettings) -> Dict[str,
         for f in EXPECTED_WHEN_SHARED
         if f not in settings.model_fields_set
     }
+
+
+def unscoped_signers(settings: GBServerDeploymentSettings) -> List[str]:
+    """Names of signers and approvers with neither ``sources`` nor ``catalogues``.
+
+    Such a signer's key is trusted for any catalogue from any source.
+    """
+    return [
+        f"{role} {cfg.name}"
+        for role, configs in (
+            ("signer", settings.catalogue_trusted_signers),
+            ("approver", settings.catalogue_approvers),
+        )
+        for cfg in configs
+        if cfg.unscoped
+    ]
 
 
 def missing_shared_settings(settings: GBServerDeploymentSettings) -> List[str]:

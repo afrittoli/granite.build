@@ -48,8 +48,9 @@ check "the shared module changed" grep -q '^REPORT_FORMAT = 2$' "$tree/shared/ac
 
 say "A dry-run release of the changed tree, signed with a throwaway key, lists the new content hashes."
 gb catalogue keygen --private "$dry/throwaway.key" --public "$dry/throwaway.pub" >/dev/null 2>&1
-show "gb catalogue release tree --commit 0000... --key throwaway.key --out out"
+show "gb catalogue release tree --commit 0000... --source $PUBLIC_GIT_URL/$ORG/$REPO --key throwaway.key --out out"
 gb catalogue release "$tree" --commit "$(printf '0%.0s' {1..40})" \
+  --source "$PUBLIC_GIT_URL/$ORG/$REPO" \
   --key "$dry/throwaway.key" --out "$dry/out" >/dev/null 2>&1 \
   || fail "the dry-run release failed"
 record=$(ls "$dry/out/"*.json)
