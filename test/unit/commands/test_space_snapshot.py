@@ -658,6 +658,7 @@ def _catalogue_space(root: Path, released, broken: bool = False) -> Path:
                 f"    uri: {entry['uri']}\n"
                 f"    version: {entry['version']}\n"
                 f"    commit: {entry['commit']}\n"
+                f"    catalogue: {entry['catalogue']}\n"
             )
         },
         "git@github.example.com:org/gbspace-x.git",

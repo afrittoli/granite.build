@@ -412,7 +412,11 @@ class CataloguePool:
         The trees are not fetched.  This is what a space load and a space
         save run, so a broken pin (an untrusted signature, a missing
         approval, a record naming another commit) refuses the space before
-        any build uses it.  All failures are reported together.
+        any build uses it.  Each entry's key is settled here too: an entry
+        with neither ``name`` nor ``catalogue`` takes it from its record
+        (or, for a live tree, its ``catalogue.yaml``), so a reserved or
+        duplicate key is refused before any build uses it.  All failures
+        are reported together.
 
         Raises:
             CatalogueError: Listing every pin that could not be read.
@@ -420,7 +424,23 @@ class CataloguePool:
         failures: List[str] = []
         seen: Dict[str, CatalogueEntry] = {}
         for entry in self.entries:
-            key = catalogue_key(entry)
+            try:
+                rec = self._record(entry)
+            except CatalogueError as exc:
+                failures.append(str(exc))
+                # No record to take a key from; the entry's own key, if any,
+                # is still checked.  The failed record already refuses the
+                # space, so a keyless entry needs no key here.
+                key = entry.name or entry.catalogue
+            else:
+                key = (
+                    entry.name
+                    or entry.catalogue
+                    or (rec.record.catalogue if rec.record is not None else "")
+                    or (_tree_catalogue_name(rec.root) if rec.root else "")
+                )
+            if not key:
+                continue
             if key == RESERVED_CATALOGUE_NAME:
                 failures.append(f"catalogue name {key!r} is reserved")
             if key in seen:

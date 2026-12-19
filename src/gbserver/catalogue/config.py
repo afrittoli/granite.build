@@ -406,12 +406,14 @@ def check_record_identity(entry: CatalogueEntry, record: Any) -> None:
     """Check that a verified release ``record`` is a release of ``entry``.
 
     The record's ``catalogue`` name must equal the entry's ``catalogue`` when
-    explicitly given.  When the entry only provides a local ``name`` (an
-    alias), the record's catalogue name is not constrained here; the alias is
-    resolved later during namespace mapping.  The record's ``source``, when
-    the entry pins one, must equal it (a record with no ``source``, schema v1,
-    matches no entry that pins one); an entry keyed by its source URI
-    (``name`` a URI, no ``catalogue``) is checked the same way, against its key.
+    explicitly given, and, when the entry only provides a local ``name``, that
+    ``name``: a local key that differs from the record's catalogue name must
+    alias it explicitly, with ``catalogue: <record name>``.  An entry keyed by
+    its source URI (``name`` a URI, no ``catalogue``) is not checked against
+    the catalogue name.  The record's ``source``, when the entry pins one,
+    must equal it (a record with no ``source``, schema v1, matches no entry
+    that pins one); a source-keyed entry is checked the same way, against
+    its key.
 
     Called where the record has been verified, on every channel, whatever
     local key the entry is filed under; an entry with neither ``catalogue``
@@ -423,9 +425,9 @@ def check_record_identity(entry: CatalogueEntry, record: Any) -> None:
             ``catalogue`` name and, from schema v2, a ``source``).
 
     Raises:
-        CatalogueError: When the record names another catalogue (if the entry
-            explicitly pins one) or source; the message says how to alias the
-            catalogue when the entry is keyed by a local name.
+        CatalogueError: When the record names another catalogue or source
+            than the entry pins; the message says how to alias the catalogue
+            when the entry is keyed by a local name.
     """
     catalogue = getattr(record, "catalogue", "")
     alias_source = not entry.catalogue and _is_uri(entry.name)
@@ -439,9 +441,17 @@ def check_record_identity(entry: CatalogueEntry, record: Any) -> None:
             entry.version,
             entry.commit,
         )
-    # Only check the catalogue name when the entry explicitly provides one.
-    # A local ``name`` without ``catalogue`` is an alias and may differ from
-    # the record's catalogue name; the mapping rules handle resolution.
+    if not entry.catalogue and entry.name and not alias_source:
+        # A local name without ``catalogue`` must be the record's catalogue
+        # name; an alias names the record's catalogue explicitly.
+        if catalogue != entry.name:
+            raise CatalogueError(
+                name,
+                f"record names catalogue {catalogue}, not {entry.name}; "
+                f"to alias it, add catalogue: {catalogue}",
+                entry.version,
+                entry.commit,
+            )
     if entry.catalogue and catalogue != entry.catalogue:
         reason = f"record names catalogue {catalogue}, not {entry.catalogue}"
         if entry.name and not alias_source:
