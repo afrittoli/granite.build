@@ -138,10 +138,12 @@ class CatalogueEntry(BaseModel):
         ``@<digest>``; any other URI unchanged.  Signers, approvers and record
         sources are configured for this URI.
         """
-        if self.scheme == "pypi":
-            return self.uri.split("==", 1)[0]
-        if self.scheme == "oci":
-            return self.uri.split("@", 1)[0]
+        if self.scheme in ("pypi", "oci"):
+            try:
+                return parse_bundle_uri(self.uri).identity
+            except ValueError:
+                # Refused when the pin is checked; matches nothing configured.
+                return self.uri
         return self.uri
 
     @property
@@ -178,6 +180,8 @@ class BundlePin:
         name: The distribution name (PyPI) or the repository path (OCI).
         version: The version a PyPI URI names ("" for OCI).
         digest: The digest an OCI URI names ("" for PyPI).
+        identity: The identity uri, rebuilt from the parsed parts, so it
+            names what is fetched.
     """
 
     channel: str
@@ -186,6 +190,7 @@ class BundlePin:
     name: str
     version: str = ""
     digest: str = ""
+    identity: str = ""
 
 
 def parse_bundle_uri(uri: str) -> BundlePin:
@@ -223,10 +228,21 @@ def parse_bundle_uri(uri: str) -> BundlePin:
     if port is not None:
         netloc += f":{port}"
     path = parts.path
+    if "%" in path:
+        raise ValueError("a catalogue uri path must not be percent-encoded")
+    segments = path.split("/")[1:]
+    if any(segment in ("", ".", "..") for segment in segments):
+        raise ValueError(
+            "a catalogue uri path must not hold empty, '.' or '..' segments"
+        )
     if channel == "pypi":
         if parts.scheme.lower() == "pypi+http" and host not in _LOCAL_HTTP_HOSTS:
             raise ValueError("pypi+http is allowed only for localhost and 127.0.0.1")
         directory, _, last = path.rstrip("/").rpartition("/")
+        if "=" in directory:
+            raise ValueError(
+                "a pypi catalogue uri must hold '==' only before the version"
+            )
         package, sep, version = last.partition("==")
         if not sep:
             raise ValueError("a pypi catalogue uri must end in <package>==<version>")
@@ -241,6 +257,7 @@ def parse_bundle_uri(uri: str) -> BundlePin:
             base_url=f"{http}://{netloc}{directory}",
             name=package,
             version=version,
+            identity=f"pypi+{http}://{netloc}{directory}/{package}",
         )
     repository, sep, digest = path.lstrip("/").rpartition("@")
     if not sep or not digest.startswith("sha256:"):
@@ -262,6 +279,7 @@ def parse_bundle_uri(uri: str) -> BundlePin:
         base_url=f"{http}://{netloc}",
         name=repository,
         digest=digest,
+        identity=f"oci://{netloc}/{repository}",
     )
 
 

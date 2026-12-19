@@ -158,3 +158,33 @@ def test_approval_source_union():
         CatalogueRecordSourcesConfig.model_validate(
             {"uri": "x", "approval_sources": [{"kind": "s3", "uri": "s3://x"}]}
         )
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "pypi+https://idx.example/simple/gb-catalogue-core==1.0.0/../gb-catalogue-acme==1.0.0",
+        "pypi+https://idx.example/simple/./gb-catalogue-acme==1.0.0",
+        "pypi+https://idx.example/simple//gb-catalogue-acme==1.0.0",
+        "pypi+https://idx.example/simple%2f..%2fother/gb-catalogue-acme==1.0.0",
+        "pypi+https://idx.example/x==1/gb-catalogue-acme==1.0.0",
+        f"oci://registry.example.com/acme/../other/eval-steps@{DIGEST}",
+        f"oci://registry.example.com/acme/%2e%2e/eval-steps@{DIGEST}",
+    ],
+)
+def test_dot_segments_encodings_and_stray_equals_are_refused(uri):
+    with pytest.raises(ValueError):
+        parse_bundle_uri(uri)
+
+
+def test_identity_uri_is_rebuilt_from_the_parsed_parts():
+    entry = _parse(
+        uri="pypi+https://PyPI.Example.com:443/simple/gb-catalogue-acme==1.2.0",
+        digest=DIGEST,
+    )
+    assert entry.identity_uri == (
+        "pypi+https://pypi.example.com:443/simple/gb-catalogue-acme"
+    )
+    assert _parse(uri=OCI).identity_uri == (
+        "oci://registry.example.com:5000/acme/eval-steps"
+    )

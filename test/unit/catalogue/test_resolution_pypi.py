@@ -354,3 +354,54 @@ def test_recipe_pins_another_version_of_the_space_package(tmp_path, wheels):
     assert lineage["pinned_by"] == "recipe"
     assert lineage["version"] == "1.0.0" and lineage["digest"] == digest1
     assert lineage["uri"] == recipe_pin["uri"]
+
+
+def test_recipe_pin_with_a_wrong_digest_is_not_served_from_the_pool(tmp_path, wheels):
+    from gbserver.catalogue.recipe import parse_recipe
+
+    first = release_catalogue(tmp_path, key_stem="acme-ci")
+    second = release_catalogue(
+        tmp_path, version="1.1.0", key=(first.private_key, first.public_key)
+    )
+    _w1, digest1 = publish_release_pypi(first, wheels)
+    _w2, digest2 = publish_release_pypi(second, wheels)
+    with PyPIServer(wheels) as index:
+        space_entry = CatalogueEntry(
+            **pypi_entry(second, "acme", index.simple_url, digest2)
+        )
+        good = pypi_entry(first, "acme", index.simple_url, digest1)
+        bad = {**good, "digest": "sha256:" + "0" * 64}
+
+        def recipe(name, pin):
+            return parse_recipe(
+                {
+                    "name": name,
+                    "catalogues": [{**pin, "steps": ["eval/toy-accuracy@1"]}],
+                }
+            )
+
+        base = CataloguePool(
+            [space_entry], CatalogueResolver(_settings(tmp_path, first))
+        )
+        assert base.with_recipe(recipe("a", good)).lookup("eval/toy-accuracy")
+        with pytest.raises(CatalogueError, match="pinned sha256"):
+            base.with_recipe(recipe("b", bad)).lookup("eval/toy-accuracy")
+
+
+def test_recipe_dot_segments_cannot_name_another_package(tmp_path, wheels):
+    from gbserver.catalogue.recipe import parse_recipe
+
+    acme = release_catalogue(tmp_path, key_stem="acme-ci")
+    with PyPIServer(wheels) as index:
+        pin = pypi_entry(acme, "core", index.simple_url, "sha256:" + "1" * 64)
+        base = index.simple_url.rstrip("/")
+        pin["uri"] = (
+            f"pypi+{base}/gb-catalogue-core==1.0.0/../gb-catalogue-acme-eval==1.0.0"
+        )
+        with pytest.raises(CatalogueError, match="'..' segments"):
+            parse_recipe(
+                {
+                    "name": "r",
+                    "catalogues": [{**pin, "steps": ["eval/toy-accuracy@1"]}],
+                }
+            )

@@ -158,7 +158,7 @@ class CataloguePool:
         # recipe pins by the release they open.
         self._opened: Dict[str, OpenCatalogue] = {}
         self._opened_overrides: Dict[CatalogueEntry, OpenCatalogue] = {}
-        self._opened_recipe: Dict[Tuple[str, str, str], OpenCatalogue] = {}
+        self._opened_recipe: Dict[CatalogueEntry, OpenCatalogue] = {}
         # The recipe steps a lookup served, and those whose release differs
         # from the space's and were already reported.
         self._recipe_used: Set[str] = set()
@@ -376,11 +376,11 @@ class CataloguePool:
         entry = space_entry.model_copy(update=update)
         if entry == space_entry:
             return self._open(space_entry), space_entry
-        key = (entry.uri, entry.version, entry.commit)
-        cached = self._opened_recipe.get(key)
+        # Keyed on the whole entry: a PyPI pin's digest names the wheel.
+        cached = self._opened_recipe.get(entry)
         if cached is None:
             cached = self.resolver.open(entry)
-            self._opened_recipe[key] = cached
+            self._opened_recipe[entry] = cached
         return cached, space_entry
 
     def _missing_step(

@@ -455,3 +455,32 @@ def test_recipe_pins_another_digest_of_the_space_uri(tmp_path, registry):
     assert lineage["pinned_by"] == "recipe"
     assert lineage["version"] == "1.0.0" and lineage["digest"] == digest1
     assert lineage["space_version"] == "1.1.0"
+
+
+def test_wrong_commit_is_refused_after_a_cached_pass(tmp_path, released, registry):
+    digest = publish_release_oci(released, REGISTRY, REPOSITORY, tmp_path)
+    resolver = CatalogueResolver(_settings(tmp_path, released))
+    good = _entry(released, digest)
+    assert resolver.open(good).verification == "verified"
+    bad = good.model_copy(update={"commit": "f" * 40})
+    with pytest.raises(CatalogueError, match=f"not {'f' * 40}"):
+        resolver.open(bad)
+    # The good pin is still served from its own cached result.
+    assert resolver.open(good).verification == "verified"
+
+
+def test_private_pin_secret_is_not_sent_to_another_realm_host(
+    tmp_path, released, monkeypatch
+):
+    registry = FakeRegistry(REGISTRY, auth="bearer", username="ci", password="s3cret")
+    serve(monkeypatch, registry)
+    digest = publish_release_oci(released, REGISTRY, REPOSITORY, tmp_path, access=PUSH)
+    registry.log.clear()
+    entry = _entry(released, digest, credential="ACME_OCI")
+    with pytest.raises(CatalogueError, match="token realm host auth.example"):
+        CatalogueResolver(
+            _settings(tmp_path, released),
+            secrets={"ACME_OCI": "ci:s3cret"},
+            space_name="team",
+        ).open(entry)
+    assert not registry.requests_to("https://auth.example")

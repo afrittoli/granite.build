@@ -956,9 +956,12 @@ class CatalogueResolver:
         """
         allowed = frozenset(h.lower() for h in self.settings.catalogue_allowed_hosts)
         value = ""
+        realm_hosts = None
         if entry is not None and entry.is_private:
             token = self._credential(entry)
             value = token.token if token else ""
+            # The space's secret never leaves the pin's own service.
+            realm_hosts = frozenset({host.lower()})
         else:
             slug = host_slug(host)
             if slug:
@@ -968,9 +971,12 @@ class CatalogueResolver:
         username, sep, password = value.partition(":")
         if sep and username:
             return HttpAccess(
-                username=username, password=password, allowed_hosts=allowed
+                username=username,
+                password=password,
+                allowed_hosts=allowed,
+                realm_hosts=realm_hosts,
             )
-        return HttpAccess(bearer=value, allowed_hosts=allowed)
+        return HttpAccess(bearer=value, allowed_hosts=allowed, realm_hosts=realm_hosts)
 
     def _open_bundle(self, entry: CatalogueEntry) -> OpenCatalogue:
         """Open a ``pypi+https``/``pypi+http`` or ``oci`` pin.
@@ -1050,11 +1056,16 @@ class CatalogueResolver:
             approvals_fingerprint = _approvals_fingerprint(
                 require_approval, approvers, approval_sources
             )
+            # The result is kept per (version, commit) and re-checked against
+            # the pin on every hit: the digest alone does not pin them.
+            result_key = f"{entry.version}-{entry.commit}"
             result = (
-                store.read_result(uri, key, entry.version, scope)
+                store.read_result(uri, key, result_key, scope)
                 if stored is not None
                 else None
             )
+            if result is not None and not _result_matches(result, entry):
+                result = None
             keep = False
             if (
                 result is None
@@ -1112,7 +1123,7 @@ class CatalogueResolver:
                 raise fail(f"no usable release record: {exc}") from exc
             root = install()
             if keep:
-                store.write_result(uri, key, entry.version, result, scope)
+                store.write_result(uri, key, result_key, result, scope)
             return OpenCatalogue(
                 entry,
                 root,
@@ -1357,6 +1368,15 @@ class CatalogueResolver:
             ):
                 return True
         return False
+
+
+def _result_matches(result: dict, entry: CatalogueEntry) -> bool:
+    """Whether a cached result's record names the pin's version and commit."""
+    try:
+        record = ReleaseRecord.from_json(str(result["record"]).encode("utf-8"))
+    except (KeyError, ReleaseError):
+        return False
+    return record.version == entry.version and record.commit == entry.commit
 
 
 def _normalise_package(name: str) -> str:
