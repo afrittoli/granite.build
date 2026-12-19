@@ -188,6 +188,58 @@ class OpenCatalogue:
 
 
 @dataclass(frozen=True)
+class CatalogueRecord:
+    """The record phase's result: a catalogue's verified release metadata.
+
+    The record phase fetches and verifies what the pin says about the release
+    (record source, signature, version, commit, approval); it does not fetch
+    the catalogue tree, except for a live ``file://`` catalogue, a development
+    pin and policy ``off``, where the tree is the record.
+
+    Attributes:
+        entry: The pin it was opened from.
+        record: The release record, or None: a live catalogue has none, and
+            under ``warn`` a release that did not verify one has none (the
+            tree phase then builds it from the tree).
+        signer: As :attr:`OpenCatalogue.signer`.
+        errors: Verification failures (non-empty only under ``warn``).
+        verification: ``verified``, ``failed`` (under ``warn``) or ``off``.
+        record_source: A short description of the record source used.
+        approval: As :attr:`OpenCatalogue.approval`.
+        approver: As :attr:`OpenCatalogue.approver`.
+        approval_source: As :attr:`OpenCatalogue.approval_source`.
+        commit: The commit the tree phase serves: the pin's commit, or the
+            branch head resolved for a development pin.
+        key: The tree's key in the store (a git commit, or a bundle's
+            ``sha256-<hex>``).
+        cache_uri: The uri the record and tree results are cached under.
+        source: The release record's signed source, when it has one (``""``
+            for a v1 record).
+        root: The tree, when the record phase had to read it (live, policy
+            ``off``, development pins, and installed bundles); None when the
+            tree phase fetches it.
+        check_tree: Whether the tree phase must verify the tree against
+            ``record``.
+    """
+
+    entry: CatalogueEntry
+    record: Optional[ReleaseRecord]
+    signer: str
+    errors: Tuple[str, ...] = field(default=())
+    verification: str = field(default="")
+    record_source: str = field(default="")
+    approval: str = field(default="")
+    approver: str = field(default="")
+    approval_source: str = field(default="")
+    commit: str = field(default="")
+    key: str = field(default="")
+    cache_uri: str = field(default="")
+    source: str = field(default="")
+    root: Optional[Path] = field(default=None)
+    check_tree: bool = field(default=False)
+
+
+@dataclass(frozen=True)
 class _ScopedSigner(TrustedSigner):
     """A trusted signer or approver and the release sources it may sign.
 
@@ -416,7 +468,11 @@ class CatalogueResolver:
         return GitToken(label=f"secret:{entry.credential}", token=value)
 
     def open(self, entry: CatalogueEntry, override: bool = False) -> OpenCatalogue:
-        """Open a pinned catalogue.
+        """Open a pinned catalogue: read its record, then fetch its tree.
+
+        Equivalent to :meth:`open_tree` of :meth:`open_record`.  Prefer the
+        two phases separately when the tree is not needed (space load, or a
+        build that does not use this catalogue).
 
         Args:
             entry: The pin.
@@ -431,11 +487,37 @@ class CatalogueResolver:
             CatalogueError: If it is refused, cannot be fetched, or does not
                 verify under policy ``fail``.
         """
+        return self.open_tree(
+            self.open_record(entry, override=override), override=override
+        )
+
+    def open_record(
+        self, entry: CatalogueEntry, override: bool = False
+    ) -> CatalogueRecord:
+        """Read and verify a pin's release record; fetch no tree unless needed.
+
+        A release pin is verified from its configured record sources, without
+        fetching the catalogue tree.  A live ``file://`` catalogue, a
+        development pin (a branch or a bare commit) and policy ``off`` need the
+        tree itself, and fetch it here.
+
+        Args:
+            entry: The pin.
+            override: Whether the entry is a build's ``--with-step`` override
+                (fetched anonymously).
+
+        Returns:
+            The record phase's result.
+
+        Raises:
+            CatalogueError: If it is refused, cannot be fetched, or does not
+                verify under policy ``fail``.
+        """
         scheme = entry.uri.split(":", 1)[0]
         if entry.is_file:
-            return self._open_file(entry)
+            return self._record_file(entry)
         if entry.scheme in ("pypi", "oci"):
-            return self._open_bundle(entry)
+            return self._record_bundle(entry)
         if scheme not in _GIT_SCHEMES:
             raise CatalogueError(
                 entry.name,
@@ -444,12 +526,130 @@ class CatalogueResolver:
                 entry.commit,
             )
         if entry.is_development_pin or override:
-            return self._open_development_pin(entry, override)
-        return self._open_git(entry)
+            return self._record_development_pin(entry, override)
+        return self._record_git(entry)
 
-    def _open_development_pin(
-        self, entry: CatalogueEntry, override: bool = False
+    def open_tree(
+        self, rec: CatalogueRecord, override: bool = False
     ) -> OpenCatalogue:
+        """Fetch a catalogue's tree and verify it against its record.
+
+        The tree is fetched at the commit the record phase settled on (a git
+        release pin, or a branch head).  Its content is checked against the
+        record at most once per tree: a passing check is cached in the store,
+        keyed by the record it was checked against.  A missing or damaged
+        tree raises :class:`CatalogueError` here, so only a build that
+        resolves a step from the catalogue is affected.
+
+        Args:
+            rec: The record phase's result.
+            override: Whether the entry is a ``--with-step`` override (the
+                record phase already fetched a development override).
+
+        Returns:
+            The catalogue, ready to serve.
+
+        Raises:
+            CatalogueError: If the tree cannot be fetched or does not match
+                the record (the latter only outside policy ``warn``).
+        """
+        entry = rec.entry
+        if entry.is_file:
+            return OpenCatalogue(entry, rec.root, None, UNRELEASED)
+        record = rec.record
+        errors = list(rec.errors)
+        root = rec.root
+        if root is None:
+            store = self.store()
+            scope = self._scope(entry)
+            credential = self._credential(entry)
+            try:
+                store.fetch(entry.uri, rec.commit, scope, credential)
+            except FetchError as exc:
+                raise CatalogueError(
+                    entry.name,
+                    f"cannot fetch: {exc}",
+                    entry.version,
+                    entry.commit,
+                ) from exc
+            root = store.tree_dir(entry.uri, rec.commit, scope)
+        record_errors = rec.verification == FAILED
+        tree_errors: List[str] = []
+        if rec.check_tree and record is not None:
+            tree_errors = self._verify_tree_cached(entry, rec, root, record)
+            if tree_errors and self.settings.catalogue_policy != "warn":
+                raise CatalogueError(
+                    entry.name,
+                    "; ".join(tree_errors),
+                    entry.version,
+                    entry.commit,
+                )
+            for error in tree_errors:
+                logger.warning(
+                    "catalogue %s %s@%s tree fails verification, continuing "
+                    "under policy warn: %s",
+                    entry.name,
+                    entry.version,
+                    rec.commit,
+                    error,
+                )
+        errors.extend(tree_errors)
+        if record is None:
+            # Only reachable under policy warn: serve what the tree says.
+            try:
+                record = build_release_record(root, rec.commit)
+            except ReleaseError as exc:
+                errors.append(f"cannot read the catalogue tree: {exc}")
+        signer = rec.signer
+        verification = rec.verification
+        if record_errors or tree_errors:
+            signer = UNVERIFIED
+            verification = FAILED
+        commit = rec.commit if entry.is_development_pin else ""
+        return OpenCatalogue(
+            entry,
+            root,
+            record,
+            signer,
+            tuple(errors),
+            verification=verification,
+            record_source=rec.record_source,
+            approval=rec.approval,
+            approver=rec.approver,
+            approval_source=rec.approval_source,
+            commit=commit,
+        )
+
+    def _verify_tree_cached(
+        self,
+        entry: CatalogueEntry,
+        rec: CatalogueRecord,
+        root: Path,
+        record: ReleaseRecord,
+    ) -> List[str]:
+        """Verify a tree against ``record``, unless a matching check is cached.
+
+        Returns:
+            The verification errors (empty when the tree matches).
+        """
+        store = self.store()
+        scope = self._scope(entry)
+        digest = hashlib.sha256(record.to_canonical_json()).hexdigest()
+        cached = store.read_tree(rec.cache_uri, rec.key, entry.version, scope)
+        if cached is not None and cached.get("record_sha256") == digest:
+            return []
+        try:
+            verify_tree(root, record)
+        except ReleaseError as exc:
+            return [str(exc)]
+        store.write_tree(
+            rec.cache_uri, rec.key, entry.version, {"record_sha256": digest}, scope
+        )
+        return []
+
+    def _record_development_pin(
+        self, entry: CatalogueEntry, override: bool = False
+    ) -> CatalogueRecord:
         """Open a branch pin, or a commit pinned without a version.
 
         The host allowlist, the credential and the store scope apply as for a
@@ -508,9 +708,17 @@ class CatalogueResolver:
             record = build_release_record(root, commit)
         except ReleaseError as exc:
             raise fail(f"cannot read the catalogue tree: {exc}", commit) from exc
-        return OpenCatalogue(entry, root, record, UNRELEASED, commit=commit)
+        return CatalogueRecord(
+            entry,
+            record,
+            UNRELEASED,
+            commit=commit,
+            key=commit,
+            cache_uri=entry.uri,
+            root=root,
+        )
 
-    def _open_file(self, entry: CatalogueEntry) -> OpenCatalogue:
+    def _record_file(self, entry: CatalogueEntry) -> CatalogueRecord:
         if self.settings.catalogue_require_approval:
             raise CatalogueError(
                 entry.name,
@@ -533,9 +741,9 @@ class CatalogueResolver:
             raise CatalogueError(
                 entry.name, f"no catalogue.yaml at {root}", entry.version, entry.commit
             )
-        return OpenCatalogue(entry, root, None, UNRELEASED)
+        return CatalogueRecord(entry, None, UNRELEASED, root=root)
 
-    def _open_git(self, entry: CatalogueEntry) -> OpenCatalogue:
+    def _record_git(self, entry: CatalogueEntry) -> CatalogueRecord:
         def fail(reason: str) -> CatalogueError:
             return CatalogueError(entry.name, reason, entry.version, entry.commit)
 
@@ -565,26 +773,32 @@ class CatalogueResolver:
                 )
         store = self.store()
         scope = self._scope(entry)
+        # Only the secret's presence is checked here: a private catalogue's
+        # tree is fetched by the tree phase, and its record sources never use
+        # its credential.
         credential = self._credential(entry)
-        try:
-            store.fetch(entry.uri, entry.commit, scope, credential)
-        except FetchError as exc:
-            raise fail(f"cannot fetch: {exc}") from exc
-        root = store.tree_dir(entry.uri, entry.commit, scope)
         if policy == "off":
-            # Nothing is fetched or verified: the tree is the record.
+            # Nothing is fetched or verified: the tree is the record, so it
+            # is fetched eagerly.
+            try:
+                store.fetch(entry.uri, entry.commit, scope, credential)
+            except FetchError as exc:
+                raise fail(f"cannot fetch: {exc}") from exc
+            root = store.tree_dir(entry.uri, entry.commit, scope)
             try:
                 record = build_release_record(root, entry.commit)
             except ReleaseError as exc:
                 raise fail(f"cannot read the catalogue tree: {exc}") from exc
-            return OpenCatalogue(
+            return CatalogueRecord(
                 entry,
-                root,
                 record,
                 UNVERIFIED,
-                (),
                 verification=OFF,
                 approval=APPROVAL_NOT_REQUIRED,
+                commit=entry.commit,
+                key=entry.commit,
+                cache_uri=entry.uri,
+                root=root,
             )
         signers = self._signers(entry)
         approvers = self._approvers(entry) if require_approval else []
@@ -593,14 +807,14 @@ class CatalogueResolver:
         approvals_fingerprint = _approvals_fingerprint(
             require_approval, approvers, approval_sources
         )
-        result = store.read_result(entry.uri, entry.commit, entry.version, scope)
+        result = store.read_record(entry.uri, entry.commit, entry.version, scope)
         if (
             result is None
             or result.get("signers") != fingerprint
             or result.get("sources") != sources_fingerprint
             or result.get("approvals") != approvals_fingerprint
         ):
-            result, keep = self._verify(entry, root, signers, sources)
+            result, keep = self._verify(entry, signers, sources)
             verified = result.pop("_verified", None)
             if require_approval:
                 approval, approval_keep = self._approve(
@@ -614,7 +828,7 @@ class CatalogueResolver:
             result["sources"] = sources_fingerprint
             result["approvals"] = approvals_fingerprint
             if keep:
-                store.write_result(
+                store.write_record(
                     entry.uri, entry.commit, entry.version, result, scope
                 )
         errors = tuple(result.get("errors") or ()) + tuple(
@@ -631,21 +845,33 @@ class CatalogueResolver:
                 entry.commit,
                 "; ".join(errors),
             )
-        try:
-            record = ReleaseRecord.from_json(result["record"].encode("utf-8"))
-        except (KeyError, ReleaseError, AttributeError) as exc:
-            raise fail(f"no usable release record: {exc}") from exc
-        return OpenCatalogue(
+        record_errors = bool(result.get("errors"))
+        record: Optional[ReleaseRecord] = None
+        if result.get("record"):
+            try:
+                record = ReleaseRecord.from_json(
+                    str(result["record"]).encode("utf-8")
+                )
+            except (ReleaseError, AttributeError) as exc:
+                raise fail(f"no usable release record: {exc}") from exc
+        if record_errors:
+            # Under warn with no verifiable record, the tree phase builds it.
+            record = None
+        return CatalogueRecord(
             entry,
-            root,
             record,
             result.get("signer") or UNVERIFIED,
-            errors,
-            verification=FAILED if result.get("errors") else VERIFIED,
+            errors=errors,
+            verification=FAILED if record_errors else VERIFIED,
             record_source=result.get("record_source") or "",
             approval=result.get("approval") or APPROVAL_NOT_REQUIRED,
             approver=result.get("approver") or "",
             approval_source=result.get("approval_source") or "",
+            commit=entry.commit,
+            key=entry.commit,
+            cache_uri=entry.uri,
+            source=getattr(record, "source", "") or "",
+            check_tree=record is not None,
         )
 
     def _approve(
@@ -808,11 +1034,13 @@ class CatalogueResolver:
     def _verify(
         self,
         entry: CatalogueEntry,
-        root: Path,
         signers: List[TrustedSigner],
         sources: List[RecordSource],
     ) -> Tuple[dict, bool]:
-        """Check record, pin, tree and signature; return what to keep.
+        """Check the record, pin and signature; return what to keep.
+
+        The tree is not read here: the tree phase verifies it against the
+        record it gets back.
 
         Returns:
             The result to keep, and whether it may be cached: a pass is
@@ -834,7 +1062,7 @@ class CatalogueResolver:
             failures: List[str] = []
             for source in sources:
                 source_errors, signer, record, missing, verified = self._try_source(
-                    entry, root, source, signers
+                    entry, source, signers
                 )
                 if not source_errors:
                     # The first source that passes is used; earlier failures
@@ -849,12 +1077,6 @@ class CatalogueResolver:
                 verified = None
             else:
                 errors.extend(failures)
-        if record is None:
-            # Only reachable under policy warn: serve what the tree itself says.
-            try:
-                record = build_release_record(root, entry.commit)
-            except ReleaseError as exc:
-                errors.append(f"cannot read the catalogue tree: {exc}")
         return (
             {
                 "errors": errors,
@@ -871,7 +1093,6 @@ class CatalogueResolver:
     def _try_source(
         self,
         entry: CatalogueEntry,
-        root: Path,
         source: RecordSource,
         signers: List[TrustedSigner],
     ) -> Tuple[
@@ -898,14 +1119,13 @@ class CatalogueResolver:
             # Unreachable or not yet published: may pass on the next try.
             return [str(exc)], None, None, True, None
         errors, signer, record, verified = self._check_record(
-            entry, root, blob, signature, signers
+            entry, blob, signature, signers
         )
         return errors, signer, record, False, verified
 
     @staticmethod
     def _check_record(
         entry: CatalogueEntry,
-        root: Path,
         blob: bytes,
         signature: str,
         signers: List[TrustedSigner],
@@ -915,15 +1135,15 @@ class CatalogueResolver:
         Optional[ReleaseRecord],
         Optional[Tuple[bytes, bytes]],
     ]:
-        """Check one release record against the pin and the tree.
+        """Check one release record against the pin.
 
         The signature (:func:`verify_release`) by the signers whose
-        ``sources`` include the record's signed ``source``, the record's
-        version and commit against the pin's, and the tree against the
-        record (:func:`verify_tree`).  The record is parsed before its
-        signature is checked, to read its source; nothing it says is
-        trusted unless a signer scoped to that source verifies it.  A
-        record without a source (schema v1) fails.
+        ``sources`` include the record's signed ``source``, and the record's
+        version and commit against the pin's.  The record is parsed before
+        its signature is checked, to read its source; nothing it says is
+        trusted unless a signer scoped to that source verifies it.  A record
+        without a source (schema v1) fails.  The tree is checked in the tree
+        phase.
 
         Returns:
             The errors (empty when the record passed), the signer that
@@ -958,10 +1178,6 @@ class CatalogueResolver:
             errors.append(
                 f"release record names commit {record.commit}, not {entry.commit}"
             )
-        try:
-            verify_tree(root, record)
-        except ReleaseError as exc:
-            errors.append(str(exc))
         return errors, signer, record, verified
 
     def _fetch_record(
@@ -1032,15 +1248,15 @@ class CatalogueResolver:
             )
         return HttpAccess(bearer=value, allowed_hosts=allowed, realm_hosts=realm_hosts)
 
-    def _open_bundle(self, entry: CatalogueEntry) -> OpenCatalogue:
-        """Open a ``pypi+https``/``pypi+http`` or ``oci`` pin.
+    def _record_bundle(self, entry: CatalogueEntry) -> CatalogueRecord:
+        """Read a ``pypi+https``/``pypi+http`` or ``oci`` pin's record.
 
         Hosts are checked before any network access.  The bundle (a wheel
         or an OCI artifact) is fetched by its pinned digest into a scratch
         directory, verified there, and only then installed into the store
-        under ``sha256-<hex>`` of the pin's identity uri; a later resolution
-        reads the store and, while the verification result holds, makes no
-        HTTP request.
+        under ``sha256-<hex>`` of the pin's identity uri.  The tree alone is
+        checked later, by the tree phase; a later resolution reads the store
+        and, while the verification result holds, makes no HTTP request.
         """
 
         def fail(reason: str) -> CatalogueError:
@@ -1094,14 +1310,17 @@ class CatalogueResolver:
 
             if policy == "off":
                 record = self._bundle_record_off(entry, pin, root, record_json)
-                return OpenCatalogue(
+                return CatalogueRecord(
                     entry,
-                    install(),
                     record,
                     UNVERIFIED,
-                    (),
                     verification=OFF,
                     approval=APPROVAL_NOT_REQUIRED,
+                    commit=entry.commit,
+                    key=key,
+                    cache_uri=uri,
+                    root=install(),
+                    check_tree=True,
                 )
             signers = self._signers(entry)
             approvers = self._approvers(entry) if require_approval else []
@@ -1110,11 +1329,10 @@ class CatalogueResolver:
             approvals_fingerprint = _approvals_fingerprint(
                 require_approval, approvers, approval_sources
             )
-            # The result is kept per (version, commit) and re-checked against
-            # the pin on every hit: the digest alone does not pin them.
-            result_key = f"{entry.version}-{entry.commit}"
+            # The result is re-checked against the pin on every hit: the
+            # digest alone does not pin the version and commit.
             result = (
-                store.read_result(uri, key, result_key, scope)
+                store.read_record(uri, key, entry.version, scope)
                 if stored is not None
                 else None
             )
@@ -1131,7 +1349,6 @@ class CatalogueResolver:
                     entry,
                     pin,
                     access,
-                    root,
                     (record_json, signature, bundle_source),
                     signers,
                     sources,
@@ -1171,24 +1388,37 @@ class CatalogueResolver:
                     entry.uri,
                     "; ".join(errors),
                 )
-            try:
-                record = ReleaseRecord.from_json(result["record"].encode("utf-8"))
-            except (KeyError, ReleaseError, AttributeError) as exc:
-                raise fail(f"no usable release record: {exc}") from exc
+            record_errors = bool(result.get("errors"))
+            record: Optional[ReleaseRecord] = None
+            if result.get("record"):
+                try:
+                    record = ReleaseRecord.from_json(
+                        str(result["record"]).encode("utf-8")
+                    )
+                except (ReleaseError, AttributeError) as exc:
+                    raise fail(f"no usable release record: {exc}") from exc
+            if record_errors:
+                # Under warn with no verifiable record, the tree phase builds it.
+                record = None
             root = install()
             if keep:
-                store.write_result(uri, key, result_key, result, scope)
-            return OpenCatalogue(
+                store.write_record(uri, key, entry.version, result, scope)
+            return CatalogueRecord(
                 entry,
-                root,
                 record,
                 result.get("signer") or UNVERIFIED,
-                errors,
-                verification=FAILED if result.get("errors") else VERIFIED,
+                errors=errors,
+                verification=FAILED if record_errors else VERIFIED,
                 record_source=result.get("record_source") or "",
                 approval=result.get("approval") or APPROVAL_NOT_REQUIRED,
                 approver=result.get("approver") or "",
                 approval_source=result.get("approval_source") or "",
+                commit=entry.commit,
+                key=key,
+                cache_uri=uri,
+                source=getattr(record, "source", "") or "",
+                root=root,
+                check_tree=record is not None,
             )
         finally:
             if work is not None:
@@ -1244,12 +1474,13 @@ class CatalogueResolver:
     ) -> ReleaseRecord:
         """The record of a bundle under policy ``off``: no signature check.
 
-        The tree is still checked against the record the bundle carries, or
-        against a record built from the tree when it carries none.
+        The record the bundle carries, or one built from the tree when it
+        carries none.  The tree is checked against it later, by the tree
+        phase.
 
         Raises:
-            CatalogueError: If the tree, version, commit or package do not
-                match the record.
+            CatalogueError: If the version, commit or package do not match
+                the record.
         """
         errors: List[str] = []
         try:
@@ -1272,10 +1503,6 @@ class CatalogueResolver:
             errors.append(
                 f"release record names commit {record.commit}, not {entry.commit}"
             )
-        try:
-            verify_tree(root, record)
-        except ReleaseError as exc:
-            errors.append(str(exc))
         package_error = self._package_error(pin, record)
         if package_error:
             errors.append(package_error)
@@ -1290,7 +1517,6 @@ class CatalogueResolver:
         entry: CatalogueEntry,
         pin: BundlePin,
         access: HttpAccess,
-        root: Path,
         carried: Tuple[bytes, str, str],
         signers: List[TrustedSigner],
         sources: List[RecordSource],
@@ -1300,13 +1526,13 @@ class CatalogueResolver:
         Candidates, in order: the record the bundle carries, the release
         referrers of an OCI pin's digest, then the configured record
         sources.  Each is checked with :meth:`_check_record` and, for a PyPI
-        pin, against the package name; the first that passes is used.
+        pin, against the package name; the first that passes is used.  The
+        tree is checked later, by the tree phase.
 
         Args:
             entry: The pin.
             pin: Where it is fetched from.
             access: The pin's HTTP access (for its referrers).
-            root: The bundle's tree.
             carried: The record bytes, signature and description of the
                 record the bundle carries (``b""`` when none).
             signers: The trusted signers of the pin's identity uri.
@@ -1332,7 +1558,7 @@ class CatalogueResolver:
                 no_record = True
                 return False
             found, signer, record, verified = self._check_record(
-                entry, root, blob, sig, signers
+                entry, blob, sig, signers
             )
             package_error = self._package_error(pin, record) if record else None
             if package_error:
@@ -1369,19 +1595,6 @@ class CatalogueResolver:
                     )
                 errors.extend(failures)
         record: Optional[ReleaseRecord] = chosen[2] if chosen else None
-        if record is None:
-            # Only served under policy warn: what the bundle or tree says.
-            try:
-                record = (
-                    ReleaseRecord.from_json(record_json)
-                    if record_json
-                    else build_release_record(root, entry.commit)
-                )
-            except ReleaseError:
-                try:
-                    record = build_release_record(root, entry.commit)
-                except ReleaseError as exc:
-                    errors.append(f"cannot read the catalogue tree: {exc}")
         return (
             {
                 "errors": errors,

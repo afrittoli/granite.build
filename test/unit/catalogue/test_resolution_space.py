@@ -105,15 +105,16 @@ def test_space_without_catalogues_clears_the_previous_ones(tmp_path, monkeypatch
         assert SpaceURI._thread_local.catalogues is None
 
 
-def test_unusable_pin_fails_the_step_uri_with_a_full_message(tmp_path, monkeypatch):
+def test_unusable_pin_fails_the_space_load_with_a_full_message(tmp_path, monkeypatch):
+    """A pin whose record cannot verify refuses the space at load."""
     monkeypatch.setenv("GB_HOME", str(tmp_path / "gbhome"))
     released = release_catalogue(tmp_path)
     bad = {**released.entry("acme"), "commit": "1" * 40}
     with override_catalogue_settings(
         _settings(tmp_path, released, catalogues_enabled=True)
     ):
-        Space(f"file://{_space_dir(tmp_path, [bad])}")
         with pytest.raises(ValueError) as err:
-            _resolve("space://steps/eval/toy-accuracy")
+            Space(f"file://{_space_dir(tmp_path, [bad])}")
     message = str(err.value)
     assert "'acme'" in message and released.version in message and "1" * 40 in message
+    assert "names commit" in message

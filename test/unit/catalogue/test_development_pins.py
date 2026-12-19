@@ -155,6 +155,7 @@ def test_branch_pin_is_refused_by_parse_on_a_production_server():
 
 def test_branch_pin_is_refused_at_space_load(tmp_path, monkeypatch):
     monkeypatch.setenv("GB_HOME", str(tmp_path / "gbhome"))
+    released = release_catalogue(tmp_path)
     space = tmp_path / "space"
     space.mkdir()
     (space / "space.yaml").write_text(
@@ -163,7 +164,7 @@ def test_branch_pin_is_refused_at_space_load(tmp_path, monkeypatch):
                 "name": "dev-space",
                 "secret_manager": {"type": "local", "config": {}},
                 "catalogues": [
-                    {"name": "acme", "uri": "git+file:///x.git", "branch": "main"}
+                    {"name": "acme", "uri": released.uri, "branch": "main"}
                 ],
             }
         )
@@ -171,7 +172,10 @@ def test_branch_pin_is_refused_at_space_load(tmp_path, monkeypatch):
     with override_catalogue_settings(_settings(tmp_path, development_server=False)):
         with pytest.raises(CatalogueError, match="'acme'.*development server"):
             Space(f"file://{space}")
-    with override_catalogue_settings(_settings(tmp_path)):
+    # NS-2: a development pin's tree is its record, so the record phase is
+    # eager: the branch head is resolved and fetched at space load.  Use a
+    # real repo; the old dummy git+file:///x.git can no longer "load".
+    with override_catalogue_settings(_settings(tmp_path, released)):
         Space(f"file://{space}")  # accepted by a development server
         assert SpaceURI.current_catalogues().entries[0].branch == "main"
 

@@ -7,13 +7,21 @@
 Layout, for a catalogue uri and a pinned commit::
 
     <store>/<scope>/<sha256 of uri>/<commit>/                 the tree (no .git)
-    <store>/<scope>/<sha256 of uri>/<commit>.meta/<version>.result.json
+    <store>/<scope>/<sha256 of uri>/<commit>.meta/<version>.record.json
+    <store>/<scope>/<sha256 of uri>/<commit>.meta/<version>.tree.json
 
 and for a PyPI or OCI pin, keyed by its identity uri and pinned digest::
 
     <store>/<scope>/<sha256 of identity uri>/sha256-<hex>/               the tree
     <store>/<scope>/<sha256 of identity uri>/sha256-<hex>.meta/bundle.json
-    <store>/<scope>/<sha256 of identity uri>/sha256-<hex>.meta/<version>.result.json
+    <store>/<scope>/<sha256 of identity uri>/sha256-<hex>.meta/<version>.record.json
+    <store>/<scope>/<sha256 of identity uri>/sha256-<hex>.meta/<version>.tree.json
+
+A ``record.json`` holds the record-phase result (signature, approval and the
+fingerprints of the settings it was verified under).  A ``tree.json`` is
+written only after the tree verified against its record, and says which
+record it was checked against, so opening the same tree again skips
+``verify_tree``.  Name and source checks are never cached.
 
 ``scope`` separates who may read a tree: ``shared`` for the trees of public
 catalogues (every space), ``space-<hash>`` for the trees a space fetched with
@@ -285,21 +293,21 @@ class CatalogueStore:
         """Whether the tree of ``commit`` is in the store under ``scope``."""
         return self.tree_dir(uri, commit, scope).is_dir()
 
-    def read_result(
+    def read_record(
         self, uri: str, commit: str, version: str, scope: str = SHARED_SCOPE
     ) -> Optional[Dict]:
-        """The stored verification result of ``version`` under ``scope``, or None."""
+        """The stored record-phase result of ``version`` under ``scope``, or None."""
         try:
             data = json.loads(
                 (
-                    self.meta_dir(uri, commit, scope) / f"{version}.result.json"
+                    self.meta_dir(uri, commit, scope) / f"{version}.record.json"
                 ).read_text(encoding="utf-8")
             )
         except (OSError, ValueError):
             return None
         return data if isinstance(data, dict) else None
 
-    def write_result(
+    def write_record(
         self,
         uri: str,
         commit: str,
@@ -307,10 +315,37 @@ class CatalogueStore:
         result: Dict,
         scope: str = SHARED_SCOPE,
     ) -> None:
-        """Keep a verification result next to the tree (atomically)."""
+        """Keep a record-phase result next to the tree (atomically)."""
         meta = self.meta_dir(uri, commit, scope)
         meta.mkdir(parents=True, exist_ok=True)
-        self._atomic_write(meta / f"{version}.result.json", json.dumps(result).encode())
+        self._atomic_write(meta / f"{version}.record.json", json.dumps(result).encode())
+
+    def read_tree(
+        self, uri: str, commit: str, version: str, scope: str = SHARED_SCOPE
+    ) -> Optional[Dict]:
+        """The stored tree-phase result of ``version`` under ``scope``, or None."""
+        try:
+            data = json.loads(
+                (
+                    self.meta_dir(uri, commit, scope) / f"{version}.tree.json"
+                ).read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def write_tree(
+        self,
+        uri: str,
+        commit: str,
+        version: str,
+        result: Dict,
+        scope: str = SHARED_SCOPE,
+    ) -> None:
+        """Keep a tree-phase result, written only after ``verify_tree`` passed."""
+        meta = self.meta_dir(uri, commit, scope)
+        meta.mkdir(parents=True, exist_ok=True)
+        self._atomic_write(meta / f"{version}.tree.json", json.dumps(result).encode())
 
     def read_bundle(
         self, uri: str, key: str, scope: str = SHARED_SCOPE

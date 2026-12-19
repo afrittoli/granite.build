@@ -13,11 +13,23 @@ from gbcommon.catalogue.release import StepRecord
 from gbserver.catalogue.config import CatalogueEntry
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.recipe import Recipe, RecipePin
-from gbserver.catalogue.resolver import CatalogueResolver, OpenCatalogue
+from gbserver.catalogue.resolver import (
+    CatalogueRecord,
+    CatalogueResolver,
+    OpenCatalogue,
+)
 from gbserver.utils.logger import get_logger
 from gbserver.utils.redaction import scrub_url_credentials
 
 logger = get_logger(__name__)
+
+#: The name of the default catalogue, reserved for the g.build team.
+RESERVED_CATALOGUE_NAME = "gb"
+
+
+def catalogue_key(entry: CatalogueEntry) -> str:
+    """The space-local key of an entry: its ``name``, else its ``catalogue``."""
+    return getattr(entry, "name", "") or getattr(entry, "catalogue", "") or entry.uri
 
 
 @dataclass(frozen=True)
@@ -153,8 +165,12 @@ class CataloguePool:
         self.resolver = resolver
         self.overrides: Dict[str, CatalogueEntry] = dict(overrides or {})
         self.recipe = recipe
-        # Space pins by name; override entries by the entry itself, since
-        # two builds on one thread may override a step with different uris;
+        # The record phase's results, keyed by the whole entry: an entry whose
+        # pin changed is a different entry and is read again.  A record maps
+        # to the tree it was checked against by (uri, key) in the store.
+        self._records: Dict[CatalogueEntry, CatalogueRecord] = {}
+        # Space pins by key; override entries by the entry itself, since two
+        # builds on one thread may override a step with different uris;
         # recipe pins by the release they open.
         self._opened: Dict[str, OpenCatalogue] = {}
         self._opened_overrides: Dict[CatalogueEntry, OpenCatalogue] = {}
@@ -169,8 +185,9 @@ class CataloguePool:
         overrides: Optional[Dict[str, CatalogueEntry]],
         recipe: Optional[Recipe],
     ) -> "CataloguePool":
-        """A pool over the same pins and resolver that shares the opened catalogues."""
+        """A pool over the same pins and resolver that shares what was read."""
         pool = CataloguePool(self.entries, self.resolver, overrides, recipe)
+        pool._records = self._records
         pool._opened = self._opened
         pool._opened_overrides = self._opened_overrides
         pool._opened_recipe = self._opened_recipe
@@ -266,19 +283,60 @@ class CataloguePool:
 
         catalogues = recorded.get("catalogues") or {}
         overrides = recorded.get("overrides") or {}
-        return CataloguePool(
-            [at_commit(e, catalogues, e.name) for e in self.entries],
+        pool = CataloguePool(
+            [at_commit(e, catalogues, catalogue_key(e)) for e in self.entries],
             self.resolver,
             {step: at_commit(e, overrides, step) for step, e in self.overrides.items()},
             self.recipe,
         )
+        # Unchanged entries reuse the record phase's results; an entry whose
+        # commit changed is read again (and a development pin's tree fetched).
+        pool._records = self._records
+        pool.load_records()
+        return pool
+
+    def load_records(self) -> None:
+        """Read and verify every space pin's release record now.
+
+        The trees are not fetched.  This is what a space load and a space
+        save run, so a broken pin (an untrusted signature, a missing
+        approval, a record naming another commit) refuses the space before
+        any build uses it.  All failures are reported together.
+
+        Raises:
+            CatalogueError: Listing every pin that could not be read.
+        """
+        failures: List[str] = []
+        seen: Dict[str, CatalogueEntry] = {}
+        for entry in self.entries:
+            key = catalogue_key(entry)
+            if key == RESERVED_CATALOGUE_NAME:
+                failures.append(f"catalogue name {key!r} is reserved")
+            if key in seen:
+                failures.append(
+                    f"catalogue name {key!r} is taken in this space by another "
+                    "catalogue"
+                )
+            seen.setdefault(key, entry)
+            try:
+                self._record(entry)
+            except CatalogueError as exc:
+                failures.append(str(exc))
+        if failures:
+            raise CatalogueError("catalogues", "; ".join(failures))
 
     def validate(self) -> None:
-        """Open every pinned catalogue now, including the recipe's releases.
+        """Read every record, then open every pinned tree, including the recipe's.
+
+        The records are read first (all failures reported together); the
+        trees are then fetched and checked, so validate catches a deleted or
+        damaged tree a build would otherwise only fail on when it resolves a
+        step from it.
 
         Raises:
             CatalogueError: If any cannot be fetched, verified or accepted.
         """
+        self.load_records()
         for entry in self.entries:
             self._open(entry)
         for entry in self.overrides.values():
@@ -312,21 +370,33 @@ class CataloguePool:
                     )
         return warnings
 
+    def _record(self, entry: CatalogueEntry) -> CatalogueRecord:
+        """The record phase's result for ``entry``, read at most once."""
+        cached = self._records.get(entry)
+        if cached is None:
+            cached = self.resolver.open_record(entry)
+            self._records[entry] = cached
+        return cached
+
     def _open(self, entry: CatalogueEntry) -> OpenCatalogue:
-        cached = self._opened.get(entry.name)
+        cached = self._opened.get(catalogue_key(entry))
         if cached is not None:
             return cached
-        opened = self.resolver.open(entry)
+        opened = self.resolver.open_tree(self._record(entry))
         # A live catalogue is read again at every resolution.
         if not opened.live:
-            self._opened[entry.name] = opened
+            self._opened[catalogue_key(entry)] = opened
         return opened
 
     def _open_override(self, entry: CatalogueEntry) -> OpenCatalogue:
         cached = self._opened_overrides.get(entry)
         if cached is not None:
             return cached
-        opened = self.resolver.open(entry, override=True)
+        rec = self._records.get(entry)
+        if rec is None:
+            rec = self.resolver.open_record(entry, override=True)
+            self._records[entry] = rec
+        opened = self.resolver.open_tree(rec, override=True)
         if not opened.live:
             self._opened_overrides[entry] = opened
         return opened
@@ -379,7 +449,7 @@ class CataloguePool:
         # Keyed on the whole entry: a PyPI pin's digest names the wheel.
         cached = self._opened_recipe.get(entry)
         if cached is None:
-            cached = self.resolver.open(entry)
+            cached = self.resolver.open_tree(self._record(entry))
             self._opened_recipe[entry] = cached
         return cached, space_entry
 
@@ -422,7 +492,7 @@ class CataloguePool:
         if step is None:
             raise self._missing_step(recipe, pin, opened, name, pinned)
         self._recipe_used.add(name)
-        space_opened = self._opened.get(space_entry.name)
+        space_opened = self._opened.get(catalogue_key(space_entry))
         space_commit = space_opened.commit if space_opened is not None else ""
         if (
             not space_entry.is_file
