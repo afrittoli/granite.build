@@ -416,6 +416,20 @@ class TestValidateConfig:
         assert len(messages) == 1
         assert "`config.limit` in `eval/unitxt@1`" in messages[0]
         assert "is not of type 'integer'" in messages[0]
+        assert "remove the quotes" not in messages[0]
+
+    def test_quoted_parameter_hint(self):
+        messages = validate_config(_parse(), {"limit": "20"})
+        assert len(messages) == 1
+        assert messages[0].endswith(
+            "is not of type 'integer'; the value is the string \"20\"; remove "
+            "the quotes around the parameter in build.yaml"
+        )
+
+    def test_no_hint_when_the_unquoted_value_still_fails(self):
+        messages = validate_config(_parse(), {"limit": "0.5"})
+        assert len(messages) == 1
+        assert "remove the quotes" not in messages[0]
 
     def test_required_field_missing(self):
         defn = _parse(
