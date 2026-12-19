@@ -213,12 +213,20 @@ shorten() {
   grep -v '^\[[0-9]' | sed -e "s|$STATE_DIR|.state|g" -e "s|$DEMO_DIR|demo/catalogue|g" || true
 }
 
-# _start_build CLI FILE -- submit a build with CLI; prints its id (the CLI
-# output goes to stderr).
+# _start_build CLI FILE [ARGS] -- submit a build with CLI; prints its id (the
+# CLI output goes to stderr).  ARGS are passed to `build start` as-is: the
+# scenarios use --skip-validation to keep the submit from validating the
+# build in the server's own process first (that validation resolves the
+# steps, fetching catalogue trees into the store the runner then cache-hits).
 _start_build() {
   local cli=$1 file=$2 out id
-  show "$cli build start -f $(basename "$file")"
-  out=$("$cli" build start -f "$file" 2>&1) || { printf '%s\n' "$out" | grep -v '^\[' | tail -20 >&2; return 1; }
+  shift 2
+  if [[ $# -gt 0 ]]; then
+    show "$cli build start -f $(basename "$file") $*"
+  else
+    show "$cli build start -f $(basename "$file")"
+  fi
+  out=$("$cli" build start -f "$file" "$@" 2>&1) || { printf '%s\n' "$out" | grep -v '^\[' | tail -20 >&2; return 1; }
   id=$(build_id_from "$out")
   [[ -n "$id" ]] || { printf '%s\n' "$out" | grep -v '^\[' | tail -20 >&2; return 1; }
   printf 'build %s submitted\n' "$id" >&2

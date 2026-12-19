@@ -36,7 +36,10 @@ mirror_uri="git+http://${INTERNAL_GIT_URL#*://}/mirrors/$ORG-$REPO.git"
 
 # Empty the production server's catalogue store first: a tree left there by
 # an earlier run of this scenario would serve step c's pin from the cache,
-# with no fetch (and so no mirror location in its lineage).
+# with no fetch (and so no mirror location in its lineage).  Nothing fetches
+# between this and step c's build: step a's refusal happens while the space
+# loads (the record phase, before any tree is fetched), and bin/promote
+# writes only to the internal mirrors, never the server's store.
 say "Clearing the production server's catalogue store, so step c fetches through the mirror."
 prod clear-store
 
@@ -78,7 +81,14 @@ show "bin/promote $ORG/$REPO $version"
 bash "$DEMO_BIN/promote" "$ORG/$REPO" "$version"
 
 say "c. With the approval in place, the build runs. Lineage shows the internal mirror location and the approval."
-id=$(start_build_prod "$build") || fail "the build was not submitted"
+# `build start` validates the build in the server's own process before
+# submitting it, and that validation resolves the step -- fetching the tree
+# into the store.  The build then runs in a separate runner process, whose
+# own open of the catalogue would find the tree already stored: a cache hit
+# reports no location, by design.  Skipping the submit-time validation
+# leaves the first fetch to the runner, whose lineage then names the mirror
+# it fetched from; the runner still validates the build before running it.
+id=$(start_build_prod "$build" --skip-validation) || fail "the build was not submitted"
 st=$(wait_build_prod "$id")
 [[ "$st" == success ]] || fail "the build finished as $st"
 ok "the build ran"
