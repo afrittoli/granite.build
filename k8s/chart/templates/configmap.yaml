@@ -10,5 +10,11 @@ metadata:
 immutable: false
 data:
 {{- .Values.configmaps.mainConfigMap.data | toYaml | nindent 2 }}
+{{- /* The YAML-only catalogue settings (trusted signers, record sources, approvers), delivered as the file GBSERVER_DEPLOYMENT_CONFIG names. */}}
+{{- $catalogueConfig := include "gbserver.catalogueConfigYaml" . }}
+{{- if $catalogueConfig }}
+  'gbserver-deployment-config.yaml': |
+{{- $catalogueConfig | nindent 4 }}
+{{- end }}
 {{- end }}
 {{- end }}

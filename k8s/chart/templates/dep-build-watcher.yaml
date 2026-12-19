@@ -57,7 +57,13 @@ spec:
         {{- $_ := set $env "GBSERVER_CATALOGUE_ALLOWED_HOSTS" (join "," .) }}
         {{- end }}
         {{- $_ := set $env "GBSERVER_CATALOGUE_POLICY" (toString (default "fail" $catalogues.policy)) }}
+        {{- $_ := set $env "GBSERVER_CATALOGUE_REQUIRE_APPROVAL" (toString (default false $catalogues.requireApproval)) }}
         {{- $_ := set $env "GBSERVER_DEVELOPMENT_SERVER" (toString (default false .Values.developmentServer)) }}
+        {{- /* The YAML-only catalogue settings ride in a configmap file named by GBSERVER_DEPLOYMENT_CONFIG. */}}
+        {{- $catalogueConfigYaml := include "gbserver.catalogueConfigYaml" . }}
+        {{- if $catalogueConfigYaml }}
+        {{- $_ := set $env "GBSERVER_DEPLOYMENT_CONFIG" "/app/config/gbserver-deployment-config.yaml" }}
+        {{- end }}
         {{- range $key, $value := .Values.deploymentSettings }}
         {{- if and (not (kindIs "invalid" $value)) (ne (toString $value) "") }}{{- $_ := set $env $key $value }}{{- end }}
         {{- end }}
@@ -93,6 +99,11 @@ spec:
         {{- if .Values.configmaps.enable }}
         - mountPath: /app/config
           name: configmap-volume
+          readOnly: true
+        {{- end }}
+        {{- if $catalogues.signerKeysSecret }}
+        - mountPath: /etc/gbserver/catalogue-keys
+          name: catalogue-keys-volume
           readOnly: true
         {{- end }}
         - mountPath: /opt/app-root/src/.ssh/id_ed25519
@@ -142,6 +153,15 @@ spec:
           items:
           - key: "build-watcher-config.yaml"
             path: "build-watcher-config.yaml"
+          {{- if $catalogueConfigYaml }}
+          - key: gbserver-deployment-config.yaml
+            path: gbserver-deployment-config.yaml
+          {{- end }}
+      {{- end }}
+      {{- if $catalogues.signerKeysSecret }}
+      - name: catalogue-keys-volume
+        secret:
+          secretName: '{{ $catalogues.signerKeysSecret }}'
       {{- end }}
 {{- end }}
 {{- end }}
