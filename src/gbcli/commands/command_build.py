@@ -20,6 +20,7 @@ from gbcli.commands.common_options import (
     enforce_version_check,
     pass_context_and_reject_standalone,
 )
+from gbcli.services.service_build import catalogue_lineage_lines
 from gbcli.utils.click_utils import validation_formatting
 from gbcli.utils.context import cli_config
 from gbcli.utils.gbconstants import (
@@ -1379,6 +1380,14 @@ def lineage(ctx, build_id, format, skip_version_check, quiet):
             click.echo("")
             console = Console()
             console.print(table)
+
+            # Catalogue steps: one line per step resolved from a catalogue,
+            # printed after the table so non-catalogue output is unchanged.
+            catalogue_lines = catalogue_lineage_lines(lineage_dict)
+            if catalogue_lines:
+                click.echo("\nCatalogue steps:")
+                for line in catalogue_lines:
+                    click.echo(f"  {line}")
 
         build_lineage_url = (
             get_build_lineage_url(build_id)
