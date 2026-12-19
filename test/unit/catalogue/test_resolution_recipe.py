@@ -148,7 +148,7 @@ def test_lineage_of_a_recipe_pin_when_the_space_follows_a_branch(tmp_path, relea
     space = releases["1.1.0"]
     settings = _settings(tmp_path, space, development_server=True)
     pool = CataloguePool(
-        [CatalogueEntry(name="acme", uri=space.uri, branch="main")],
+        [CatalogueEntry(name="acme", catalogue="acme-eval", uri=space.uri, branch="main")],
         CatalogueResolver(settings, space_name="cat-space"),
     ).with_recipe(parse_recipe(_recipe(releases["1.0.0"], [TOY_ACCURACY])))
     lineage = pool.lookup(TOY_ACCURACY).lineage()
