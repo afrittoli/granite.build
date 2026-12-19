@@ -482,7 +482,8 @@ class CataloguePool:
             self.resolver.space_name,
             entry.version,
             entry.commit or opened.commit,
-            taken=name in self._opened,
+            taken=name in self._opened
+            or any(other.key == name for other in self.entries),
         )
         return name
 

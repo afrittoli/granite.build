@@ -350,7 +350,9 @@ class Space:
         # development server.
         entries = (
             parse_catalogue_entries(
-                listed, development_server=settings.development_server
+                listed,
+                development_server=settings.development_server,
+                space_name=self.space_config.name,
             )
             if listed
             else []

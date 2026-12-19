@@ -426,14 +426,23 @@ def check_record_identity(entry: CatalogueEntry, record: Any) -> None:
             the message says how to alias the catalogue when the entry is
             keyed by a local name.
     """
+    catalogue = getattr(record, "catalogue", "")
     alias_source = not entry.catalogue and _is_uri(entry.name)
     expected = entry.catalogue or ("" if alias_source else entry.name)
-    name = entry.key or getattr(record, "catalogue", "")
+    name = entry.key or catalogue
     source = getattr(record, "source", "")
-    if expected and record.catalogue != expected:
-        reason = f"record names catalogue {record.catalogue}, not {expected}"
-        if not entry.catalogue and entry.name:
-            reason += f"; to alias it, add catalogue: {record.catalogue}"
+    if catalogue == DEFAULT_CATALOGUE:
+        raise CatalogueError(
+            name,
+            f"the catalogue name {DEFAULT_CATALOGUE!r} is reserved for the "
+            "default catalogue",
+            entry.version,
+            entry.commit,
+        )
+    if expected and catalogue != expected:
+        reason = f"record names catalogue {catalogue}, not {expected}"
+        if not entry.catalogue and entry.name and not alias_source:
+            reason += f"; to alias it, add catalogue: {catalogue}"
         raise CatalogueError(name, reason, entry.version, entry.commit)
     pinned_source = entry.source or (entry.name if alias_source else "")
     if pinned_source and source != pinned_source:
@@ -446,7 +455,9 @@ def check_record_identity(entry: CatalogueEntry, record: Any) -> None:
 
 
 def parse_catalogue_entries(
-    raw: Optional[List[Any]], development_server: Optional[bool] = None
+    raw: Optional[List[Any]],
+    development_server: Optional[bool] = None,
+    space_name: str = "",
 ) -> List[CatalogueEntry]:
     """Validate a space.yaml ``catalogues:`` list.
 
@@ -461,6 +472,8 @@ def parse_catalogue_entries(
         development_server: Whether the server reading the list is a
             development server; a branch pin is refused when False.  None
             (the CLI, which knows no server) does not check.
+        space_name: The name of the space the list belongs to, for the
+            duplicate-key message; empty when unknown.
 
     Returns:
         The entries, in order.
@@ -508,9 +521,17 @@ def parse_catalogue_entries(
                 entry.key,
                 "a git catalogue must pin both version and commit, or a branch",
             )
+        if entry.catalogue == DEFAULT_CATALOGUE:
+            check_catalogue_key(
+                entry.catalogue,
+                space_name,
+                entry.version,
+                entry.commit,
+            )
         if entry.key:
             check_catalogue_key(
                 entry.key,
+                space_name,
                 version=entry.version,
                 commit=entry.commit,
                 taken=entry.key in seen,

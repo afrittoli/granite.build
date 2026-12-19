@@ -539,11 +539,13 @@ class CatalogueResolver:
             raise fail(f"cannot fetch: {exc}") from exc
         root = store.tree_dir(entry.uri, entry.commit, scope)
         if policy == "off":
-            # Nothing is fetched or verified: the tree is the record.
+            # Nothing is fetched or verified: the tree is the record.  It is
+            # still checked to be a release of the catalogue the entry pins.
             try:
                 record = build_release_record(root, entry.commit)
             except ReleaseError as exc:
                 raise fail(f"cannot read the catalogue tree: {exc}") from exc
+            check_record_identity(entry, record)
             return OpenCatalogue(
                 entry,
                 root,
@@ -1227,6 +1229,7 @@ class CatalogueResolver:
                 entry.version,
                 entry.commit,
             ) from exc
+        check_record_identity(entry, record)
         if record.version != entry.version:
             errors.append(
                 f"release record is for version {record.version}, not {entry.version}"
