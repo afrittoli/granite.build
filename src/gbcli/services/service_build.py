@@ -55,6 +55,7 @@ from gbcli.utils.gbconstants import (
 from gbcli.utils.gbcredentials import GBCredentials
 from gbcli.utils.gbserver import (
     cancel_build,
+    gbserver_error_reason,
     get_build,
     get_build_events,
     get_build_lineage,
@@ -2842,11 +2843,11 @@ def validate_helper(
         return None
     except GBServerHTTPError as e:
         if callback is not None:
-            if 400 < e.status_code < 600:
+            if 400 <= e.status_code < 600:
                 callback(
                     callback_event="error",
                     callback_args={
-                        "reason": f"gbserver returned '{e.status_code} {e.detail}'."
+                        "reason": gbserver_error_reason(e.status_code, e.detail)
                     },
                 )
         return None
