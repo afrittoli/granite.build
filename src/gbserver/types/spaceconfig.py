@@ -27,3 +27,6 @@ class SpaceConfig(Config):
     """The space's default catalogue namespace mappings, ``{namespace: key or
     source uri}``, consulted when a reference's namespace names more than one
     of the space's catalogues; changed by ``gb catalogue map``."""
+    catalogue_mappings_locked: bool = False
+    """Refuse a build's ``--catalogue`` mapping that differs from this space's
+    ``catalogue_mappings:`` default for the same namespace."""

@@ -255,6 +255,10 @@ the space's own `steps/` directory, its `base_uris`, and the builtins. The defau
 namespace is `gb`. Pinning a catalogue in a space does not change what an unqualified reference
 means, so a catalogue never shadows a step the space already provides.
 
+A recipe pin or a `--with-step` override can serve an unqualified `space://steps/<name>` from a
+pinned non-`gb` catalogue for that build; the step's lineage records the namespace of the
+catalogue it actually came from.
+
 A step from a pinned catalogue is named in the qualified form, with the catalogue's namespace and
 the step's major version:
 
@@ -319,12 +323,13 @@ The CLI writes a build's mappings to `gb-catalogue-mappings.yaml` in the build a
 The server applies them when the build is created, so a restart resolves the same namespaces the
 same way.
 
-After the build's steps resolve on its first run, the server writes `gb-resolved-mappings.yaml` to
-the stored build archive. It records each namespace a mapping or `--disambiguate-by-commit`
-resolved, as `{target, origin}`, where the origin is `run-flag`, `space-default` or `commit`. A
-namespace resolved without a mapping is not recorded, and a restart keeps the first run's file. The
-step lineage records the same information: `namespace` (the catalogue's name), `local_name` (the
-entry key) and, when a mapping chose the catalogue, `mapping` with `target` and `origin`.
+After the build's steps resolve, the server writes `gb-resolved-mappings.yaml` to the stored build
+archive, replacing any earlier record (a client-supplied one is deleted when the archive is
+extracted). It records each namespace a mapping or `--disambiguate-by-commit` resolved, as
+`{target, origin}`, where the origin is `run-flag`, `space-default` or `commit`. A namespace
+resolved without a mapping is not recorded. The step lineage records the same information:
+`namespace` (the catalogue's name), `local_name` (the entry key) and, when a mapping chose the
+catalogue, `mapping` with `target` and `origin`.
 
 ## Development catalogue pins
 

@@ -5,7 +5,7 @@
 """The catalogues a space pins, searched in order."""
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -19,6 +19,7 @@ from gbserver.catalogue.recipe import Recipe, RecipePin
 from gbserver.catalogue.resolver import (
     CatalogueRecord,
     CatalogueResolver,
+    FAILED,
     OpenCatalogue,
 )
 from gbserver.utils.logger import get_logger
@@ -33,6 +34,26 @@ RESERVED_CATALOGUE_NAME = "gb"
 def catalogue_key(entry: CatalogueEntry) -> str:
     """The space-local key of an entry: its ``name``, else its ``catalogue``."""
     return getattr(entry, "name", "") or getattr(entry, "catalogue", "") or entry.uri
+
+
+def mapping_target_matches(
+    entry: CatalogueEntry, target: str, record_source: str = ""
+) -> bool:
+    """Whether a mapping ``target`` names ``entry``.
+
+    A target names an entry by its local key, or by its source: the
+    canonical source of its uri, the entry's own ``source`` pin, or the
+    release record's signed ``source``, all compared with
+    :func:`gbcommon.catalogue.source.same_source`.
+    """
+    if catalogue_key(entry) == target:
+        return True
+    sources = [entry.source, record_source]
+    try:
+        sources.append(canonical_source(entry.uri))
+    except ValueError:
+        pass
+    return any(source and same_source(source, target) for source in sources)
 
 
 @dataclass(frozen=True)
@@ -223,6 +244,8 @@ class CataloguePool:
         recipe: Optional[Recipe] = None,
         mappings: Optional[Dict[str, str]] = None,
         by_commit: bool = False,
+        mapping_origins: Optional[Dict[str, str]] = None,
+        mappings_locked: bool = False,
     ) -> None:
         """Create the pool; nothing is fetched until the first lookup.
 
@@ -241,6 +264,11 @@ class CataloguePool:
             by_commit: Whether ``--disambiguate-by-commit`` was given: a
                 recipe-pinned step may then pick the candidate whose record
                 phase matches the recipe's commit.
+            mapping_origins: Which dict each mapping in force came from
+                (``run-flag`` or ``space-default``); defaults to
+                ``space-default`` for every mapping.
+            mappings_locked: Whether this space's ``catalogue_mappings_locked:``
+                refuses a build's ``--catalogue`` overriding a saved default.
         """
         self.entries = list(entries)
         self.resolver = resolver
@@ -251,6 +279,12 @@ class CataloguePool:
         # force, run flags over the space's defaults.
         self.space_mappings: Dict[str, str] = dict(mappings or {})
         self.mappings: Dict[str, str] = dict(mappings or {})
+        self.mapping_origins: Dict[str, str] = (
+            dict(mapping_origins)
+            if mapping_origins is not None
+            else {namespace: "space-default" for namespace in self.mappings}
+        )
+        self.mappings_locked = bool(mappings_locked)
         self.by_commit = bool(by_commit)
         # The record phase's results, keyed by the whole entry: an entry whose
         # pin changed is a different entry and is read again.  A record maps
@@ -277,20 +311,34 @@ class CataloguePool:
         recipe: Optional[Recipe],
         mappings: Optional[Dict[str, str]] = None,
         by_commit: Optional[bool] = None,
+        mapping_origins: Optional[Dict[str, str]] = None,
+        mappings_locked: Optional[bool] = None,
     ) -> "CataloguePool":
         """A pool over the same pins and resolver that shares what was read.
 
-        ``mappings`` and ``by_commit`` default to this pool's.  The derived
-        pool keeps this pool's space defaults (``space_mappings``); a
-        ``mappings`` given here is the effective mapping in force.
+        ``mappings``, ``by_commit`` and ``mapping_origins`` default to this
+        pool's.  The derived pool keeps this pool's space defaults
+        (``space_mappings``); a ``mappings`` given here is the effective
+        mapping in force.
         """
+        same_mappings = mappings is None
+        if mapping_origins is None:
+            mapping_origins = (
+                self.mapping_origins
+                if same_mappings
+                else {namespace: "space-default" for namespace in mappings or {}}
+            )
         pool = CataloguePool(
             self.entries,
             self.resolver,
             overrides,
             recipe,
-            self.mappings if mappings is None else mappings,
+            self.mappings if same_mappings else mappings,
             self.by_commit if by_commit is None else by_commit,
+            mapping_origins=mapping_origins,
+            mappings_locked=(
+                self.mappings_locked if mappings_locked is None else mappings_locked
+            ),
         )
         pool.space_mappings = self.space_mappings
         pool._records = self._records
@@ -335,21 +383,40 @@ class CataloguePool:
         return self._derive(self.overrides, None)
 
     def with_mappings(
-        self, mappings: Dict[str, str], by_commit: bool = False
+        self,
+        mappings: Dict[str, str],
+        by_commit: bool = False,
+        origins: Optional[Dict[str, str]] = None,
     ) -> "CataloguePool":
         """A pool over the same pins and resolver that resolves namespaces
         per ``mappings``, with ``--disambiguate-by-commit`` when given.
 
         The mappings layer over the space's own ``catalogue_mappings:``
         (a run flag for a namespace wins over the space's default for it).
-        The new pool shares this pool's opened catalogues, so a pin opened by
-        either is not opened again.
+        ``origins`` records which dict each effective mapping came from
+        (``run-flag`` or ``space-default``); without it, every namespace in
+        ``mappings`` is a run flag and the rest are space defaults.  The new
+        pool shares this pool's opened catalogues, so a pin opened by either
+        is not opened again.
         """
+        run = dict(mappings or {})
+        merged = {**self.space_mappings, **run}
+        if origins is None:
+            origins = {
+                namespace: "run-flag" if namespace in run else "space-default"
+                for namespace in merged
+            }
+        else:
+            origins = {
+                namespace: origins.get(namespace, "space-default")
+                for namespace in merged
+            }
         return self._derive(
             self.overrides,
             self.recipe,
-            mappings={**self.space_mappings, **(mappings or {})},
+            mappings=merged,
             by_commit=by_commit,
+            mapping_origins=origins,
         )
 
     def without_mappings(self) -> "CataloguePool":
@@ -361,7 +428,11 @@ class CataloguePool:
         if not self.mappings and not self.by_commit:
             return self
         return self._derive(
-            self.overrides, self.recipe, mappings={}, by_commit=False
+            self.overrides,
+            self.recipe,
+            mappings={},
+            by_commit=False,
+            mapping_origins={},
         )
 
     def resolved_mappings(self) -> Dict[str, Dict[str, str]]:
@@ -440,6 +511,8 @@ class CataloguePool:
             self.recipe,
             self.mappings,
             self.by_commit,
+            mapping_origins=self.mapping_origins,
+            mappings_locked=self.mappings_locked,
         )
         pool.space_mappings = self.space_mappings
         # Unchanged entries reuse the record phase's results; an entry whose
@@ -608,14 +681,19 @@ class CataloguePool:
         or the canonical source of its uri, all compared with
         :func:`gbcommon.catalogue.source.same_source`.
         """
-        if catalogue_key(entry) == target:
-            return True
-        sources = [entry.source, self._record(entry).source]
-        try:
-            sources.append(canonical_source(entry.uri))
-        except ValueError:
-            pass
-        return any(source and same_source(source, target) for source in sources)
+        return mapping_target_matches(entry, target, self._record(entry).source)
+
+    def _mapping_verification_error(self, entry: CatalogueEntry) -> str:
+        """Why a mapping may not choose ``entry``, or ``""``.
+
+        A pin whose release record failed verification is only served under
+        ``warn``; a mapping must not choose it (its lineage would carry
+        ``verification_errors``).
+        """
+        record = self._record(entry)
+        if record.verification == FAILED or record.errors:
+            return "; ".join(record.errors) or "release record verification failed"
+        return ""
 
     def _recipe_commit_pin(
         self, candidates: List[CatalogueEntry]
@@ -701,12 +779,27 @@ class CataloguePool:
                     "",
                     "",
                 )
+            if len(matched) > 1:
+                names = ", ".join(entry.key or entry.uri for entry in matched)
+                raise CatalogueError(
+                    namespace,
+                    f"mapping {namespace}={target!r} matches multiple catalogues "
+                    f"in space {self.resolver.space_name or '(unnamed)'} ({names})",
+                    "",
+                    "",
+                )
             entry = matched[0]
-            origin = (
-                "space-default"
-                if self.space_mappings.get(namespace) == target
-                else "run-flag"
-            )
+            refusal = self._mapping_verification_error(entry)
+            if refusal:
+                raise CatalogueError(
+                    namespace,
+                    f"mapping {namespace}={target!r} chooses catalogue "
+                    f"{entry.key or entry.uri!r}, which is only accepted under "
+                    f"policy warn: {refusal}",
+                    entry.version,
+                    entry.commit,
+                )
+            origin = self.mapping_origins.get(namespace, "space-default")
             self._record_namespace(namespace, entry, target, origin)
             return entry, None, target, origin
         if len(candidates) == 1:
@@ -715,12 +808,42 @@ class CataloguePool:
             return candidates[0], None, None, None
         pin = self._recipe_commit_pin(candidates)
         if pin is not None:
-            for entry in candidates:
-                if entry.commit == pin.entry.commit:
-                    self._record_namespace(
-                        namespace, entry, catalogue_key(entry), "commit"
+            matched = [
+                entry
+                for entry in candidates
+                if entry.identity_uri == pin.entry.identity_uri
+                and entry.version
+                and entry.commit
+                and entry.commit == pin.entry.commit
+            ]
+            if len(matched) > 1:
+                names = ", ".join(entry.key or entry.uri for entry in matched)
+                raise CatalogueError(
+                    namespace,
+                    f"recipe {self.recipe.name} pins {pin.entry.name} at commit "
+                    f"{pin.entry.commit}, which matches several catalogues named "
+                    f"{namespace!r} in space "
+                    f"{self.resolver.space_name or '(unnamed)'} ({names}); "
+                    f"give --catalogue {namespace}=<name or source>",
+                    "",
+                    "",
+                )
+            if matched:
+                entry = matched[0]
+                refusal = self._mapping_verification_error(entry)
+                if refusal:
+                    raise CatalogueError(
+                        namespace,
+                        f"recipe {self.recipe.name} pins {pin.entry.name} at "
+                        f"commit {pin.entry.commit}, which is only accepted "
+                        f"under policy warn: {refusal}",
+                        entry.version,
+                        entry.commit,
                     )
-                    return entry, pin, catalogue_key(entry), "commit"
+                self._record_namespace(
+                    namespace, entry, catalogue_key(entry), "commit"
+                )
+                return entry, pin, catalogue_key(entry), "commit"
         names = ", ".join(entry.key or entry.uri for entry in candidates)
         raise CatalogueError(
             namespace,
@@ -1051,14 +1174,21 @@ class CataloguePool:
             # A mapping in force, a recipe pin's commit or the single
             # candidate picks the entry; several candidates with neither
             # keep the part-1 refusal (inside _pick_namespace_candidate).
-            entry, pin, mapping_target, mapping_origin = (
+            entry, _pin, mapping_target, mapping_origin = (
                 self._pick_namespace_candidate(namespace, candidates)
             )
             opened = self._open(entry)
-            if pin is not None and not opened.commit:
-                # A live file:// tree records no commit of its own; the
-                # recipe's pin names the commit the disambiguation followed.
-                opened = replace(opened, commit=pin.entry.commit)
+            if mapping_target is not None and opened.errors:
+                # A mapping (or the commit disambiguation) must not choose a
+                # catalogue that only verified under ``warn``.
+                raise CatalogueError(
+                    namespace,
+                    f"namespace {namespace!r} resolves to catalogue "
+                    f"{entry.key or entry.uri!r}, which is only accepted under "
+                    f"policy warn: {'; '.join(opened.errors)}",
+                    entry.version,
+                    entry.commit,
+                )
             step = opened.find_step(name, major)
             if step is not None:
                 return CatalogueHit(
