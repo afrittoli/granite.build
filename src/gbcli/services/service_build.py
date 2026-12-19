@@ -762,10 +762,14 @@ def catalogue_steps_from_job_input_params(job_input_params: Any) -> List[Dict]:
         raw = (step.get("metadata") or {}).get("catalogue")
         if not raw:
             continue
-        try:
-            record = json.loads(raw)
-        except (TypeError, ValueError):
-            continue
+        if isinstance(raw, dict):
+            # Already parsed (e.g. a caller passing the record through).
+            record = raw
+        else:
+            try:
+                record = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
         if isinstance(record, dict):
             records.append(record)
     return records
@@ -791,12 +795,12 @@ def format_catalogue_step(record: Dict) -> str:
     major = record.get("major")
     label = f"{step}@{major}" if major is not None else step
     parts = [
-        f"catalogue={record.get('catalogue', '')}",
-        f"uri={record.get('uri', '')}",
-        f"version={record.get('version', '')}",
-        f"commit={record.get('commit', '')}",
+        f"catalogue={record.get('catalogue') or ''}",
+        f"uri={record.get('uri') or ''}",
+        f"version={record.get('version') or ''}",
+        f"commit={record.get('commit') or ''}",
         f"content_hash={str(record.get('content_hash') or '')[:8]}",
-        f"signer={record.get('signer', '')}",
+        f"signer={record.get('signer') or ''}",
     ]
     if record.get("branch"):
         parts.append(f"branch={record['branch']}")
@@ -830,15 +834,33 @@ def catalogue_lineage_lines(lineage_rows: List[Dict]) -> List[str]:
         empty when no step came from a catalogue.
     """
     lines: List[str] = []
+    if not isinstance(lineage_rows, list):
+        return lines
     seen_jobs = set()
     for row in lineage_rows:
-        job_id = row.get("job_id", "")
+        if not isinstance(row, dict):
+            continue
+        job_id = row.get("job_id") or ""
         if job_id:
-            if job_id in seen_jobs:
-                continue
-            seen_jobs.add(job_id)
-        for record in row.get("catalogue_steps") or []:
-            lines.append(format_catalogue_step(record))
+            job_key = ("job_id", job_id)
+        else:
+            # A job without an id still repeats across its (source, target)
+            # rows; identify it by the job-level fields those rows share.
+            job_key = (
+                "job",
+                row.get("release_id") or "",
+                row.get("job_name") or "",
+                row.get("job_started_at") or "",
+            )
+        if job_key in seen_jobs:
+            continue
+        seen_jobs.add(job_key)
+        catalogue_steps = row.get("catalogue_steps") or []
+        if isinstance(catalogue_steps, dict):
+            catalogue_steps = [catalogue_steps]
+        for record in catalogue_steps:
+            if isinstance(record, dict):
+                lines.append(format_catalogue_step(record))
     return lines
 
 

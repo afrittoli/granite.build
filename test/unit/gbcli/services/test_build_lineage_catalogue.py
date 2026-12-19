@@ -304,3 +304,91 @@ def test_lineage_command_without_catalogue_steps_is_unchanged():
     assert result.exit_code == 0, result.output
     assert "Build Lineage" in result.output
     assert "Catalogue steps:" not in result.output
+
+
+def test_format_catalogue_step_null_fields_render_empty():
+    # A record may carry explicit nulls (e.g. a live pin's version); they must
+    # print as empty fields, not the literal "None".
+    line = format_catalogue_step(
+        {
+            "step": "train",
+            "major": 1,
+            "catalogue": None,
+            "uri": "u",
+            "version": "1.2.0",
+            "commit": "abc",
+            "content_hash": "deadbeef",
+            "signer": "s",
+        }
+    )
+    assert line == (
+        "train@1: catalogue= uri=u version=1.2.0 commit=abc "
+        "content_hash=deadbeef signer=s"
+    )
+
+    line = format_catalogue_step(
+        {
+            "step": "train",
+            "major": 1,
+            "catalogue": None,
+            "uri": None,
+            "version": None,
+            "commit": None,
+            "content_hash": None,
+            "signer": None,
+        }
+    )
+    assert line == "train@1: catalogue= uri= version= commit= content_hash= signer="
+
+
+def test_catalogue_lineage_lines_dedupes_rows_without_job_id():
+    # Jobs without an id still repeat their steps across (source, target)
+    # rows; those rows must collapse to one line per job too.
+    record = {
+        "step": "train",
+        "major": 2,
+        "catalogue": "acme",
+        "uri": "u",
+        "version": "v",
+        "commit": "c",
+        "content_hash": "abcd1234",
+        "signer": "s",
+    }
+    rows = [
+        {"job_id": "", "catalogue_steps": [record]},
+        {"job_id": "", "catalogue_steps": [record]},
+        {"catalogue_steps": [record]},  # job_id missing entirely
+    ]
+
+    assert catalogue_lineage_lines(rows) == [format_catalogue_step(record)]
+
+
+def test_catalogue_lineage_lines_distinguishes_idless_jobs_by_name():
+    train = {"step": "train", "major": 1, "catalogue": "acme"}
+    eval_ = {"step": "eval", "major": 1, "catalogue": "acme"}
+    rows = [
+        {"job_id": "", "job_name": "train-target", "catalogue_steps": [train]},
+        {"job_id": "", "job_name": "train-target", "catalogue_steps": [train]},
+        {"job_id": "", "job_name": "eval-target", "catalogue_steps": [eval_]},
+    ]
+
+    assert catalogue_lineage_lines(rows) == [
+        format_catalogue_step(train),
+        format_catalogue_step(eval_),
+    ]
+
+
+def test_catalogue_lineage_lines_none_or_non_list_returns_no_lines():
+    assert catalogue_lineage_lines(None) == []
+    assert catalogue_lineage_lines({}) == []
+    assert catalogue_lineage_lines("not-a-list") == []
+    assert catalogue_lineage_lines([None, "not-a-row"]) == []
+
+
+def test_catalogue_steps_accepts_pre_parsed_dict_record():
+    # A caller may already have parsed the record; it must not be dropped by
+    # handing the dict to json.loads.
+    record = {"catalogue": "acme", "step": "train", "major": 1}
+    facet = {"steps": [{"metadata": {"catalogue": record}}]}
+
+    assert catalogue_steps_from_job_input_params(facet) == [record]
