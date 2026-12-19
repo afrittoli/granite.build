@@ -55,6 +55,13 @@ class CatalogueHit:
     space_entry: Optional[CatalogueEntry] = None
     #: For a recipe pin, the commit the space's pin was served at, when known.
     space_commit: str = ""
+    #: The namespace used to qualify the step reference, if any.
+    namespace: Optional[str] = None
+    #: The mapping target that resolved the namespace, if a mapping was used.
+    mapping_target: Optional[str] = None
+    #: The origin of the mapping (``run-flag``, ``space-default``,
+    #: ``commit``, ``unambiguous``), if a namespace was qualified.
+    mapping_origin: Optional[str] = None
 
     @property
     def step_dir(self) -> Path:
@@ -81,7 +88,10 @@ class CatalogueHit:
             records ``pinned_by`` (``space`` or ``recipe``); a recipe pin adds
             ``recipe`` and, when the space pins another release of the same
             uri, ``space_version`` and ``space_commit``, or ``space_branch``
-            when the space follows a branch of that uri.
+            when the space follows a branch of that uri.  When a namespace
+            was qualified, adds ``namespace``, ``local_name`` (the entry key),
+            ``source`` (the record's source), and ``mapping`` (with
+            ``target`` and ``origin``).
         """
         entry = self.catalogue.entry
         unreleased = self.catalogue.unreleased
@@ -131,6 +141,16 @@ class CatalogueHit:
                     space_commit = space.commit or self.space_commit
                     if space_commit:
                         record["space_commit"] = space_commit
+        # Namespace and mapping info (when a qualified reference was resolved)
+        if self.namespace is not None:
+            record["namespace"] = self.namespace
+            record["local_name"] = catalogue_key(entry)
+            record["source"] = self.catalogue.record_source if not unreleased else entry.source or ""
+            if self.mapping_target is not None and self.mapping_origin is not None:
+                record["mapping"] = {
+                    "target": self.mapping_target,
+                    "origin": self.mapping_origin,
+                }
         if self.catalogue.errors:
             record["verification_errors"] = list(self.catalogue.errors)
         return record
@@ -1019,7 +1039,14 @@ class CataloguePool:
                 opened = replace(opened, commit=pin.entry.commit)
             step = opened.find_step(name, major)
             if step is not None:
-                return CatalogueHit(opened, step)
+                resolved = self._resolved_namespaces.get(namespace, {})
+                return CatalogueHit(
+                    opened,
+                    step,
+                    namespace=namespace,
+                    mapping_target=resolved.get("target"),
+                    mapping_origin=resolved.get("origin"),
+                )
             majors = opened.majors(name)
             if majors:
                 raise CatalogueError(

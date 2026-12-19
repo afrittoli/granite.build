@@ -20,6 +20,12 @@ from typing import NoReturn
 
 import click
 
+from gbcommon.catalogue.mappings import (
+    DEFAULT_CATALOGUE,
+    is_valid_namespace,
+    is_valid_target,
+)
+
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
@@ -411,7 +417,10 @@ def _mappings_block(mappings: dict) -> str:
 
     if not mappings:
         return ""
-    return "catalogue_mappings:\n" + yaml.safe_dump(mappings, sort_keys=True)
+    # Indent the YAML dump so it nests under catalogue_mappings:
+    dumped = yaml.safe_dump(mappings, sort_keys=True)
+    indented = "".join("  " + line for line in dumped.splitlines(keepends=True))
+    return "catalogue_mappings:\n" + indented
 
 
 def _replace_top_level(text: str, key: str, block: str) -> str:
@@ -1603,3 +1612,184 @@ def update(space_yaml, name, records, version, digest, trusts):
     )
     if old_record is not None:
         _print_step_changes(old_record, record)
+
+
+def _read_space_with_mappings(path: Path) -> tuple[str, list[dict], dict]:
+    """Read a space.yaml and its ``catalogues:`` and ``catalogue_mappings:`` entries.
+
+    Args:
+        path: The space.yaml path.
+
+    Returns:
+        ``(text, catalogue_entries, mappings)``; a missing file is empty with no
+        entries.  The entries are plain dicts, so writing them back keeps every
+        field.
+
+    Exits with a one-line error when the file is unreadable or malformed.
+    """
+    import yaml
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "", [], {}
+    except (OSError, UnicodeDecodeError) as exc:
+        _fail(f"cannot read {path}: {exc}")
+    if sum(1 for line in text.splitlines() if _top_level_key(line) == "catalogues") > 1:
+        _fail(f"{path}: more than one top-level catalogues: key; keep one")
+    if sum(1 for line in text.splitlines() if _top_level_key(line) == "catalogue_mappings") > 1:
+        _fail(f"{path}: more than one top-level catalogue_mappings: key; keep one")
+    try:
+        data = yaml.safe_load(text) if text.strip() else None
+    except yaml.YAMLError as exc:
+        _fail(f"{path}: invalid YAML: {exc}")
+    if data is None:
+        return text, [], {}
+    if not isinstance(data, dict):
+        _fail(f"{path}: expected a YAML mapping")
+    raw_catalogues = data.get("catalogues")
+    if raw_catalogues is None:
+        catalogue_entries = []
+    else:
+        if not isinstance(raw_catalogues, list):
+            _fail(f"{path}: catalogues must be a list")
+        catalogue_entries = []
+        for index, item in enumerate(raw_catalogues):
+            if not isinstance(item, dict):
+                _fail(f"{path}: catalogues[{index}] must be a mapping")
+            catalogue_entries.append(dict(item))
+    raw_mappings = data.get("catalogue_mappings")
+    if raw_mappings is None:
+        mappings = {}
+    else:
+        if not isinstance(raw_mappings, dict):
+            _fail(f"{path}: catalogue_mappings must be a mapping")
+        mappings = dict(raw_mappings)
+    return text, catalogue_entries, mappings
+
+
+def _replace_mappings(text: str, mappings: dict) -> str:
+    """Replace the top-level ``catalogue_mappings:`` block, leaving every other line."""
+    return _replace_top_level(text, "catalogue_mappings", _mappings_block(mappings))
+
+
+def _validate_mappings(mappings: dict, path: Path) -> None:
+    """Validate the new ``catalogue_mappings:`` dict.
+
+    Args:
+        mappings: The mappings to validate.
+        path: The space.yaml, for the error message.
+
+    Exits with a one-line error when a mapping is invalid.
+    """
+    for namespace, target in mappings.items():
+        if not is_valid_namespace(namespace):
+            _fail(f"{path}: invalid catalogue namespace {namespace!r}")
+        if namespace == DEFAULT_CATALOGUE:
+            _fail(f"{path}: the namespace {DEFAULT_CATALOGUE!r} is reserved")
+        if not is_valid_target(target):
+            _fail(f"{path}: invalid mapping target {target!r}: a local key or a source uri")
+
+
+def _check_target_in_space(target: str, catalogue_entries: list[dict], path: Path) -> None:
+    """Check that a target names a catalogue in the space.
+
+    A target is valid if it matches a catalogue's local key (name or catalogue
+    field) or its source URI.  Exits with a one-line error otherwise.
+    """
+    for entry in catalogue_entries:
+        key = entry.get("name") or entry.get("catalogue")
+        if key and key == target:
+            return
+        source = entry.get("source")
+        if source:
+            try:
+                from gbcommon.catalogue.source import canonical_source, same_source
+                if same_source(canonical_source(entry["uri"]), target):
+                    return
+            except ValueError:
+                pass
+    # Not found as a local key or source - check if it's a URI (which is valid
+    # even if not in the space yet; the server will validate at build time).
+    if not _is_source_uri(target):
+        _fail(
+            f"{path}: mapping target {target!r} is not a catalogue key in this space "
+            "or a source URI"
+        )
+
+
+@cli.command()
+@click.argument("space_yaml", type=click.Path(dir_okay=False))
+@click.argument("namespace")
+@click.argument("target")
+def map(space_yaml, namespace, target):
+    """Add or update a namespace mapping in SPACE_YAML's ``catalogue_mappings:``.
+
+    NS is the namespace to map; it must be a valid namespace and not 'gb'.
+    TARGET is the catalogue key or source URI to map it to; it must be a key
+    of a catalogue pinned in this space, or a valid source URI.
+    """
+    if not is_valid_namespace(namespace):
+        _fail(f"invalid catalogue namespace {namespace!r}")
+    if namespace == DEFAULT_CATALOGUE:
+        _fail(f"the namespace {DEFAULT_CATALOGUE!r} is reserved for the default catalogue")
+    if not is_valid_target(target):
+        _fail(f"invalid mapping target {target!r}: a local key or a source uri")
+
+    path = Path(space_yaml)
+    text, catalogue_entries, mappings = _read_space_with_mappings(path)
+
+    # Check target against space catalogues (or accept if it's a URI)
+    _check_target_in_space(target, catalogue_entries, path)
+
+    new_mappings = dict(mappings)
+    new_mappings[namespace] = target
+    _validate_mappings(new_mappings, path)
+
+    new_text = _replace_mappings(text, new_mappings)
+    _write_space(
+        path,
+        _checked_space_text(
+            path,
+            text,
+            new_text,
+            "catalogue_mappings",
+            new_mappings,
+        ),
+    )
+    click.echo(f"mapped {namespace} -> {target}")
+
+
+@cli.command()
+@click.argument("space_yaml", type=click.Path(dir_okay=False))
+@click.argument("namespace")
+def unmap(space_yaml, namespace):
+    """Remove a namespace mapping from SPACE_YAML's ``catalogue_mappings:``.
+
+    NS is the namespace to unmap; it must be present in the mappings.
+    """
+    if not is_valid_namespace(namespace):
+        _fail(f"invalid catalogue namespace {namespace!r}")
+
+    path = Path(space_yaml)
+    text, catalogue_entries, mappings = _read_space_with_mappings(path)
+
+    if namespace not in mappings:
+        _fail(f"{path}: namespace {namespace!r} is not mapped")
+
+    new_mappings = dict(mappings)
+    del new_mappings[namespace]
+    _validate_mappings(new_mappings, path)
+
+    new_text = _replace_mappings(text, new_mappings)
+    _write_space(
+        path,
+        _checked_space_text(
+            path,
+            text,
+            new_text,
+            "catalogue_mappings",
+            new_mappings,
+        ),
+    )
+    click.echo(f"unmapped {namespace}")
