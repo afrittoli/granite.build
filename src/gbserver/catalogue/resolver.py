@@ -51,6 +51,7 @@ from gbserver.catalogue.config import (
     CatalogueEntry,
     check_bundle_pin,
     check_record_identity,
+    parse_bundle_uri,
 )
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.settings import catalogue_settings
@@ -63,10 +64,12 @@ from gbserver.catalogue.store import (
     catalogue_host,
     fetch_git_files,
     fetch_git_record,
+    is_loopback_host,
     space_scope,
 )
 from gbserver.types.deployment import (
     ApprovalSource,
+    CatalogueMirrorConfig,
     CatalogueSignerConfig,
     GBServerDeploymentSettings,
     GitApprovalSource,
@@ -97,7 +100,9 @@ APPROVAL_MISSING = "missing"
 APPROVAL_FAILED = "failed"
 APPROVAL_NOT_REQUIRED = "not-required"
 
-_GIT_SCHEMES = ("git+https", "git+ssh", "git+file")
+#: The schemes a git catalogue pin may use; ``git+http`` is accepted only
+#: for a loopback host (see :func:`gbserver.catalogue.store.is_loopback_host`).
+_GIT_SCHEMES = ("git+https", "git+ssh", "git+file", "git+http")
 
 #: The server env var prefix of a catalogue index's or registry's credential,
 #: followed by ``git_auth.host_slug`` of its host.
@@ -134,6 +139,9 @@ class OpenCatalogue:
             catalogue.
         approver: The approver whose key verified the approval ("" if none).
         approval_source: A short description of the approval source used.
+        location: The uri the tree was fetched from: a mirror location when
+            one was used (the first allowed one when the tree was already in
+            the store), else the pin's uri.
     """
 
     entry: CatalogueEntry
@@ -147,6 +155,7 @@ class OpenCatalogue:
     approver: str = field(default="")
     approval_source: str = field(default="")
     commit: str = field(default="")
+    location: str = field(default="")
 
     @property
     def live(self) -> bool:
@@ -228,6 +237,8 @@ class CatalogueRecord:
             tree phase fetches it.
         check_tree: Whether the tree phase must verify the tree against
             ``record``.
+        location: The uri the tree was fetched from, when the record phase
+            fetched it (policy ``off`` and development pins); else ``""``.
     """
 
     entry: CatalogueEntry
@@ -245,6 +256,7 @@ class CatalogueRecord:
     source: str = field(default="")
     root: Optional[Path] = field(default=None)
     check_tree: bool = field(default=False)
+    location: str = field(default="")
 
 
 @dataclass(frozen=True)
@@ -475,6 +487,245 @@ class CatalogueResolver:
             )
         return GitToken(label=f"secret:{entry.credential}", token=value)
 
+    def _mirror(self, entry: CatalogueEntry) -> Optional[CatalogueMirrorConfig]:
+        """The mirror whose source is the pin's repo, if any.
+
+        A private pin is never mirrored: its credential is good for its own
+        host only, so its tree is fetched from its own uri.
+        """
+        if entry.is_private:
+            return None
+        for mirror in self.settings.catalogue_mirrors:
+            if same_source(entry.uri, mirror.source):
+                return mirror
+        return None
+
+    def _fetch_tree(
+        self,
+        entry: CatalogueEntry,
+        commit: str,
+        scope: str,
+        credential: Optional[GitToken],
+        record: Optional[ReleaseRecord] = None,
+    ) -> str:
+        """Fetch the tree of ``commit`` into the store; its location.
+
+        A mirrored pin (one whose repo a ``catalogue_mirrors`` entry names)
+        is fetched only from the mirror's locations, in order: a location
+        whose host is not allowed is skipped without network, the next is
+        tried when one fails, and when none is left the error names them
+        all.  The tree is stored under the pin's own uri either way, and a
+        mirror location is fetched with the public rule for its host (a
+        private pin is never mirrored, so no space secret is used).
+
+        A location of the pin's own scheme (git) is fetched by the pinned
+        commit.  A location of another scheme (a PyPI or OCI mirror) is
+        fetched by the pin's version instead, and accepted only when the
+        signed release record it carries names the pinned commit and the
+        tree matches that record; a pin digest, when given, must match too.
+        Signers, record sources, approvals and the store key stay the pin's.
+
+        Args:
+            entry: The pin.
+            commit: The commit whose tree is fetched.
+            scope: The store scope.
+            credential: The pin's own credential (never used for a mirror).
+            record: The record the record phase verified, for a cross-scheme
+                mirror whose artifact carries no record of its own (a
+                tree-only OCI artifact).
+
+        Returns:
+            The uri the tree was fetched from: the mirror location that
+            served it, "" when the tree was already in the store (no
+            location was used), or the pin's own uri when no mirror matches.
+
+        Raises:
+            FetchError: When the tree cannot be fetched; for a mirrored pin
+                the message names every location tried.
+        """
+        store = self.store()
+        mirror = self._mirror(entry)
+        if mirror is None:
+            store.fetch(entry.uri, commit, scope, credential)
+            return entry.uri
+        if store.has_tree(entry.uri, commit, scope):
+            # The tree is already stored: no mirror location served it.
+            return ""
+        allowed = {h.lower() for h in self.settings.catalogue_allowed_hosts}
+        tried: List[str] = []
+        for location in mirror.locations:
+            # Refused before any network access, like the pin's own host.
+            host = catalogue_host(location)
+            if host not in allowed:
+                tried.append(
+                    f"{location}: host {host or '(none)'!r} is not in "
+                    "catalogue_allowed_hosts"
+                )
+                continue
+            channel = self._location_channel(location)
+            if channel == "git":
+                try:
+                    store.fetch(entry.uri, commit, scope, None, locations=[location])
+                except FetchError as exc:
+                    tried.append(f"{location}: {exc}")
+                    continue
+                return location
+            if channel in ("pypi", "oci"):
+                try:
+                    self._fetch_bundle_mirror(entry, location, commit, scope, record)
+                except FetchError as exc:
+                    tried.append(f"{location}: {exc}")
+                    continue
+                return location
+            tried.append(
+                f"{location}: unsupported mirror scheme "
+                f"{location.split(':', 1)[0]!r}"
+            )
+        raise FetchError(
+            f"no allowed location for {entry.uri}: tried {'; '.join(tried)}"
+        )
+
+    @staticmethod
+    def _location_channel(location: str) -> str:
+        """The channel a mirror location names: ``git``, ``pypi`` or ``oci``."""
+        scheme = location.split(":", 1)[0].lower() if ":" in location else ""
+        if scheme.startswith("git+"):
+            return "git"
+        if scheme in ("pypi+https", "pypi+http"):
+            return "pypi"
+        if scheme == "oci":
+            return "oci"
+        return ""
+
+    @classmethod
+    def _bundle_mirror_pin(cls, location: str, version: str) -> BundlePin:
+        """Parse a cross-scheme mirror location into what to fetch by version.
+
+        A PyPI location names the package, like a pin's identity uri; an OCI
+        location names the repository.  The version is appended for a PyPI
+        location (to parse it) and used as the tag for an OCI one.
+
+        Raises:
+            FetchError: If the location does not name a usable target.
+        """
+        channel = cls._location_channel(location)
+        try:
+            if channel == "pypi":
+                return parse_bundle_uri(f"{location}=={version}")
+            # An OCI identity uri has no digest; parse it with a placeholder
+            # one, which is not used: the version is the tag.
+            return parse_bundle_uri(f"{location}@sha256:{'0' * 64}")
+        except ValueError as exc:
+            raise FetchError(f"not a usable {channel} mirror location: {exc}") from exc
+
+    def _fetch_bundle_mirror(
+        self,
+        entry: CatalogueEntry,
+        location: str,
+        commit: str,
+        scope: str,
+        record: Optional[ReleaseRecord] = None,
+    ) -> None:
+        """Fetch a git pin's tree from a PyPI or OCI mirror, by its version.
+
+        The bundle is fetched by the pin's version rather than its commit.
+        Its signed release record must name the pinned commit and be signed
+        by the pin's signers, and the tree must match that record.  A bundle
+        that carries no record of its own (a tree-only OCI artifact) is
+        checked against ``record``, the one the record phase verified.  A pin
+        digest, when given, must match the fetched wheel or manifest too.
+        The tree is installed under the pin's own uri and commit.
+
+        Raises:
+            FetchError: If the bundle cannot be fetched, does not verify, or
+                names another commit.
+        """
+        store = self.store()
+        if store.has_tree(entry.uri, commit, scope):
+            return
+        pin = self._bundle_mirror_pin(location, entry.version)
+        access = self._http_access(None, pin.host)
+        work = Path(tempfile.mkdtemp(prefix="gb-mirror-"))
+        try:
+            try:
+                if pin.channel == "pypi":
+                    wheel = fetch_wheel(
+                        pin.base_url,
+                        pin.name,
+                        entry.version,
+                        work / "download",
+                        expected_sha256=entry.pin_digest,
+                        access=access,
+                    )
+                    bundle = unpack_wheel(wheel, work / "unpacked")
+                else:
+                    bundle = pull_oci(
+                        pin.base_url, pin.name, entry.version, work, access=access
+                    )
+                    if entry.pin_digest:
+                        actual = manifest_digest(
+                            pin.base_url, pin.name, entry.version, access=access
+                        )
+                        if actual != entry.pin_digest:
+                            raise FetchError(
+                                f"manifest digest is {actual}, "
+                                f"pinned {entry.pin_digest}"
+                            )
+            except DistributionError as exc:
+                raise FetchError(f"cannot fetch: {exc}") from exc
+            self._check_mirror_bundle(entry, pin, bundle, location, record)
+            store.install_tree(entry.uri, commit, bundle.tree, scope)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def _check_mirror_bundle(
+        self,
+        entry: CatalogueEntry,
+        pin: BundlePin,
+        bundle: ReleaseBundle,
+        location: str,
+        record: Optional[ReleaseRecord] = None,
+    ) -> None:
+        """Check that a cross-scheme mirror's bundle is the pinned release.
+
+        Under policy ``off`` a cross-scheme mirror is not used at all: a git
+        fetch by commit keeps the object-hash guarantee, a bundle fetched by
+        version does not.  Under any other policy the record the bundle
+        carries must verify with the pin's signers, and must name the pin's
+        version and commit, and the tree must match it.  A bundle that
+        carries no record of its own is checked against ``record``, the one
+        the record phase verified.
+
+        Raises:
+            FetchError: If the bundle is not the pin's release, or if a
+                cross-scheme mirror is offered under policy ``off``.
+        """
+        if self.settings.catalogue_policy == "off":
+            raise FetchError(
+                f"cross-scheme mirror {location} needs a verified release "
+                "record; it is not used under catalogue policy off"
+            )
+        if bundle.record_json:
+            signers = self._signers(entry)
+            if not signers:
+                raise FetchError("no trusted signers are configured")
+            errors, signer, record, _verified = self._check_record(
+                entry, bundle.record_json, bundle.signature, signers
+            )
+            if errors or signer is None or record is None:
+                raise FetchError(
+                    "; ".join(errors) or "the bundle carries no signed release record"
+                )
+            package_error = self._package_error(pin, record)
+            if package_error:
+                raise FetchError(package_error)
+        elif record is None:
+            raise FetchError("the bundle carries no signed release record")
+        try:
+            verify_tree(bundle.tree, record)
+        except ReleaseError as exc:
+            raise FetchError(str(exc)) from exc
+
     def open(self, entry: CatalogueEntry, override: bool = False) -> OpenCatalogue:
         """Open a pinned catalogue: read its record, then fetch its tree.
 
@@ -537,6 +788,15 @@ class CatalogueResolver:
                     entry.version,
                     entry.commit,
                 )
+            if scheme == "git+http" and not is_loopback_host(
+                catalogue_host(entry.uri)
+            ):
+                raise CatalogueError(
+                    entry.key or entry.uri,
+                    "git+http is allowed only for loopback hosts",
+                    entry.version,
+                    entry.commit,
+                )
             if entry.is_development_pin or override:
                 return self._record_development_pin(entry, override)
             rec = self._record_git(entry)
@@ -573,16 +833,19 @@ class CatalogueResolver:
         """
         entry = rec.entry
         if entry.is_file:
-            return OpenCatalogue(entry, rec.root, None, UNRELEASED)
+            return OpenCatalogue(entry, rec.root, None, UNRELEASED, location=entry.uri)
         record = rec.record
         errors = list(rec.errors)
         root = rec.root
+        location = rec.location
         if root is None:
             store = self.store()
             scope = self._scope(entry)
             credential = self._credential(entry)
             try:
-                store.fetch(entry.uri, rec.commit, scope, credential)
+                location = self._fetch_tree(
+                    entry, rec.commit, scope, credential, record=record
+                )
             except FetchError as exc:
                 raise CatalogueError(
                     entry.name,
@@ -636,6 +899,7 @@ class CatalogueResolver:
             approver=rec.approver,
             approval_source=rec.approval_source,
             commit=commit,
+            location=location,
         )
 
     def _verify_tree_cached(
@@ -734,6 +998,7 @@ class CatalogueResolver:
             key=commit,
             cache_uri=entry.uri,
             root=root,
+            location=entry.uri,
         )
 
     def _record_file(self, entry: CatalogueEntry) -> CatalogueRecord:
@@ -767,7 +1032,10 @@ class CatalogueResolver:
 
         host = catalogue_host(entry.uri)
         allowed = {h.lower() for h in self.settings.catalogue_allowed_hosts}
-        if host not in allowed:
+        # A mirrored pin is never fetched from its own uri, so its own host
+        # is never reached: the mirror's locations are checked instead, by
+        # the tree fetch.
+        if self._mirror(entry) is None and host not in allowed:
             raise fail(f"host {host or '(none)'!r} is not in catalogue_allowed_hosts")
         policy = self.settings.catalogue_policy
         sources = [] if policy == "off" else self._record_sources(entry)
@@ -799,7 +1067,7 @@ class CatalogueResolver:
             # Nothing is fetched or verified: the tree is the record, so it
             # is fetched eagerly.
             try:
-                store.fetch(entry.uri, entry.commit, scope, credential)
+                location = self._fetch_tree(entry, entry.commit, scope, credential)
             except FetchError as exc:
                 raise fail(f"cannot fetch: {exc}") from exc
             root = store.tree_dir(entry.uri, entry.commit, scope)
@@ -818,6 +1086,7 @@ class CatalogueResolver:
                 key=entry.commit,
                 cache_uri=entry.uri,
                 root=root,
+                location=location,
             )
         signers = self._signers(entry)
         approvers = self._approvers(entry) if require_approval else []
@@ -1352,6 +1621,7 @@ class CatalogueResolver:
                     cache_uri=uri,
                     root=install(),
                     check_tree=True,
+                    location=entry.uri,
                 )
             signers = self._signers(entry)
             approvers = self._approvers(entry) if require_approval else []
@@ -1450,6 +1720,7 @@ class CatalogueResolver:
                 source=record.source if record is not None else "",
                 root=root,
                 check_tree=record is not None,
+                location=entry.uri,
             )
         finally:
             if work is not None:

@@ -22,6 +22,7 @@ import logging
 import os
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -41,6 +42,11 @@ _MODES = (MODE_STANDALONE, MODE_SHARED)
 
 ServerMode = Literal["standalone", "shared"]
 CataloguePolicy = Literal["fail", "warn", "off"]
+
+#: Hosts a ``git+http`` mirror location may use: plain-HTTP git carries no
+#: transport security, so it is allowed only where the network is the machine
+#: itself (the same rule a ``git+http`` catalogue pin follows).
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
 class CatalogueSignerConfig(BaseModel):
@@ -191,6 +197,103 @@ class CatalogueRecordSourcesConfig(BaseModel):
         return self
 
 
+class CatalogueMirrorConfig(BaseModel):
+    """A mirror of a catalogue repo: where to fetch it instead.
+
+    ``source`` names the repo mirrored; a pin whose uri names the same source
+    (compared with
+    :func:`gbcommon.catalogue.source.same_source`) is fetched only from the
+    mirror's ``locations``, in order, never from its own uri.  The tree is
+    still stored under the pin's uri, and its signers, record sources,
+    approvals and store key are unchanged.  A private pin (one with a
+    ``credential``) is never mirrored.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    source: str
+    """The repo mirrored, in any git uri form (canonicalised at load)."""
+
+    locations: List[str] = Field(min_length=1)
+    """Where to fetch it from, in order: catalogue uris of any scheme, none
+    of them local and none of them pinned (no version, commit or digest);
+    a ``git+http`` location must be on a loopback host.  A location of the
+    pin's own scheme is fetched by the pinned commit or digest; one of
+    another scheme (PyPI, OCI) is fetched by the pinned version and must
+    carry the signed release record naming the commit."""
+
+    @field_validator("source")
+    @classmethod
+    def _validate_source(cls, value: str) -> str:
+        """The source must be a usable git repo uri.
+
+        A source that cannot be canonicalised would silently match nothing,
+        and a relative local path would resolve against the server's working
+        directory, so both are refused at configuration time.
+        """
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("source must be a non-empty git URI")
+        canonical_source(value)
+        if is_relative_local_source(value):
+            raise ValueError(
+                f"source {value!r} is a relative local path; "
+                "a file source must be absolute"
+            )
+        return value
+
+    @field_validator("locations")
+    @classmethod
+    def _validate_locations(cls, values: List[str]) -> List[str]:
+        """Every location must be a remote, unpinned catalogue uri.
+
+        A ``file:`` location would bypass the host allowlist (and an
+        air-gap), and a pinned one would be fetched by something other than
+        the pinned commit or digest; both are refused at configuration time.
+        A ``git+http`` location is refused unless its host is loopback, where
+        plain-HTTP git is harmless.  User information, a query and a fragment
+        are refused too: a location is echoed in errors and lineage, so it
+        must carry no credential.
+        """
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("location must be a non-empty catalogue URI")
+            text = value.strip()
+            if "://" not in text:
+                raise ValueError(
+                    f"location {value!r} must be an absolute URI with a scheme"
+                )
+            parsed = urlparse(text)
+            if parsed.scheme.rsplit("+", 1)[-1].lower() == "file":
+                raise ValueError(f"location {value!r} must not be a file URI")
+            if (
+                parsed.scheme.lower() == "git+http"
+                and (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS
+            ):
+                raise ValueError(
+                    f"location {value!r}: git+http is allowed only for "
+                    "loopback hosts"
+                )
+            if (
+                parsed.username is not None
+                or parsed.password is not None
+                or "@" in parsed.netloc
+            ):
+                raise ValueError(
+                    f"location {value!r} must not hold user information"
+                )
+            if parsed.query or parsed.fragment:
+                raise ValueError(
+                    f"location {value!r} must not have a query or fragment"
+                )
+            if "==" in parsed.path:
+                raise ValueError(f"location {value!r} must not carry a version")
+            if "@" in parsed.path:
+                raise ValueError(
+                    f"location {value!r} must not carry a commit or digest"
+                )
+        return values
+
+
 class GBServerDeploymentSettings(BaseModel):
     """Per-deployment server settings. Defaults are for a local standalone server."""
 
@@ -274,6 +377,14 @@ class GBServerDeploymentSettings(BaseModel):
     """Where each catalogue's release records are published (YAML only),
     keyed by the identity URI of a pin."""
 
+    catalogue_mirrors: List[CatalogueMirrorConfig] = []
+    """Mirrors of catalogue repos (YAML only): a pin whose repo a mirror's
+    ``source`` names is fetched only from that mirror's ``locations``, in
+    order; a location of the pin's scheme by its pinned commit or digest,
+    one of another scheme by its version (the signed record it carries must
+    name the pinned commit).  Its signers, record sources, approvals and
+    store key stay the pin's.  A private pin is never mirrored."""
+
     catalogue_policy: CataloguePolicy = "fail"
     """``fail``: a catalogue that does not verify fails the build; ``warn``: the
     failure is logged and recorded in lineage, and the build continues; ``off``:
@@ -352,6 +463,7 @@ YAML_ONLY_FIELDS = {
     "catalogue_trusted_signers",
     "catalogue_record_sources",
     "catalogue_approvers",
+    "catalogue_mirrors",
 }
 
 _BOOL_FIELDS = {

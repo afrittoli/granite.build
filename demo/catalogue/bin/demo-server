@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# demo-server start|stop|status|restart -- a standalone gbserver for the
-# catalogue scenarios, on its own port and with its own home and data dirs, so
-# it never touches a gbserver you run for other work.
+# demo-server start|stop|status|restart|store-dir|clear-store -- a standalone
+# gbserver for the catalogue scenarios, on its own port and with its own home
+# and data dirs, so it never touches a gbserver you run for other work.
 #
 # The server trusts the demo CI keys (acme-ci, granite-ci), reads release
 # records from the records repos, and allows catalogues from localhost only.
@@ -28,11 +28,13 @@ case "$SERVER_PROFILE" in
     SERVER_PORT=${DEMO_SERVER_PORT:-8091}
     SERVER_DIR="$STATE_DIR/server"
     DEVELOPMENT_SERVER=true
+    CATALOGUE_REQUIRE_APPROVAL=false
     ;;
   production)
     SERVER_PORT=${DEMO_SERVER_PORT_PRODUCTION:-8092}
     SERVER_DIR="$STATE_DIR/server-production"
     DEVELOPMENT_SERVER=false
+    CATALOGUE_REQUIRE_APPROVAL=true
     ;;
   *)
     die "unknown DEMO_SERVER_PROFILE: $SERVER_PROFILE (development or production)"
@@ -51,42 +53,160 @@ DEPLOYMENT="$SERVER_DIR/deployment.yaml"
 # from).  The community entry is a copy of acme's steps. The server expects its
 # releases to be signed by acme-ci; scenario 5 signs one with the mallory key,
 # which no signer entry trusts for that source.
+#
+# Only the production profile lists catalogue_mirrors: their locations are the
+# internal git host over git+http (accepted because 127.0.0.1 is loopback),
+# where bin/seed-repos and bin/promote mirror the public repos (the community
+# repo exists only as a local bare mirror under .state, so it is not mirrored).
+# The plain-http approvals and mirrors are demo-only: loopback, no transport
+# authentication.
+# The development profile fetches the git+file bare mirrors under .state
+# directly: a file: mirror location is refused at configuration time.
+# The approval sources follow the same split: the production profile reads
+# security/approvals from the internal git host over git+http (where bin/promote
+# records approvals; the repository is public, so the server needs no credential
+# to read it), the development profile from the git+file bare mirror under
+# .state.
+#
+# The production profile also accepts acme/eval-steps pinned by its public
+# source URI (git+http, loopback only), the form scenario 06 pins: the mirrors
+# match such a pin by source, but the signers' and approvers' catalogues and the
+# record sources match the pin's uri exactly, so they list the public URI too.
+# The pin's own host is never fetched - a mirrored pin is served from its
+# catalogue_mirrors locations only - and it is loopback like the internal host
+# (both 127.0.0.1), so it stays in catalogue_allowed_hosts.
+#
+# Scenario 06 also pins the same catalogue through the internal PyPI and OCI
+# mirrors (steps d and e).  A pypi or oci pin's identity uri is its uri without
+# the ==version or @digest, so the signers' and approvers' catalogues list the
+# mirror URIs in that form.  The wheel carries its own signed release record
+# and the OCI artifact serves record and approval from its referrers (both
+# pushed by bin/promote), so no record sources are configured for them; but a
+# pypi pin has no referrers, so its identity uri lists the approval sources
+# the git entries use (the internal approvals repo).
 write_deployment() {
   local out=${1:-$DEPLOYMENT}
   mkdir -p "$SERVER_DIR"
   local git="$STATE_DIR/git"
+  local internal="${INTERNAL_GIT_URL#*://}"
+  local public_acme="git+http://${PUBLIC_GIT_URL#*://}/acme/eval-steps.git"
+  local allowed_hosts="[localhost]"
+  local approvals="git+file://$git/security/approvals.git"
+  local mirrors=""
+  local prod_scopes=""
+  local public_records=""
+  if [[ "$SERVER_PROFILE" == "production" ]]; then
+    allowed_hosts="[localhost, 127.0.0.1]"
+    approvals="git+http://$internal/security/approvals.git"
+    # The identity uris of the internal PyPI package and OCI repository
+    # scenario 06 pins in steps d and e: the pin's uri without its ==version
+    # or @digest, the form signers, approvers and record sources match.
+    local public_pypi="pypi+$INTERNAL_PYPI_URL/simple/gb-catalogue-acme-eval"
+    local public_oci="oci://${INTERNAL_OCI_URL#*://}/mirrors/acme-eval-steps"
+    prod_scopes=$(cat <<EOF
+      - $public_acme
+      - $public_pypi
+      - $public_oci
+EOF
+)
+    mirrors=$(cat <<EOF
+catalogue_mirrors:
+  - source: $PUBLIC_GIT_URL/acme/eval-steps
+    locations:
+      - git+http://$internal/mirrors/acme-eval-steps.git
+  - source: $PUBLIC_GIT_URL/granite/core
+    locations:
+      - git+http://$internal/mirrors/granite-core.git
+EOF
+)
+    public_records=$(cat <<EOF
+  - uri: $public_acme
+    sources:
+      - kind: git
+        uri: git+file://$git/acme/eval-steps-releases.git
+    approval_sources:
+      - kind: git
+        uri: $approvals
+        path: approvals
+  - uri: $public_pypi
+    approval_sources:
+      - kind: git
+        uri: $approvals
+        path: approvals
+EOF
+)
+  fi
   cat >"$out" <<EOF
 catalogues_enabled: true
 catalogue_store_dir: $SERVER_DIR/store
-catalogue_allowed_hosts: [localhost]
+catalogue_allowed_hosts: $allowed_hosts
 catalogue_policy: fail
 development_server: $DEVELOPMENT_SERVER
+catalogue_require_approval: $CATALOGUE_REQUIRE_APPROVAL
 catalogue_trusted_signers:
   - name: acme-ci
     public_key_file: $STATE_DIR/keys/acme-ci.pub
     catalogues:
       - git+file://$git/acme/eval-steps.git
+$prod_scopes
       - git+file://$git/community/eval-steps.git
     sources:
       - $PUBLIC_GIT_URL/acme/eval-steps
       - $PUBLIC_GIT_URL/community/eval-steps
-  - name: granite-ci
-    public_key_file: $STATE_DIR/keys/granite-ci.pub
-    catalogues: [git+file://$git/granite/core.git]
-    sources: [$PUBLIC_GIT_URL/granite/core]
+  - name: org-security
+    public_key_file: $STATE_DIR/keys/org-security.pub
+    catalogues:
+      - git+file://$git/acme/eval-steps.git
+$prod_scopes
+      - git+file://$git/community/eval-steps.git
+      - git+file://$git/granite/core.git
+    sources:
+      - $PUBLIC_GIT_URL/acme/eval-steps
+      - $PUBLIC_GIT_URL/community/eval-steps
+      - $PUBLIC_GIT_URL/granite/core
+# The production profile requires an approval of every release.  bin/promote
+# signs approvals with the org-security key, so org-security is the approver
+# (its key differs from the release signer's, which approval verification
+# requires), scoped like its trusted-signer entry.
+catalogue_approvers:
+  - name: org-security
+    public_key_file: $STATE_DIR/keys/org-security.pub
+    catalogues:
+      - git+file://$git/acme/eval-steps.git
+$prod_scopes
+      - git+file://$git/community/eval-steps.git
+      - git+file://$git/granite/core.git
+    sources:
+      - $PUBLIC_GIT_URL/acme/eval-steps
+      - $PUBLIC_GIT_URL/community/eval-steps
+      - $PUBLIC_GIT_URL/granite/core
 catalogue_record_sources:
   - uri: git+file://$git/acme/eval-steps.git
     sources:
       - kind: git
         uri: git+file://$git/acme/eval-steps-releases.git
+    approval_sources:
+      - kind: git
+        uri: $approvals
+        path: approvals
+$public_records
   - uri: git+file://$git/granite/core.git
     sources:
       - kind: git
         uri: git+file://$git/granite/core-releases.git
+    approval_sources:
+      - kind: git
+        uri: $approvals
+        path: approvals
   - uri: git+file://$git/community/eval-steps.git
     sources:
       - kind: git
         uri: git+file://$git/community/eval-steps-releases.git
+    approval_sources:
+      - kind: git
+        uri: $approvals
+        path: approvals
+$mirrors
 EOF
 }
 
@@ -168,5 +288,15 @@ case "${1:-}" in
   status) if is_up; then echo "up $SERVER_URL"; else echo down; exit 1; fi ;;
   url) echo "$SERVER_URL" ;;
   space-dir) echo "$SPACE_DIR" ;;
-  *) die "usage: demo-server start|stop|restart|status|url|space-dir" ;;
+  store-dir) echo "$SERVER_DIR/store" ;;
+  clear-store)
+    # Empty the profile's catalogue store: a tree left there by an earlier
+    # run is served with no fetch (and so no mirror location), and the
+    # scenarios assert where a pin was fetched from.  Only this directory is
+    # removed - never anything else under .state - and the server opens the
+    # store per request, so it needs no stop/start around it.
+    rm -rf "$SERVER_DIR/store"
+    log "cleared the catalogue store at $SERVER_DIR/store"
+    ;;
+  *) die "usage: demo-server start|stop|restart|status|url|space-dir|store-dir|clear-store" ;;
 esac

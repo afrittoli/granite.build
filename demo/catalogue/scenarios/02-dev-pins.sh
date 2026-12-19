@@ -139,14 +139,6 @@ gb catalogue unmap "$space" acme-eval
 show_mappings
 
 say "A production server runs the same catalogue settings with development_server: false."
-prod() { DEMO_SERVER_PROFILE=production bash "$DEMO_BIN/demo-server" "$@"; }
-prod_url=$(prod url)
-gb_prod() {
-  mkdir -p "$STATE_DIR/cli-production"
-  printf '{"failed": true, "checked_at": %s}\n' "$(date +%s)" \
-    >"$STATE_DIR/cli-production/version_check.json"
-  GB_CONFIG="$STATE_DIR/cli-production" GBSERVER_HOST="$prod_url" gb_cli "$@"
-}
 trap 'prod stop' EXIT
 prod start
 prod_space=$(prod space-dir)/space.yaml

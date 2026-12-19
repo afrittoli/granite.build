@@ -58,6 +58,20 @@ logger = get_logger(__name__)
 #: ``git+file`` catalogues count as this host for the allowlist.
 LOCAL_HOST = "localhost"
 
+#: Hosts a ``git+http`` catalogue pin or mirror location may be fetched from:
+#: plain-HTTP git carries no transport security, so it is allowed only where
+#: the network is the machine itself.
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def is_loopback_host(host: str) -> bool:
+    """Whether ``host`` is loopback (``git+http`` is allowed only there).
+
+    ``localhost`` is trusted to resolve to a loopback address; production
+    should name ``127.0.0.1`` or ``::1`` instead.
+    """
+    return (host or "").strip().lower() in _LOOPBACK_HOSTS
+
 #: The store scope of a public catalogue's trees: shared by every space.
 SHARED_SCOPE = "shared"
 
@@ -94,15 +108,50 @@ def space_scope(space_name: str) -> str:
     return f"space-{digest[:16]}"
 
 
+def _allowed_protocols(args: List[str]) -> str:
+    """The git protocols a command may use: ``http`` only for a loopback URL.
+
+    The one URL a fetch or ls-remote names is in ``args``; without the limit
+    git would also follow a plain-HTTP ``http::`` redirect, so HTTP stays off
+    unless the URL being fetched is loopback.
+    """
+    for arg in args:
+        if "://" in arg:
+            host = (urlparse(arg).hostname or "").lower()
+            if is_loopback_host(host):
+                return "file:https:ssh:http"
+            return "file:https:ssh"
+    return "file:https:ssh"
+
+
 def _run_git(args: List[str], cwd: Path, env: Mapping[str, str]) -> bytes:
     full_env = {
         **os.environ,
-        # Never prompt, never read a user's config, only the transports we use.
+        # Never prompt, never read a user's or the system's git config (a
+        # url.*.insteadOf there could rewrite a loopback URL to a remote
+        # host), only the transports we use.  Credentials still work: they
+        # travel in the GIT_CONFIG_KEY_n/VALUE_n env entries, which git
+        # reads regardless of the config files being off.
         "GIT_TERMINAL_PROMPT": "0",
-        "GIT_ALLOW_PROTOCOL": "file:https:ssh",
+        "GIT_ALLOW_PROTOCOL": _allowed_protocols(args),
         "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
         **env,
     }
+    # An allowed host must not redirect git to a disallowed one: no
+    # http.followRedirects.  Append to any GIT_CONFIG_* already set (a
+    # credential's extraHeader) rather than replace it.
+    try:
+        config_count = int(full_env.get("GIT_CONFIG_COUNT", "0") or "0")
+    except ValueError:
+        config_count = 0
+    full_env.update(
+        {
+            "GIT_CONFIG_COUNT": str(config_count + 1),
+            f"GIT_CONFIG_KEY_{config_count}": "http.followRedirects",
+            f"GIT_CONFIG_VALUE_{config_count}": "false",
+        }
+    )
     try:
         done = subprocess.run(  # noqa: S603
             ["git", *args],
@@ -121,11 +170,6 @@ def _run_git(args: List[str], cwd: Path, env: Mapping[str, str]) -> bytes:
             f"git {args[0]} failed: {message[-1] if message else done.returncode}"
         )
     return done.stdout
-
-
-#: The environment of an anonymous fetch: no user or global git config, so no
-#: credential helper can supply a token.
-_ANONYMOUS_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
 
 def _fetch_urls(
@@ -151,15 +195,20 @@ def _fetch_urls(
     if parsed.scheme == "git+file":
         return [("file", "file://" + path, {})]
     host = parsed.hostname or ""
-    netloc = host + (f":{parsed.port}" if parsed.port else "")
+    # urlparse strips the brackets of an IPv6 host; a URL netloc needs them.
+    bracketed = f"[{host}]" if ":" in host else host
+    netloc = bracketed + (f":{parsed.port}" if parsed.port else "")
     https_url = f"https://{netloc}{path}"
     attempts: List[Tuple] = []
     if anonymous:
         if parsed.scheme not in ("git+https", "git+ssh"):
             raise FetchError(f"unsupported catalogue uri scheme {parsed.scheme!r}")
-        return [("anonymous", https_url, dict(_ANONYMOUS_ENV))]
+        # Anonymous: no credential env at all.  _run_git keeps every fetch
+        # off the user's and the system's git config, so no credential
+        # helper or insteadOf rewrite applies here either.
+        return [("anonymous", https_url, {})]
 
-    def https_attempts() -> None:
+    def remote_attempts(url: str) -> None:
         if credential is not None:
             tokens: List[Optional[GitToken]] = [credential]
         else:
@@ -169,13 +218,20 @@ def _fetch_urls(
             attempts.append(
                 (
                     token.label if token else "anonymous",
-                    https_url,
+                    url,
                     git_auth_env(host, token.token if token else None),
                 )
             )
 
     if parsed.scheme == "git+https":
-        https_attempts()
+        remote_attempts(https_url)
+    elif parsed.scheme == "git+http":
+        # Plain-HTTP git is allowed only on loopback hosts (an internal git
+        # host of a demo or an air-gapped deployment): anywhere else it would
+        # fetch the catalogue, and any token, in the clear.
+        if not is_loopback_host(host):
+            raise FetchError("git+http is allowed only for loopback hosts")
+        remote_attempts(f"http://{netloc}{path}")
     elif parsed.scheme == "git+ssh":
         transport = get_git_transport()
         user = parsed.username or "git"
@@ -183,7 +239,7 @@ def _fetch_urls(
             port = f":{parsed.port}" if parsed.port else ""
             attempts.append(("ssh", f"ssh://{user}@{host}{port}{path}", {}))
         if transport != GitTransport.SSH:
-            https_attempts()
+            remote_attempts(https_url)
     else:
         raise FetchError(f"unsupported catalogue uri scheme {parsed.scheme!r}")
     return attempts
@@ -197,7 +253,8 @@ def fetch_git_files(uri: str, paths: Sequence[str]) -> List[bytes]:
     else anonymous.  A catalogue's ``credential`` never applies here.
 
     Args:
-        uri: The repo uri (``git+https``, ``git+ssh`` or ``git+file``).
+        uri: The repo uri (``git+https``, ``git+ssh``, ``git+file`` or ``git+http`` on
+            loopback hosts only).
         paths: Paths of files inside the repo.
 
     Returns:
@@ -243,7 +300,8 @@ def fetch_git_record(uri: str, path: str, version: str) -> Tuple[bytes, str]:
     default branch with :func:`fetch_git_files`.
 
     Args:
-        uri: The records repo uri (``git+https``, ``git+ssh`` or ``git+file``).
+        uri: The records repo uri (``git+https``, ``git+ssh``, ``git+file`` or ``git+http`` on
+            loopback hosts only).
         path: The directory holding the records inside the repo ("" for root).
         version: The pinned version.
 
@@ -461,6 +519,7 @@ class CatalogueStore:
         scope: str = SHARED_SCOPE,
         credential: Optional[GitToken] = None,
         anonymous: bool = False,
+        locations: Optional[Sequence[str]] = None,
     ) -> None:
         """Fetch the tree of ``commit`` if it is missing under ``scope``.
 
@@ -469,12 +528,18 @@ class CatalogueStore:
         record sources instead.
 
         Args:
-            uri: The catalogue uri (``git+https``, ``git+ssh`` or ``git+file``).
+            uri: The catalogue uri (``git+https``, ``git+ssh``, ``git+file`` or ``git+http`` on
+            loopback hosts only).
             commit: The pinned commit.
             scope: The store scope (``shared``, or a space's own scope).
             credential: The token of a private catalogue's credential secret;
                 None for the public rule (service token, then anonymous).
             anonymous: Fetch with no credential at all (see :func:`_fetch_urls`).
+            locations: Mirror locations to fetch from, in order, instead of
+                ``uri`` itself: the tree is still stored under ``uri``, and
+                each location is fetched with the public rule for its own
+                host (a mirror is never a private pin).  None means fetch
+                from ``uri``.
 
         Raises:
             FetchError: If the commit cannot be fetched.
@@ -486,16 +551,21 @@ class CatalogueStore:
         work = Path(tempfile.mkdtemp(dir=base, prefix=".fetch-"))
         try:
             errors = []
-            for label, url, env in _fetch_urls(uri, credential, anonymous):
-                try:
-                    self._fetch_from(url, env, work, commit)
-                except FetchError as exc:
-                    errors.append(f"{label}: {exc}")
-                    shutil.rmtree(work, ignore_errors=True)
-                    work.mkdir()
-                    continue
-                self._install(uri, commit, work, scope)
-                return
+            sources = [uri] if locations is None else locations
+            # A mirror location never uses a space secret: only the public
+            # rule (its own host's service token, else anonymous).
+            token = credential if locations is None else None
+            for source in sources:
+                for label, url, env in _fetch_urls(source, token, anonymous):
+                    try:
+                        self._fetch_from(url, env, work, commit)
+                    except FetchError as exc:
+                        errors.append(f"{label}: {exc}")
+                        shutil.rmtree(work, ignore_errors=True)
+                        work.mkdir()
+                        continue
+                    self._install(uri, commit, work, scope)
+                    return
             raise FetchError("; ".join(errors) or "no way to fetch")
         finally:
             shutil.rmtree(work, ignore_errors=True)
@@ -513,7 +583,8 @@ class CatalogueStore:
         attempts as :meth:`fetch`.
 
         Args:
-            uri: The catalogue uri (``git+https``, ``git+ssh`` or ``git+file``).
+            uri: The catalogue uri (``git+https``, ``git+ssh``, ``git+file`` or ``git+http`` on
+            loopback hosts only).
             branch: The branch name.
             credential: As for :meth:`fetch`.
             anonymous: As for :meth:`fetch`.
