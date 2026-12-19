@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import logging
 from typing import Any, List, Optional
 
@@ -32,6 +33,25 @@ def _response_detail(response) -> Any:
     if isinstance(body, dict):
         return body.get("detail") or body.get("error", "")
     return body
+
+
+def format_error_detail(detail: Any) -> str:
+    """Render a gbserver error ``detail`` for a CLI message.
+
+    FastAPI usually sends a string, but validation failures can be a list or
+    dict; JSON keeps those readable instead of Python's repr.
+    """
+    if isinstance(detail, str):
+        return detail
+    try:
+        return json.dumps(detail)
+    except (TypeError, ValueError):
+        return str(detail)
+
+
+def gbserver_error_reason(status_code: Any, detail: Any) -> str:
+    """The CLI reason for a refused gbserver call, keeping the HTTP status."""
+    return f"gbserver returned '{status_code} {format_error_detail(detail)}'."
 
 
 def gb_server_request(
@@ -659,19 +679,14 @@ def validate_build(
     }
 
     response = requests.post(url=validate_url, headers=headers, json=body)
-    # if response.status_code == 400:
-    #     raise HTTPException(
-    #         status_code=response.status_code, detail=response.json().get("errors", "")
-    #     )
-    # elif 400 < response.status_code < 600:
-    #     raise HTTPException(
-    #         status_code=response.status_code, detail=response.json().get("detail", "")
-    #     )
 
     if response.status_code == 401:
         raise GBServerAuthError(_response_detail(response))
     if response.status_code >= 400 and response.status_code != 422:
-        response.raise_for_status()
+        # Raise the structured error (as gb_server_request does) so the
+        # caller can report the server's ``detail`` rather than only
+        # "400 Client Error: Bad Request for url: ...".
+        raise gbserver_http_error(response.status_code, _response_detail(response))
 
     resp = response.json()
 
@@ -718,7 +733,7 @@ def make_gbserver_call(gbserver_call, callback=None, final_command=None):
                 callback_event="error",
                 callback_args={
                     "steps": 1,
-                    "reason": f"gbserver returned '{e.status_code} {e.detail}'.",
+                    "reason": gbserver_error_reason(e.status_code, e.detail),
                 },
             )
         return None

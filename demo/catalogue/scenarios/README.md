@@ -6,9 +6,9 @@ output, and checks every outcome it claims. It exits non-zero when an outcome
 does not happen, including a refusal that does not happen. Scripts are safe to
 run more than once.
 
-Numbers follow the scenario list in the demo design notes. Scenarios 2, 6, 7,
-8, 9 and 10 come with later work (contract diff on pull requests, restricted
-networks, recipes, development without a release, inner source, advisories).
+Numbers follow the scenario list in the demo design notes. Scenarios 6, 7, 8,
+9 and 10 come with later work (contract diff on pull requests, restricted
+networks, recipes, inner source, advisories).
 
 ## What they need running
 
@@ -18,7 +18,11 @@ networks, recipes, development without a release, inner source, advisories).
   catalogue store under `.state/server`, and never touches another gbserver.
   Its settings trust the demo keys `acme-ci` and `granite-ci`, read release
   records from the records repositories, allow catalogues from `localhost`
-  only, and fail a build whose catalogue does not verify.
+  only, and fail a build whose catalogue does not verify. It is a development
+  server (`development_server: true`), so it also accepts the unreleased pins
+  scenario 2 uses. `DEMO_SERVER_PROFILE=production bin/demo-server start` runs
+  a second server on `127.0.0.1:8092`, under `.state/server-production`, with
+  `development_server: false`.
 - The CLI of this checkout (`bin/gb`) with its own config dir, `.state/cli`.
   Set `GB_PYTHON` to a Python that has the project installed, or keep a
   `.venv` at the repository root.
@@ -50,6 +54,16 @@ sets `limit: -1` and misspells `threshold`. `gb build validate` and
 `gb build start` both report the two errors, naming the step and each field,
 and no job runs.
 
+**2. Development pins** (`02-dev-pins.sh`). On a development server, the space
+pins `acme-eval` to branch `main` with `gb catalogue add --branch main`: a
+build runs `eval/toy-accuracy@1` from the branch head, and its lineage records
+the branch, the served commit, an empty version and `signer: unreleased`. A
+second run overrides the step with a local working tree (`gb build start
+--with-step eval/toy-accuracy=file:///...`) whose edit shows in `results.json`
+and in lineage as `override: true`. A production server
+(`development_server: false`) then refuses both: a build carrying the override
+at validation, and a space pinned to the branch when it loads the space.
+
 **4. Pin and run** (`04-pin-and-run.sh`). The space pins the latest release
 by version and commit (written into `space.yaml`; `gb catalogue add` comes
 with a later task). A build runs `eval/toy-accuracy@1`; the script shows the
@@ -72,7 +86,7 @@ running a dry-run `gb catalogue release` (scratch copy, throwaway key)
 changes the content hash of both steps, so both ship in the next catalogue
 release under one version.
 
-`run-all.sh` runs them in the order 3, 1, 4, 5, 11 and prints a summary.
+`run-all.sh` runs them in the order 3, 1, 2, 4, 5, 11 and prints a summary.
 
 ## Results
 
