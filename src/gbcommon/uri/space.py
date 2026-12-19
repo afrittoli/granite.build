@@ -128,15 +128,30 @@ class SpaceURI(URI):
         # raises ``Ambiguous space uri``.  See _resolve_step_by_base_order.
         pinned: Optional[str] = None
         if uri_suffix.startswith(STEPS_PREFIX):
+            # ``steps/gb:<step>`` names the reserved default catalogue: it must
+            # resolve exactly as the unqualified ``steps/<step>`` does from the
+            # space's own steps/, base_uris and builtins, and never search the
+            # space's pinned catalogues.  Strip the qualifier here so the
+            # base-order search and the fallback below see the plain step.
+            gb_qualified = STEPS_PREFIX + "gb:"
+            default_only = False
+            if uri_suffix.startswith(gb_qualified):
+                step_suffix = uri_suffix[len(gb_qualified) :]
+                if step_suffix and not step_suffix.startswith("/"):
+                    uri_suffix = STEPS_PREFIX + step_suffix
+                    default_only = True
             # Pinned catalogues come first; only a step none of them has goes on
-            # to the base_uris.
+            # to the base_uris.  A ``gb:`` qualified step skips them entirely.
             # Check for qualified syntax: steps/<catalogue>:<step>[@<major>][/<rest>]
             # The ':' only appears in the first segment after 'steps/'.
-            catalogue_step = SpaceURI._resolve_qualified_or_unqualified_catalogue_step(
-                uri_suffix, uristr
-            )
-            if catalogue_step is not None:
-                return catalogue_step  # type: ignore[return-value]
+            if not default_only:
+                catalogue_step = (
+                    SpaceURI._resolve_qualified_or_unqualified_catalogue_step(
+                        uri_suffix, uristr
+                    )
+                )
+                if catalogue_step is not None:
+                    return catalogue_step  # type: ignore[return-value]
             try:
                 chosen = SpaceURI._resolve_step_by_base_order(uri_suffix)
             except _PinnedStepExcluded as excluded:

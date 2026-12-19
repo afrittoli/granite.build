@@ -759,7 +759,17 @@ class CataloguePool:
             candidates: List[CatalogueEntry] = []
             for entry in self.entries:
                 record = self._record(entry)
-                if record is not None and record.catalogue == namespace:
+                if record.record is not None:
+                    catalogue = record.record.catalogue
+                else:
+                    # No release record (a development pin, a live file://
+                    # tree): the tree's catalogue.yaml names it, the way
+                    # _derived_key names a keyless entry.
+                    root = record.root
+                    if root is None:
+                        root = self._open(entry).root
+                    catalogue = _tree_catalogue_name(root)
+                if catalogue == namespace:
                     candidates.append(entry)
             if not candidates:
                 raise CatalogueError(
