@@ -190,7 +190,12 @@ def test_tampered_tree_is_refused(tmp_path, released, registry):
     )
     with pytest.raises(CatalogueError, match="hash"):
         _open(tmp_path, released, digest)
-    assert not list((tmp_path / "store").glob("shared/*/sha256-*"))
+    # NS-2: the record passed, so the bundle is installed; only verify_tree
+    # fails, and that result is not cached (no tree.json).  The old
+    # expectation of an empty store belonged to the monolithic open().
+    store = tmp_path / "store"
+    assert list(store.glob("shared/*/sha256-*/catalogue.yaml"))
+    assert not list(store.glob("shared/*/sha256-*.meta/*.tree.json"))
     with pytest.raises(CatalogueError, match="hash"):
         _open(tmp_path, released, digest, catalogue_policy="off")
 

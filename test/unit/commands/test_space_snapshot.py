@@ -690,6 +690,7 @@ def _run_catalogue_space(env, tmp_path: Path, released, broken: bool = False):
                 str(space),
                 "--space-ref",
                 "gbspace-config",
+                "--create",
             ],
         )
 
