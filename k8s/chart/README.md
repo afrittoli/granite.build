@@ -27,6 +27,40 @@ helm delete --namespace $LLMB_NAMESPACE $LLMB_RELEASE_NAME
   and empty values are skipped. Build-runner pods get them from the server.
 - The main secret (below). Never commit a values file that holds raw secret values.
 
+## Catalogues
+
+The `catalogues:` values configure catalogue resolution
+([docs](../../docs/configuration/deployment.md)). `enabled`, `storeDir`, `allowedHosts`,
+`policy` and `requireApproval` reach every gbserver component as `GBSERVER_CATALOGUE_*` env;
+a `deploymentSettings` entry or a component's own `env` wins on a clash.
+
+`trustedSigners`, `recordSources` and `approvers` are YAML-only server settings: they cannot
+be env vars, so the chart renders them into a `gbserver-deployment-config.yaml` key of the
+configmap, mounts that file in every component and points `GBSERVER_DEPLOYMENT_CONFIG` at
+it — which needs `configmaps.enable: true`. Their entries use the server's YAML keys
+verbatim:
+
+```yaml
+catalogues:
+  trustedSigners:
+    - name: acme-ci
+      public_key_file: /etc/gbserver/catalogue-keys/acme-ci.pub
+      catalogues: [git+https://github.com/acme/eval-steps]
+  recordSources:
+    - uri: git+https://github.com/acme/eval-steps
+      sources:
+        - kind: git
+          uri: git+https://github.com/acme/eval-steps-releases
+  approvers:
+    - name: org-security
+      public_key_file: /etc/gbserver/catalogue-keys/org-security.pub
+```
+
+`catalogues.signerKeysSecret` names an existing Kubernetes Secret (the chart does not
+create it) whose keys are the signers' and approvers' PEM public keys; every component
+mounts it read-only at `/etc/gbserver/catalogue-keys`, so `public_key_file` entries point
+there — one file per key of the Secret.
+
 ## Release name
 
 Resource names include `.Release.Name`, so several releases can share a namespace. A release name must
