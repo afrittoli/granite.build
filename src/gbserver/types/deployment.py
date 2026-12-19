@@ -280,6 +280,10 @@ class GBServerDeploymentSettings(BaseModel):
     no release record is fetched and nothing is verified, the pinned commit's
     tree is served as released by nobody."""
 
+    catalogue_mappings_locked: bool = False
+    """Refuse a build's ``--catalogue`` mapping that differs from the space's
+    ``catalogue_mappings:`` default for the same namespace."""
+
     catalogue_require_approval: bool = False
     """Serve a released catalogue only with an approval of its release, signed
     by one of ``catalogue_approvers`` with a key other than the release's."""
@@ -338,6 +342,7 @@ ENV_VARS: Dict[str, str] = {
     "catalogue_allowed_hosts": "GBSERVER_CATALOGUE_ALLOWED_HOSTS",
     "catalogue_policy": "GBSERVER_CATALOGUE_POLICY",
     "catalogue_require_approval": "GBSERVER_CATALOGUE_REQUIRE_APPROVAL",
+    "catalogue_mappings_locked": "GBSERVER_CATALOGUE_MAPPINGS_LOCKED",
     "development_server": "GBSERVER_DEVELOPMENT_SERVER",
     "build_update": "GBSERVER_BUILD_UPDATE",
     "build_events": "GBSERVER_BUILD_EVENTS",
@@ -353,6 +358,7 @@ _BOOL_FIELDS = {
     "require_prod_safe_artifacts",
     "catalogues_enabled",
     "catalogue_require_approval",
+    "catalogue_mappings_locked",
     "development_server",
     "build_update",
     "build_events",

@@ -94,6 +94,12 @@ from gbcli.utils.utils import (
     get_current_epoch,
     remove_suffix,
 )
+from gbcommon.catalogue.mappings import (
+    CATALOGUE_MAPPINGS_FILE,
+    CatalogueMappingError,
+    dump_catalogue_mappings,
+    parse_catalogue_flags,
+)
 from gbcommon.catalogue.overrides import (
     STEP_OVERRIDES_FILE,
     StepOverrideError,
@@ -294,6 +300,8 @@ def build_start(
     dry_run: bool = False,
     save_build_file: Optional[str] = None,
     with_steps: Optional[Sequence[str]] = (),
+    catalogues: Optional[Sequence[str]] = (),
+    disambiguate_by_commit: bool = False,
 ) -> str:
 
     # --with-step <step>=<catalogue-uri>: parsed before anything else so a
@@ -302,6 +310,20 @@ def build_start(
         step_overrides = [parse_with_step(value) for value in with_steps or ()]
         overrides_text = dump_step_overrides(step_overrides) if step_overrides else None
     except StepOverrideError as e:
+        if callback is not None:
+            callback(callback_event="error", callback_args={"reason": str(e)})
+        return None
+
+    # --catalogue <namespace>=<key-or-source-uri>: parsed just as strictly, and
+    # for the same reason.
+    try:
+        catalogue_mappings = parse_catalogue_flags(catalogues)
+        mappings_text = (
+            dump_catalogue_mappings(catalogue_mappings, disambiguate_by_commit)
+            if catalogue_mappings or disambiguate_by_commit
+            else None
+        )
+    except CatalogueMappingError as e:
         if callback is not None:
             callback(callback_event="error", callback_args={"reason": str(e)})
         return None
@@ -427,6 +449,12 @@ def build_start(
         # the build and a restart uses them again.
         Path(experiment_folder, STEP_OVERRIDES_FILE).write_text(
             overrides_text, encoding="utf-8"
+        )
+    if mappings_text is not None:
+        # The namespace mappings travel in the build archive the same way, so
+        # a restart of the build resolves the same namespaces again.
+        Path(experiment_folder, CATALOGUE_MAPPINGS_FILE).write_text(
+            mappings_text, encoding="utf-8"
         )
 
     if callback and not quiet:
@@ -599,7 +627,23 @@ def build_validate(
     targets: Optional[tuple[str, ...]] = (),
     callback=None,
     validation_type: str = "static",
+    catalogues: Optional[Sequence[str]] = (),
+    disambiguate_by_commit: bool = False,
 ) -> Optional[Tuple]:
+    # --catalogue <namespace>=<key-or-source-uri>: parsed before anything else
+    # so a malformed value fails without contacting the server.
+    try:
+        catalogue_mappings = parse_catalogue_flags(catalogues)
+        mappings_text = (
+            dump_catalogue_mappings(catalogue_mappings, disambiguate_by_commit)
+            if catalogue_mappings or disambiguate_by_commit
+            else None
+        )
+    except CatalogueMappingError as e:
+        if callback is not None:
+            callback(callback_event="error", callback_args={"reason": str(e)})
+        return None
+
     try:
         ignore_git_global_config()
 
@@ -626,6 +670,12 @@ def build_validate(
         experiment_folder = prepare_build_local_contents(
             build_file_path, branch_name, filename
         )
+        if mappings_text is not None:
+            # The mappings travel in the validation archive, so the server
+            # resolves the build's namespaces the way `gb build start` would.
+            Path(experiment_folder, CATALOGUE_MAPPINGS_FILE).write_text(
+                mappings_text, encoding="utf-8"
+            )
         return validate_helper(
             github_token,
             quiet,
@@ -2954,11 +3004,17 @@ def validate_helper(
     # allocate memory to store build archive
     zip_buffer = io.BytesIO()
     overrides_path = Path(experiment_folder, STEP_OVERRIDES_FILE)
+    mappings_path = Path(experiment_folder, CATALOGUE_MAPPINGS_FILE)
+    extra_files = [
+        path
+        for path in (overrides_path, mappings_path)
+        if path.is_file()
+    ]
     build_archive = create_build_archive(
         build_yaml_path,
         zip_buffer,
         BUILD_FILENAME,
-        extra_files=[overrides_path] if overrides_path.is_file() else None,
+        extra_files=extra_files or None,
     )
 
     try:

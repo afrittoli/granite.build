@@ -132,6 +132,8 @@ pin() {
 }
 
 # pin_uri NAME URI VERSION COMMIT [CREDENTIAL] -- as pin, with an explicit URI.
+# It also drops catalogue_mappings: a saved namespace default names an entry of
+# the pins it was written for, not of the one pin written here.
 pin_uri() {
   local space
   space="$(bash "$DEMO_BIN/demo-server" space-dir)/space.yaml"
@@ -145,6 +147,7 @@ entry = {"name": name, "uri": uri, "version": version, "commit": commit}
 if credential:
     entry["credential"] = credential
 space["catalogues"] = [entry]
+space.pop("catalogue_mappings", None)
 open(path, "w").write(yaml.safe_dump(space, sort_keys=False))
 PY
 }
@@ -163,10 +166,32 @@ print(text.replace(sys.argv[2], ".state"))
 PY
 }
 
-# build_file NAME CONFIG_YAML -- write a one-target build running
-# eval/toy-accuracy@1 with CONFIG_YAML (an inline YAML mapping); prints the path.
+# show_mappings -- print the space's catalogue_mappings, paths shortened.
+show_mappings() {
+  local space
+  space="$(bash "$DEMO_BIN/demo-server" space-dir)/space.yaml"
+  show "cat space.yaml   # catalogue_mappings:"
+  gb_python - "$space" "$STATE_DIR" <<'PY'
+import sys
+import yaml
+space = yaml.safe_load(open(sys.argv[1]))
+text = yaml.safe_dump(
+    {"catalogue_mappings": space.get("catalogue_mappings", {})}, sort_keys=False
+)
+print(text.replace(sys.argv[2], ".state"))
+PY
+}
+
+# build_file NAME CONFIG_YAML [STEP_URI] -- write a one-target build running
+# eval/toy-accuracy@1 with CONFIG_YAML (an inline YAML mapping); prints the
+# path.  STEP_URI defaults to the qualified catalogue reference; pass an
+# unqualified name for a build whose --with-step override serves it (an
+# override applies to the unqualified name).  A catalogue step is named in the
+# qualified form space://steps/<catalogue>:<step>@<major>, with the catalogue's
+# record name.
 build_file() {
   local name=$1 config=$2
+  local step_uri=${3:-space://steps/acme-eval:eval/toy-accuracy@1}
   local path="$SCRATCH/$name.yaml"
   cat >"$path" <<EOF
 granite.build:
@@ -179,7 +204,7 @@ granite.build:
           uri: "env:///tmp/gb-demo-$name"
           type: fileset
       steps:
-        - step_uri: space://steps/eval/toy-accuracy@1
+        - step_uri: $step_uri
           config: $config
 EOF
   printf '%s\n' "$path"

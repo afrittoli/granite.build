@@ -36,7 +36,11 @@ from gbserver.buildrunner.build_utils import (
 from gbserver.buildrunner.buildlogger import (
     get_message_logger,
 )
-from gbserver.catalogue import record_resolved_commits
+from gbserver.catalogue import (
+    RESOLVED_MAPPINGS_FILE,
+    record_resolved_commits,
+    write_resolved_mappings,
+)
 from gbserver.github.myghapi import MyGHApi
 from gbserver.metrics.metrics_client import push_metrics
 from gbserver.spaces.db_space import create_space, portable_uri
@@ -439,6 +443,7 @@ class BuildRunner(AbstractBuildRunner):
                 self.build_message_logger.warning(str(build.val_errors))
 
             self.__record_resolved_commits(build_dir)
+            self.__record_resolved_mappings(build_dir)
 
             lineage_body = STARTING_BUILD_MESSAGE.format(
                 build_status_link=get_build_status_link(build_id)
@@ -592,6 +597,38 @@ class BuildRunner(AbstractBuildRunner):
             self.stored_build.uuid,
         )
 
+    def __record_resolved_mappings(self: Self, build_dir: Path) -> None:
+        """Store, with the build, the namespaces its mappings resolved to.
+
+        On the first run of a build that resolves a namespace through a mapping,
+        the resolved mappings are written into the extracted build directory and
+        the directory is stored back as the build's archive.  A restart extracts
+        the record and resolves the same way (see ``install_build_mappings``).
+        """
+        try:
+            if not write_resolved_mappings(build_dir):
+                return
+            self.stored_build.save_to_build_archive_from_dir(build_dir)
+            updated = self.storage.build_storage.update_fields(
+                self.stored_build.uuid,
+                {"build_archive": self.stored_build.build_archive},
+                update_updated_time=False,
+            )
+        except Exception as e:  # the run itself is not affected
+            logger.warning(
+                "build %s: cannot record the namespaces its mappings resolved "
+                "to; a restart resolves the mappings again: %s",
+                self.stored_build.uuid,
+                e,
+            )
+            return
+        if updated is not None:
+            self.stored_build = updated
+        logger.info(
+            "build %s: recorded the namespaces its mappings resolved to",
+            self.stored_build.uuid,
+        )
+
     def __extract_build_archive(
         self: Self, stored_build: StoredBuild, build_dir: Path
     ) -> bool:
@@ -612,6 +649,9 @@ class BuildRunner(AbstractBuildRunner):
         try:
             archive_bytes = stored_build.load_from_build_archive()
             if extract_archive(archive_bytes, build_dir):
+                # The resolved-mappings record is the server's own: never
+                # keep one the client put in the archive.
+                (build_dir / RESOLVED_MAPPINGS_FILE).unlink(missing_ok=True)
                 return True
             reason = "the build archive is not a readable zip or tar archive"
         except ValueError as e:

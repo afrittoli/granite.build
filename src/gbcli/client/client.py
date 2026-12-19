@@ -673,6 +673,8 @@ class GBClient:
             dry_run: bool = False,
             save_build_file: Optional[str] = None,
             with_steps: Optional[Sequence[str]] = (),
+            catalogues: Optional[Sequence[str]] = (),
+            disambiguate_by_commit: bool = False,
         ) -> str:
             return build_start(
                 self.github_token,
@@ -690,6 +692,8 @@ class GBClient:
                 dry_run=dry_run,
                 save_build_file=save_build_file,
                 with_steps=with_steps,
+                catalogues=catalogues,
+                disambiguate_by_commit=disambiguate_by_commit,
             )
 
         def build_cancel(
@@ -876,6 +880,8 @@ class GBClient:
             targets: Optional[tuple[str, ...]] = (),
             callback=None,
             validation_type: str = "static",
+            catalogues: Optional[Sequence[str]] = (),
+            disambiguate_by_commit: bool = False,
         ) -> Optional[Tuple]:
             return build_validate(
                 self.github_token,
@@ -887,6 +893,8 @@ class GBClient:
                 targets,
                 callback=callback,
                 validation_type=validation_type,
+                catalogues=catalogues,
+                disambiguate_by_commit=disambiguate_by_commit,
             )
 
         def update_build(

@@ -533,6 +533,19 @@ def init(
     metavar="STEP=CATALOGUE_URI",
     help="For this build only, resolve space://steps/STEP from CATALOGUE_URI: a file:///abs/path working tree, or git+...@<branch> or git+...@<commit>. Repeat for more steps. Accepted only by a development server.",
 )
+@click.option(
+    "--catalogue",
+    "catalogues",
+    multiple=True,
+    metavar="NS=TARGET",
+    help="For this build only, resolve catalogue namespace NS from TARGET: a local catalogue key or a source URI of one of the space's catalogues. Repeat for more namespaces.",
+)
+@click.option(
+    "--disambiguate-by-commit",
+    is_flag=True,
+    default=False,
+    help="When several of the space's catalogues share a namespace, let a recipe's pinned commit pick the one to resolve from.",
+)
 @common_options
 def start(
     ctx,
@@ -553,6 +566,8 @@ def start(
     quiet: bool,
     validation_type: str,
     with_steps: tuple[str, ...] = (),
+    catalogues: tuple[str, ...] = (),
+    disambiguate_by_commit: bool = False,
 ):
     """Start a build. Specify targets to run as arguments. If no target is specified, all targets in build.yaml are executed."""
     if format == "json":
@@ -645,6 +660,8 @@ def start(
                 callback=echo_callback,
                 validation_type=validation_type,
                 with_steps=with_steps,
+                catalogues=catalogues,
+                disambiguate_by_commit=disambiguate_by_commit,
             )
 
         else:
@@ -765,6 +782,8 @@ def start(
                     callback=update_bar,
                     validation_type=validation_type,
                     with_steps=with_steps,
+                    catalogues=catalogues,
+                    disambiguate_by_commit=disambiguate_by_commit,
                 )
 
         if requested_build_url:
@@ -853,6 +872,19 @@ gb build log --all {show_build_id} --build-step-id <step id>
     default="static",
     help=f"The type of validation to perform, one of {ALLOWED_VAL_TYPES} . Default is 'static'",
 )
+@click.option(
+    "--catalogue",
+    "catalogues",
+    multiple=True,
+    metavar="NS=TARGET",
+    help="Validate with catalogue namespace NS resolved from TARGET: a local catalogue key or a source URI of one of the space's catalogues. Repeat for more namespaces.",
+)
+@click.option(
+    "--disambiguate-by-commit",
+    is_flag=True,
+    default=False,
+    help="When several of the space's catalogues share a namespace, let a recipe's pinned commit pick the one to resolve from.",
+)
 @click.argument("targets", nargs=-1)
 @common_options
 def validate(
@@ -867,6 +899,8 @@ def validate(
     skip_version_check: bool,
     quiet: bool,
     validation_type: str,
+    catalogues: tuple[str, ...] = (),
+    disambiguate_by_commit: bool = False,
 ):
     """Validate a build. Specify targets to run as arguments. If no target is specified, all targets in build.yaml are executed."""
     if format == "json":
@@ -914,6 +948,8 @@ def validate(
                 targets,
                 echo_callback,
                 validation_type=validation_type,
+                catalogues=catalogues,
+                disambiguate_by_commit=disambiguate_by_commit,
             )
             requested_build_url, validate_response = result if result else (None, None)
 
@@ -991,6 +1027,8 @@ def validate(
                     targets,
                     update_bar,
                     validation_type=validation_type,
+                    catalogues=catalogues,
+                    disambiguate_by_commit=disambiguate_by_commit,
                 )
                 requested_build_url, validate_response = (
                     result if result else (None, None)

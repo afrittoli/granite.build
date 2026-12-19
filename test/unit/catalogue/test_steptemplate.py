@@ -221,7 +221,7 @@ def test_placeholder_without_an_image_reference_fails_naming_the_template(tmp_pa
 def test_template_only_implementation_resolves(tmp_path):
     cat = _bfcl_catalogue(tmp_path)
     _use(_base(tmp_path), _pool(tmp_path, cat))
-    path = _resolve("space://steps/eval/bfcl")
+    path = _resolve("space://steps/acme:eval/bfcl")
     assert path == cat / "eval" / "bfcl" / "skypilot"
     assert (path / "step-template.yaml").is_file()
     # the catalogue tree is never written to
@@ -246,12 +246,12 @@ def test_step_yaml_wins_over_step_template(tmp_path):
     (impl / "marker.txt").write_text("from-step-yaml")
     _use(_base(tmp_path), _pool(tmp_path, cat))
     # the step.yaml's declaration is the only one read: it serves Bash...
-    assert (_resolve("space://steps/eval/bfcl", "Bash") / "marker.txt").read_text() == (
+    assert (_resolve("space://steps/acme:eval/bfcl", "Bash") / "marker.txt").read_text() == (
         "from-step-yaml"
     )
     # ...and the template's Skypilot declaration no longer counts
     with pytest.raises(ValueError, match="no implementation for environment Skypilot"):
-        _resolve("space://steps/eval/bfcl", "Skypilot")
+        _resolve("space://steps/acme:eval/bfcl", "Skypilot")
 
 
 def test_template_needing_an_image_without_one_fails(tmp_path):
@@ -259,7 +259,7 @@ def test_template_needing_an_image_without_one_fails(tmp_path):
     cat = _eval_example_catalogue(tmp_path)
     _use(_base(tmp_path), _pool(tmp_path, cat))
     with pytest.raises(ValueError, match=str(cat / "eval" / "eval-example")) as err:
-        _resolve("space://steps/eval/eval-example")
+        _resolve("space://steps/acme:eval/eval-example")
     assert "${IMAGE_REF}" in str(err.value)
 
 
@@ -270,7 +270,7 @@ def test_serving_renders_a_step_yaml(tmp_path):
     cat = _bfcl_catalogue(tmp_path)
     _use(_base(tmp_path), _pool(tmp_path, cat))
     with SpaceURI.with_current_env_class_name("Skypilot"):
-        step = Step("space://steps/eval/bfcl")
+        step = Step("space://steps/acme:eval/bfcl")
     served = Path(step.step_yaml_path)
     assert served.name == "step.yaml" and served.is_file()
     text = served.read_text()
@@ -287,7 +287,7 @@ def test_serving_substitutes_the_declared_image(tmp_path):
     cat = _eval_example_catalogue(tmp_path, images={"eval/eval-example": [_IMAGE_REF]})
     _use(_base(tmp_path), _pool(tmp_path, cat))
     with SpaceURI.with_current_env_class_name("Skypilot"):
-        step = Step("space://steps/eval/eval-example")
+        step = Step("space://steps/acme:eval/eval-example")
     data = yaml.safe_load(Path(step.step_yaml_path).read_text())
     launcher = data["environment_configs"]["Skypilot"]["launchers"]["eval"]
     assert launcher["config"]["image_id"] == f"docker:{_IMAGE_REF}"
@@ -330,7 +330,7 @@ def test_a_broken_template_does_not_hide_a_working_implementation(tmp_path):
         "name: bfcl\n{#- gb-include missing.j2 -#}\nimplements: eval/bfcl@1\n"
     )
     _use(_base(tmp_path), _pool(tmp_path, cat))
-    assert _resolve("space://steps/eval/bfcl") == step_dir / "skypilot"
+    assert _resolve("space://steps/acme:eval/bfcl") == step_dir / "skypilot"
 
 
 def test_the_broken_template_is_reported_when_nothing_else_fits(tmp_path):
@@ -340,7 +340,7 @@ def test_the_broken_template_is_reported_when_nothing_else_fits(tmp_path):
     )
     _use(_base(tmp_path), _pool(tmp_path, cat))
     with pytest.raises(ValueError, match="could not be rendered.*missing.j2"):
-        _resolve("space://steps/eval/bfcl")
+        _resolve("space://steps/acme:eval/bfcl")
 
 
 def test_serving_renders_again_when_the_template_changes(tmp_path):
@@ -350,11 +350,11 @@ def test_serving_renders_again_when_the_template_changes(tmp_path):
     base = _base(tmp_path)
     _use(base, _pool(tmp_path, cat))
     with SpaceURI.with_current_env_class_name("Skypilot"):
-        first = Path(Step("space://steps/eval/bfcl").step_yaml_path).read_text()
+        first = Path(Step("space://steps/acme:eval/bfcl").step_yaml_path).read_text()
     template.write_text(template.read_text() + "# second release\n")
     _use(base, _pool(tmp_path, cat))
     with SpaceURI.with_current_env_class_name("Skypilot"):
-        second = Path(Step("space://steps/eval/bfcl").step_yaml_path).read_text()
+        second = Path(Step("space://steps/acme:eval/bfcl").step_yaml_path).read_text()
     assert "# second release" not in first
     assert "# second release" in second
 

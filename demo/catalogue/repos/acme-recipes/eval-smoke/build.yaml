@@ -9,7 +9,7 @@ granite.build:
           uri: "$${RESULTS_URI}/accuracy"
           type: fileset
       steps:
-        - step_uri: space://steps/eval/toy-accuracy@1
+        - step_uri: space://steps/acme-eval:eval/toy-accuracy@1
           config:
             limit: "$${LIMIT}"
             threshold: "$${THRESHOLD}"
@@ -21,6 +21,6 @@ granite.build:
           uri: "$${RESULTS_URI}/latency"
           type: fileset
       steps:
-        - step_uri: space://steps/eval/toy-latency@1
+        - step_uri: space://steps/acme-eval:eval/toy-latency@1
           config:
             requests: "$${REQUESTS}"

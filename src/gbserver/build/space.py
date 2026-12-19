@@ -381,6 +381,7 @@ class Space:
                 space_name=self.space_config.name,
             ),
             mappings=space_mappings,
+            mappings_locked=bool(self.space_config.catalogue_mappings_locked),
         )
         pool.load_records()
         SpaceURI.set_catalogues(pool)

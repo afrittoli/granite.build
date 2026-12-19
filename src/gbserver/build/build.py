@@ -23,6 +23,7 @@ from gbserver.build.space import Space
 from gbserver.build.target import Target
 from gbserver.catalogue import (
     CatalogueError,
+    install_build_mappings,
     install_recipe,
     install_recorded_commits,
     install_step_overrides,
@@ -354,6 +355,10 @@ class Build(BuildEntity):
             # The recipe's pins (recipe.yaml in the archive) apply to this
             # build only; a build without one clears a previous build's.
             install_recipe(new_build_dir)
+            # The build's --catalogue namespace mappings layer over the
+            # space's own catalogue_mappings, for this build only; a build
+            # without them clears a previous build's.
+            install_build_mappings(new_build_dir)
             build_yaml_path = new_build_dir / BUILD_FILENAME
             logger.info("loading %s from path %s", BUILD_FILENAME, build_yaml_path)
             config = BuildConfig.from_yaml(

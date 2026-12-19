@@ -80,7 +80,7 @@ def test_enabled_space_pins_its_catalogues(tmp_path, monkeypatch):
         _settings(tmp_path, released, catalogues_enabled=True)
     ):
         Space(f"file://{space}")
-        path = _resolve("space://steps/eval/toy-accuracy")
+        path = _resolve("space://steps/acme-eval:eval/toy-accuracy")
         assert str(tmp_path / "store") in str(path)
         # steps the space ships still resolve as before
         assert _resolve("space://steps/local-step") == space / "steps" / "local-step"
