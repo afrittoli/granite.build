@@ -25,6 +25,10 @@ CATALOGUE_MAPPINGS_FILE = "gb-catalogue-mappings.yaml"
 #: default catalogue, so it can never be mapped.
 DEFAULT_CATALOGUE = "gb"
 
+#: Prefix of every CLI error about a ``--catalogue`` value, so the message
+#: names the flag (with its metavar) the user got wrong.
+CATALOGUE_FLAG_ERROR_PREFIX = "--catalogue NS=TARGET: "
+
 _NAMESPACE_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 _KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 
@@ -87,10 +91,15 @@ def parse_catalogue_flags(values: Sequence[str]) -> Dict[str, str]:
     """
     mappings: Dict[str, str] = {}
     for value in values or ():
-        namespace, target = parse_catalogue_flag(value)
+        try:
+            namespace, target = parse_catalogue_flag(value)
+        except CatalogueMappingError as exc:
+            raise CatalogueMappingError(
+                f"{CATALOGUE_FLAG_ERROR_PREFIX}{exc}"
+            ) from exc
         if namespace in mappings:
             raise CatalogueMappingError(
-                f"namespace {namespace} is mapped twice"
+                f"{CATALOGUE_FLAG_ERROR_PREFIX}namespace {namespace} is mapped twice"
             )
         mappings[namespace] = target
     return mappings
