@@ -60,15 +60,22 @@ DEPLOYMENT="$SERVER_DIR/deployment.yaml"
 # repo exists only as a local bare mirror under .state, so it is not mirrored).
 # The development profile fetches the git+file bare mirrors under .state
 # directly: a file: mirror location is refused at configuration time.
+# The approval sources follow the same split: the production profile reads
+# security/approvals from the internal git host over git+http (where bin/promote
+# records approvals; the repository is public, so the server needs no credential
+# to read it), the development profile from the git+file bare mirror under
+# .state.
 write_deployment() {
   local out=${1:-$DEPLOYMENT}
   mkdir -p "$SERVER_DIR"
   local git="$STATE_DIR/git"
   local internal="${INTERNAL_GIT_URL#*://}"
   local allowed_hosts="[localhost]"
+  local approvals="git+file://$git/security/approvals.git"
   local mirrors=""
   if [[ "$SERVER_PROFILE" == "production" ]]; then
     allowed_hosts="[localhost, 127.0.0.1]"
+    approvals="git+http://$internal/security/approvals.git"
     mirrors=$(cat <<EOF
 catalogue_mirrors:
   - source: $PUBLIC_GIT_URL/acme/eval-steps
@@ -128,21 +135,24 @@ catalogue_record_sources:
         uri: git+file://$git/acme/eval-steps-releases.git
     approval_sources:
       - kind: git
-        uri: git+file://$git/security/approvals.git
+        uri: $approvals
+        path: approvals
   - uri: git+file://$git/granite/core.git
     sources:
       - kind: git
         uri: git+file://$git/granite/core-releases.git
     approval_sources:
       - kind: git
-        uri: git+file://$git/security/approvals.git
+        uri: $approvals
+        path: approvals
   - uri: git+file://$git/community/eval-steps.git
     sources:
       - kind: git
         uri: git+file://$git/community/eval-steps-releases.git
     approval_sources:
       - kind: git
-        uri: git+file://$git/security/approvals.git
+        uri: $approvals
+        path: approvals
 $mirrors
 EOF
 }

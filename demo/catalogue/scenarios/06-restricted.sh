@@ -25,10 +25,11 @@ ORG=acme REPO=eval-steps
 
 # Start the production server.
 say "Starting the production server on port 8092 (catalogue_policy: fail, approval required, mirrors to internal git)."
-DEMO_SERVER_PROFILE=production ensure_server
-prod() { DEMO_SERVER_PROFILE=production bash "$DEMO_BIN/demo-server" "$@"; }
+prod start
+trap 'prod stop' EXIT
 prod_space=$(prod space-dir)/space.yaml
-prod_url=$(prod url)
+# Every pin and lineage check below is about this server's space and builds.
+export PIN_SPACE="$prod_space"
 
 # Sync internal mirrors so the server can fetch from them.
 say "Syncing internal git mirrors for acme/eval-steps and its records."
@@ -47,8 +48,12 @@ say "a. The space pins acme-eval $version at its released commit. The production
 pin acme-eval "$ORG" "$REPO" "$version" "$commit"
 show_pin
 build=$(build_file restricted '{limit: 5}')
+# The approvals repo is reachable but holds no approval for this release, so
+# the resolver reports the refusal itself ("is not approved: ... no approval
+# approvals/<name>/<version>.json at the tip"), not a fetch failure: the
+# pattern must not match "git fetch failed".
 expect_fail "a release without approval is refused" \
-  'approval.*missing' \
+  'not approved.*no approval approvals/.*at the tip' \
   gb_prod build validate -f "$build"
 
 say "b. Promote the release: mirror to internal PyPI and OCI, mirror git history, and record a signed approval."
@@ -56,29 +61,29 @@ show "bin/promote $ORG/$REPO $version"
 bash "$DEMO_BIN/promote" "$ORG/$REPO" "$version"
 
 say "c. With the approval in place, the build runs. Lineage shows the internal mirror location and the approval."
-id=$(start_build "$build") || fail "the build was not submitted"
-st=$(wait_build "$id")
+id=$(start_build_prod "$build") || fail "the build was not submitted"
+st=$(wait_build_prod "$id")
 [[ "$st" == success ]] || fail "the build finished as $st"
 ok "the build ran"
 
 say "The step wrote the configured values into its report."
 show "cat results.json"
-results_json "$id" || fail "no results.json for build $id"
+results_json_prod "$id" || fail "no results.json for build $id"
 check "the step received limit 5" \
-  gb_python -c 'import json,sys; r=json.loads(sys.argv[1]); sys.exit(0 if r["limit"] == 5 else 1)' "$(results_json "$id")"
+  gb_python -c 'import json,sys; r=json.loads(sys.argv[1]); sys.exit(0 if r["limit"] == 5 else 1)' "$(results_json_prod "$id")"
 
 say "Lineage shows the release that ran: catalogue, version, commit, signer, verification, approval, approver and the mirror location."
 show "curl .../api/v1/builds/$id/status2   # step metadata: catalogue"
-step_catalogue_json "$id"
-check "lineage names acme-eval $version" test "$(lineage_field "$id" version)" = "$version"
-check "lineage names the pinned commit" test "$(lineage_field "$id" commit)" = "$commit"
-check "lineage names the signer acme-ci" test "$(lineage_field "$id" signer)" = acme-ci
-check "lineage says the release was verified" test "$(lineage_field "$id" verification)" = verified
-check "lineage says the catalogue is public" test "$(lineage_field "$id" access)" = public
-check "lineage names approval approved" test "$(lineage_field "$id" approval)" = approved
-check "lineage names approver org-security" test "$(lineage_field "$id" approver)" = org-security
+step_catalogue_json_prod "$id"
+check "lineage names acme-eval $version" test "$(lineage_field_prod "$id" version)" = "$version"
+check "lineage names the pinned commit" test "$(lineage_field_prod "$id" commit)" = "$commit"
+check "lineage names the signer acme-ci" test "$(lineage_field_prod "$id" signer)" = acme-ci
+check "lineage says the release was verified" test "$(lineage_field_prod "$id" verification)" = verified
+check "lineage says the catalogue is public" test "$(lineage_field_prod "$id" access)" = public
+check "lineage names approval approved" test "$(lineage_field_prod "$id" approval)" = approved
+check "lineage names approver org-security" test "$(lineage_field_prod "$id" approver)" = org-security
 # The location should be the internal git mirror (file://), not the public URI.
-location=$(lineage_field "$id" location)
+location=$(lineage_field_prod "$id" location)
 check "lineage shows the internal git mirror location" \
   test "$location" = "git+file://$STATE_DIR/git/acme/eval-steps.git"
 
@@ -107,12 +112,12 @@ say "Pinning the catalogue via its PyPI identity on the internal index."
 internal_pypi_pkg="gb-catalogue-acme-eval"
 pin_uri acme-eval "pypi+$INTERNAL_PYPI_URL/simple/$internal_pypi_pkg==$version" "$version" "$commit"
 show_pin
-id=$(start_build "$pypi_build") || fail "the PyPI-pinned build was not submitted"
-st=$(wait_build "$id")
+id=$(start_build_prod "$pypi_build") || fail "the PyPI-pinned build was not submitted"
+st=$(wait_build_prod "$id")
 [[ "$st" == success ]] || fail "the PyPI-pinned build finished as $st"
 ok "the PyPI-pinned build ran"
-step_catalogue_json "$id"
-location=$(lineage_field "$id" location)
+step_catalogue_json_prod "$id"
+location=$(lineage_field_prod "$id" location)
 check "lineage shows the PyPI mirror location" \
   test "$location" = "pypi+$INTERNAL_PYPI_URL/simple/$internal_pypi_pkg==$version"
 
@@ -125,12 +130,12 @@ mirror_digest=$(curl -fsS "$INTERNAL_OCI_URL/v2/$internal_oci_repo/manifests/$ve
   | gb_python -c 'import json,sys; print(json.load(sys.stdin)["config"]["digest"])')
 pin_uri acme-eval "oci://${INTERNAL_OCI_URL#*://}/$internal_oci_repo@$mirror_digest" "$version" "$commit"
 show_pin
-id=$(start_build "$oci_build") || fail "the OCI-pinned build was not submitted"
-st=$(wait_build "$id")
+id=$(start_build_prod "$oci_build") || fail "the OCI-pinned build was not submitted"
+st=$(wait_build_prod "$id")
 [[ "$st" == success ]] || fail "the OCI-pinned build finished as $st"
 ok "the OCI-pinned build ran"
-step_catalogue_json "$id"
-location=$(lineage_field "$id" location)
+step_catalogue_json_prod "$id"
+location=$(lineage_field_prod "$id" location)
 check "lineage shows the OCI mirror location" \
   test "$location" = "oci://${INTERNAL_OCI_URL#*://}/$internal_oci_repo@$mirror_digest"
 

@@ -90,6 +90,23 @@ gb() {
 # ensure_server -- start the demo gbserver (idempotent).
 ensure_server() { bash "$DEMO_BIN/demo-server" start; }
 
+# prod ARGS... -- the demo gbserver under the "production" profile
+# (development_server: false, approval required, catalogue mirrors).
+prod() { DEMO_SERVER_PROFILE=production bash "$DEMO_BIN/demo-server" "$@"; }
+
+# gb_prod ARGS... -- this checkout's CLI, talking to the production server.
+# It uses its own config dir, .state/cli-production, so it never shares the
+# update-check state with the development CLI. The production URL is resolved
+# on each call, so the server may be started after this library is sourced.
+gb_prod() {
+  local prod_url
+  prod_url=$(prod url)
+  mkdir -p "$STATE_DIR/cli-production"
+  printf '{"failed": true, "checked_at": %s}\n' "$(date +%s)" \
+    >"$STATE_DIR/cli-production/version_check.json"
+  GB_CONFIG="$STATE_DIR/cli-production" GBSERVER_HOST="$prod_url" gb_cli "$@"
+}
+
 # sync_mirror ORG REPO -- refresh the bare mirror the server fetches from.
 # The demo repos are public, so the mirror is cloned anonymously.
 sync_mirror() {
@@ -132,9 +149,10 @@ pin() {
 }
 
 # pin_uri NAME URI VERSION COMMIT [CREDENTIAL] -- as pin, with an explicit URI.
+# PIN_SPACE names the space.yaml to rewrite; it defaults to the development
+# server's space, so a scenario that pins into another profile sets it.
 pin_uri() {
-  local space
-  space="$(bash "$DEMO_BIN/demo-server" space-dir)/space.yaml"
+  local space="${PIN_SPACE:-$(bash "$DEMO_BIN/demo-server" space-dir)/space.yaml}"
   gb_python - "$space" "$@" <<'PY'
 import sys
 import yaml
@@ -149,10 +167,10 @@ open(path, "w").write(yaml.safe_dump(space, sort_keys=False))
 PY
 }
 
-# show_pin -- print the space's catalogues: list, paths shortened.
+# show_pin -- print the space's catalogues: list, paths shortened. PIN_SPACE
+# selects the space, as for pin_uri.
 show_pin() {
-  local space
-  space="$(bash "$DEMO_BIN/demo-server" space-dir)/space.yaml"
+  local space="${PIN_SPACE:-$(bash "$DEMO_BIN/demo-server" space-dir)/space.yaml}"
   show "cat space.yaml   # catalogues:"
   gb_python - "$space" "$STATE_DIR" <<'PY'
 import sys
@@ -195,30 +213,43 @@ shorten() {
   grep -v '^\[[0-9]' | sed -e "s|$STATE_DIR|.state|g" -e "s|$DEMO_DIR|demo/catalogue|g" || true
 }
 
-# start_build FILE -- submit a build; prints its id (the CLI output goes to stderr).
-start_build() {
-  local out id
-  show "gb build start -f $(basename "$1")"
-  out=$(gb build start -f "$1" 2>&1) || { printf '%s\n' "$out" | grep -v '^\[' | tail -20 >&2; return 1; }
+# _start_build CLI FILE -- submit a build with CLI; prints its id (the CLI
+# output goes to stderr).
+_start_build() {
+  local cli=$1 file=$2 out id
+  show "$cli build start -f $(basename "$file")"
+  out=$("$cli" build start -f "$file" 2>&1) || { printf '%s\n' "$out" | grep -v '^\[' | tail -20 >&2; return 1; }
   id=$(build_id_from "$out")
   [[ -n "$id" ]] || { printf '%s\n' "$out" | grep -v '^\[' | tail -20 >&2; return 1; }
   printf 'build %s submitted\n' "$id" >&2
   printf '%s\n' "$id"
 }
 
-# build_status ID -- the build's status word (success, failed, invalid, ...).
-build_status() {
-  gb build status "$1" --format json 2>/dev/null \
+# start_build FILE -- submit a build to the development server.
+start_build() { _start_build gb "$@"; }
+
+# start_build_prod FILE -- submit a build to the production server.
+start_build_prod() { _start_build gb_prod "$@"; }
+
+# _build_status CLI ID -- the build's status word (success, failed, invalid, ...).
+_build_status() {
+  "$1" build status "$2" --format json 2>/dev/null \
     | gb_python -c 'import json,sys; print(json.load(sys.stdin)["details"]["status"])' \
     2>/dev/null || echo unknown
 }
 
-# wait_build ID [TIMEOUT] -- wait until the build finishes; prints its status.
-wait_build() {
-  local id=$1 timeout=${2:-180} start=$SECONDS st
-  show "gb build status $id"
+# build_status ID -- the development server's build status word.
+build_status() { _build_status gb "$1"; }
+
+# build_status_prod ID -- the production server's build status word.
+build_status_prod() { _build_status gb_prod "$1"; }
+
+# _wait_build CLI ID [TIMEOUT] -- wait until the build finishes; prints its status.
+_wait_build() {
+  local cli=$1 id=$2 timeout=${3:-180} start=$SECONDS st
+  show "$cli build status $id"
   while :; do
-    st=$(build_status "$id")
+    st=$(_build_status "$cli" "$id")
     case "$st" in
       success|failed|invalid|cancelled|canceled) break ;;
     esac
@@ -229,11 +260,17 @@ wait_build() {
   printf '%s\n' "$st"
 }
 
-# step_catalogue_json ID -- the catalogue lineage of the build's first step, as
-# JSON, with local paths shortened. Read from the REST API (builds/ID/status2):
-# the CLI does not print step metadata yet.
-step_catalogue_json() {
-  curl -fsS "$(bash "$DEMO_BIN/demo-server" url)/api/v1/builds/$1/status2" \
+# wait_build ID [TIMEOUT] -- wait on the development server; prints the status.
+wait_build() { _wait_build gb "$@"; }
+
+# wait_build_prod ID [TIMEOUT] -- wait on the production server.
+wait_build_prod() { _wait_build gb_prod "$@"; }
+
+# _step_catalogue_json URL ID -- the catalogue lineage of the build's first
+# step, as JSON, with local paths shortened. Read from the REST API
+# (builds/ID/status2): the CLI does not print step metadata yet.
+_step_catalogue_json() {
+  curl -fsS "$1/api/v1/builds/$2/status2" \
     | gb_python -c '
 import json, sys
 state = sys.argv[1]
@@ -254,14 +291,36 @@ print(text.replace(state, ".state"))
 ' "$STATE_DIR"
 }
 
-# lineage_field ID FIELD -- one field of the step's catalogue lineage.
-lineage_field() {
-  step_catalogue_json "$1" | gb_python -c 'import json,sys; print((json.load(sys.stdin) or {}).get(sys.argv[1], ""))' "$2"
+# step_catalogue_json ID -- the development server's step catalogue lineage.
+step_catalogue_json() {
+  _step_catalogue_json "$(bash "$DEMO_BIN/demo-server" url)" "$1"
 }
 
-# results_json ID -- the results.json the toy step wrote, from the server's workdir.
-results_json() {
+# step_catalogue_json_prod ID -- the production server's step catalogue lineage.
+step_catalogue_json_prod() {
+  _step_catalogue_json "$(prod url)" "$1"
+}
+
+# _lineage_field CMD ID FIELD -- one field of a step's catalogue lineage.
+_lineage_field() {
+  "$1" "$2" | gb_python -c 'import json,sys; print((json.load(sys.stdin) or {}).get(sys.argv[1], ""))' "$3"
+}
+
+# lineage_field ID FIELD -- one field of the development server's lineage.
+lineage_field() { _lineage_field step_catalogue_json "$1" "$2"; }
+
+# lineage_field_prod ID FIELD -- one field of the production server's lineage.
+lineage_field_prod() { _lineage_field step_catalogue_json_prod "$1" "$2"; }
+
+# _results_json SERVER_HOME ID -- the results.json the toy step wrote.
+_results_json() {
   local f
-  f=$(find "$STATE_DIR/server/home/workdir/llm-build-$1" -path '*/results/results.json' 2>/dev/null | head -1)
+  f=$(find "$1/workdir/llm-build-$2" -path '*/results/results.json' 2>/dev/null | head -1)
   [[ -n "$f" ]] && cat "$f"
 }
+
+# results_json ID -- results from the development server's workdir.
+results_json() { _results_json "$STATE_DIR/server/home" "$1"; }
+
+# results_json_prod ID -- results from the production server's workdir.
+results_json_prod() { _results_json "$STATE_DIR/server-production/home" "$1"; }
