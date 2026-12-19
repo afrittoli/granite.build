@@ -13,6 +13,7 @@ import yaml
 from gbcommon.catalogue.contenthash import step_content_hash
 from gbcommon.catalogue.release import (
     RELEASE_RECORD_SCHEMA,
+    RELEASE_RECORD_SCHEMA_V1,
     CatalogueManifest,
     ReleaseError,
     ReleaseRecord,
@@ -25,6 +26,7 @@ from gbcommon.catalogue.release import (
 
 _COMMIT = "0123456789abcdef0123456789abcdef01234567"
 _IMAGE = "localhost:5001/acme/toy@sha256:" + "ab" * 32
+_SOURCE = "https://git.example.com/acme/eval-steps"
 
 
 def _write(path: Path, content: bytes | str) -> Path:
@@ -245,6 +247,42 @@ def test_build_release_record(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("given", "stored"),
+    [
+        (
+            "git+https://git.example.com/acme/eval-steps.git",
+            "https://git.example.com/acme/eval-steps",
+        ),
+        (
+            "git@git.example.com:acme/eval-steps.git",
+            "https://git.example.com/acme/eval-steps",
+        ),
+        ("git+file:///srv/repos/acme.git", "file:///srv/repos/acme"),
+        ("file:///srv/repos/acme", "file:///srv/repos/acme"),
+    ],
+)
+def test_build_release_record_stores_canonical_source(
+    tmp_path: Path, given: str, stored: str
+) -> None:
+    root = _catalogue(tmp_path / "cat")
+    _step(root, "eval/toy")
+
+    record = build_release_record(root, _COMMIT, source=given)
+
+    assert record.source == stored
+    assert json.loads(record.to_canonical_json())["schema"] == RELEASE_RECORD_SCHEMA
+    assert ReleaseRecord.from_json(record.to_canonical_json()) == record
+
+
+def test_build_release_record_rejects_bad_source(tmp_path: Path) -> None:
+    root = _catalogue(tmp_path / "cat")
+    _step(root, "eval/toy")
+
+    with pytest.raises(ReleaseError, match="source"):
+        build_release_record(root, _COMMIT, source="https://git.example.com")
+
+
 def test_build_release_record_multi_major_shares_hash(tmp_path: Path) -> None:
     root = _catalogue(tmp_path / "cat")
     _step(root, "eval/multi", major=1, filename="definitions/1.yaml")
@@ -291,6 +329,7 @@ def _record(steps: tuple[StepRecord, ...] = ()) -> ReleaseRecord:
         version="1.2.0",
         commit=_COMMIT,
         steps=steps,
+        source=_SOURCE,
     )
 
 
@@ -324,6 +363,7 @@ def test_canonical_json_is_byte_stable() -> None:
         "catalogue": "acme-eval",
         "version": "1.2.0",
         "commit": _COMMIT,
+        "source": _SOURCE,
         "steps": [
             {
                 "name": "eval/other",
@@ -347,6 +387,7 @@ def test_canonical_json_is_key_order_independent() -> None:
     first = _record((_step_record("eval/toy"),))
     second = ReleaseRecord(
         steps=(_step_record("eval/toy"),),
+        source=_SOURCE,
         commit=_COMMIT,
         version="1.2.0",
         catalogue="acme-eval",
@@ -392,6 +433,84 @@ def test_from_json_round_trip() -> None:
     )
 
     assert ReleaseRecord.from_json(record.to_canonical_json()) == record
+
+
+def test_canonical_json_v2_exact_bytes() -> None:
+    """The signed bytes of a v2 record: sorted keys, compact, source included."""
+    record = _record((_step_record("eval/toy"),))
+
+    assert record.to_canonical_json() == (
+        b'{"catalogue":"acme-eval","commit":"' + _COMMIT.encode() + b'",'
+        b'"schema":"gb-release-record/v2",'
+        b'"source":"https://git.example.com/acme/eval-steps",'
+        b'"steps":[{"content_hash":"sha256:' + b"12" * 32 + b'",'
+        b'"dir":"eval/toy","images":[],"major":1,"name":"eval/toy"}],'
+        b'"version":"1.2.0"}'
+    )
+
+
+def test_v2_round_trip_keeps_bytes() -> None:
+    data = _record((_step_record("eval/toy", images=(_IMAGE,)),)).to_canonical_json()
+
+    parsed = ReleaseRecord.from_json(data)
+
+    assert parsed.source == _SOURCE
+    assert parsed.to_canonical_json() == data
+
+
+def _v1_bytes() -> bytes:
+    return json.dumps(
+        {
+            "schema": RELEASE_RECORD_SCHEMA_V1,
+            "catalogue": "acme-eval",
+            "version": "1.2.0",
+            "commit": _COMMIT,
+            "steps": [],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+
+
+def test_v1_parses_without_source_and_keeps_its_bytes() -> None:
+    """A v1 record parses with source="" and encodes back to its v1 bytes,
+    so a signature over the v1 bytes still verifies after a round trip."""
+    data = _v1_bytes()
+
+    parsed = ReleaseRecord.from_json(data)
+
+    assert parsed.source == ""
+    assert parsed.to_canonical_json() == data
+
+
+def test_v1_with_source_key_is_refused() -> None:
+    obj = json.loads(_v1_bytes())
+    obj["source"] = _SOURCE
+
+    with pytest.raises(ReleaseError, match="unknown key 'source'"):
+        ReleaseRecord.from_json(json.dumps(obj).encode())
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda obj: {**obj, "source": ""},
+        lambda obj: {**obj, "source": 3},
+        lambda obj: {key: value for key, value in obj.items() if key != "source"},
+        # Not canonical: the release CLI stores git+https://.../repo.git as
+        # https://.../repo, and a record must carry that form.
+        lambda obj: {
+            **obj,
+            "source": "git+https://git.example.com/acme/eval-steps.git",
+        },
+        lambda obj: {**obj, "source": "https://git.example.com"},
+    ],
+)
+def test_from_json_bad_source(mutate: object) -> None:
+    valid = json.loads(_record().to_canonical_json())
+
+    with pytest.raises(ReleaseError, match="source"):
+        ReleaseRecord.from_json(json.dumps(mutate(valid)).encode())
 
 
 @pytest.mark.parametrize(
@@ -482,6 +601,7 @@ def test_from_json_bad_input(mutate: object) -> None:
         "catalogue": "acme-eval",
         "version": "1.2.0",
         "commit": _COMMIT,
+        "source": _SOURCE,
         "steps": [],
     }
     mutated = mutate(valid)

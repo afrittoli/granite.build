@@ -617,6 +617,13 @@ def keygen(private, public, force):
     help="The 40 hex character git commit being released.",
 )
 @click.option(
+    "--source",
+    required=True,
+    help="The git URI of the repo the release is cut from, e.g. "
+    "https://git.example.com/acme/eval-steps; stored canonical in the signed "
+    "record, where servers match it against their signers' sources.",
+)
+@click.option(
     "--key",
     required=True,
     type=click.Path(dir_okay=False),
@@ -634,7 +641,7 @@ def keygen(private, public, force):
     default=False,
     help="Overwrite an existing record for the same version.",
 )
-def release(root, commit, key, out, force):
+def release(root, commit, source, key, out, force):
     """Build and sign a release record for a catalogue tree."""
     from gbcommon.catalogue.release import ReleaseError, build_release_record
     from gbcommon.catalogue.signing import SignatureError, sign_blob
@@ -642,7 +649,7 @@ def release(root, commit, key, out, force):
     if not _COMMIT_RE.fullmatch(commit):
         _fail("--commit must be 40 lowercase hex characters")
     try:
-        record = build_release_record(Path(root), commit)
+        record = build_release_record(Path(root), commit, source=source)
         private_pem = Path(key).read_bytes()
     except ReleaseError as exc:
         _fail(str(exc))
@@ -661,6 +668,7 @@ def release(root, commit, key, out, force):
     record_path.write_bytes(record_bytes)
     signature_path.write_text(signature + "\n", encoding="ascii")
     click.echo(str(record_path))
+    click.echo(f"source {record.source}")
     click.echo(f"{len(record.steps)} steps")
     for step in record.steps:
         click.echo(f"{step.name}@{step.major} {step.content_hash}")

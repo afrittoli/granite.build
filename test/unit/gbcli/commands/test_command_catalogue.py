@@ -99,15 +99,25 @@ def _keypair(tmp_path: Path, label: str) -> tuple[Path, Path]:
     return private, public
 
 
+_SOURCE = "https://git.example.com/acme/eval-steps"
+
+
 def _release(
-    root: Path, out: Path, private: Path, commit: str = _COMMIT, force: bool = False
+    root: Path,
+    out: Path,
+    private: Path,
+    commit: str = _COMMIT,
+    force: bool = False,
+    source: "str | None" = _SOURCE,
 ):
-    """Run ``catalogue release`` and return the CliRunner result."""
-    args = [
-        "release",
-        str(root),
-        "--commit",
-        commit,
+    """Run ``catalogue release`` and return the CliRunner result.
+
+    ``source=None`` leaves ``--source`` out.
+    """
+    args = ["release", str(root), "--commit", commit]
+    if source is not None:
+        args += ["--source", source]
+    args += [
         "--key",
         str(private),
         "--out",
@@ -298,6 +308,8 @@ def test_release(tmp_path: Path) -> None:
     assert signature_path.is_file()
     record = ReleaseRecord.from_json(record_path.read_bytes())
     assert record.commit == _COMMIT
+    assert record.source == _SOURCE
+    assert b'"schema":"gb-release-record/v2"' in record_path.read_bytes()
     assert [step.name for step in record.steps] == ["eval/one", "eval/two"]
     # The stored signature verifies the stored record bytes under the key.
     verify_blob(
@@ -306,9 +318,63 @@ def test_release(tmp_path: Path) -> None:
     # The summary names the record path, the step count and each hash.
     lines = result.output.splitlines()
     assert lines[0] == str(record_path)
-    assert lines[1] == "2 steps"
-    assert len(lines) == 4
-    assert all(line.startswith("eval/") and "sha256:" in line for line in lines[2:])
+    assert lines[1] == f"source {_SOURCE}"
+    assert lines[2] == "2 steps"
+    assert len(lines) == 5
+    assert all(line.startswith("eval/") and "sha256:" in line for line in lines[3:])
+
+
+@pytest.mark.parametrize(
+    ("given", "stored"),
+    [
+        ("git+https://git.example.com/acme/eval-steps.git", _SOURCE),
+        ("git@git.example.com:acme/eval-steps.git", _SOURCE),
+        ("git+file:///srv/repos/acme-eval.git", "file:///srv/repos/acme-eval"),
+    ],
+)
+def test_release_stores_the_source_canonical(
+    tmp_path: Path, given: str, stored: str
+) -> None:
+    root = tmp_path / "cat"
+    _catalogue(root)
+    _step(root, "eval/one")
+    private, _ = _keypair(tmp_path, "ci")
+    out = tmp_path / "out"
+
+    result = _release(root, out, private, source=given)
+
+    assert result.exit_code == 0, result.output
+    record = ReleaseRecord.from_json((out / "acme-eval-1.2.0.json").read_bytes())
+    assert record.source == stored
+
+
+def test_release_requires_source(tmp_path: Path) -> None:
+    """--source is required; catalogue.yaml is not read for it."""
+    root = tmp_path / "cat"
+    _catalogue(root)
+    _step(root, "eval/one")
+    private, _ = _keypair(tmp_path, "ci")
+    out = tmp_path / "out"
+
+    result = _release(root, out, private, source=None)
+
+    assert result.exit_code == 2
+    assert "--source" in result.output + result.stderr
+    assert not out.exists()
+
+
+def test_release_refuses_a_bad_source(tmp_path: Path) -> None:
+    root = tmp_path / "cat"
+    _catalogue(root)
+    _step(root, "eval/one")
+    private, _ = _keypair(tmp_path, "ci")
+    out = tmp_path / "out"
+
+    result = _release(root, out, private, source="https://git.example.com")
+
+    assert result.exit_code == 1
+    assert "source" in result.stderr
+    assert not out.exists()
 
 
 def test_release_bad_commit(tmp_path: Path) -> None:

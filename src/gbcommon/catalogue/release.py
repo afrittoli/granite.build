@@ -14,6 +14,11 @@ The canonical JSON is deterministic: keys are sorted, separators are compact,
 and steps are ordered by ``(name, major)``.  Two records with the same content
 therefore produce the same bytes, which is what makes a signature over those
 bytes meaningful.
+
+Schema ``gb-release-record/v2`` adds ``source``, the canonical git URI the
+release was cut from (see :mod:`gbcommon.catalogue.source`), so the signature
+covers it.  A ``v1`` record has no source; it parses with ``source=""`` and
+encodes back to its own ``v1`` bytes.
 """
 
 from __future__ import annotations
@@ -40,8 +45,11 @@ from gbcommon.catalogue.definition import (
     StepDefinition,
     load_definition,
 )
+from gbcommon.catalogue.source import canonical_source
 
-RELEASE_RECORD_SCHEMA = "gb-release-record/v1"
+RELEASE_RECORD_SCHEMA = "gb-release-record/v2"
+#: The schema of records cut before releases named their source.
+RELEASE_RECORD_SCHEMA_V1 = "gb-release-record/v1"
 
 _CATALOGUE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 _VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
@@ -51,7 +59,10 @@ _IMAGE_REFERENCE_RE = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 _STEP_SEGMENT_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
 _CATALOGUE_KEYS = frozenset({"name", "version", "requires", "images"})
-_RECORD_KEYS = frozenset({"schema", "catalogue", "version", "commit", "steps"})
+_RECORD_KEYS = frozenset(
+    {"schema", "catalogue", "version", "commit", "source", "steps"}
+)
+_RECORD_KEYS_V1 = _RECORD_KEYS - {"source"}
 _STEP_KEYS = frozenset({"name", "major", "dir", "content_hash", "images"})
 
 _DISCOVERY_EXCLUDES: tuple[str, ...] = (*DEFAULT_EXCLUDES, ".git")
@@ -107,24 +118,31 @@ class ReleaseRecord:
         version: The catalogue version.
         commit: The 40-character lowercase hex git commit.
         steps: The step records, in canonical ``(name, major)`` order.
+        source: The canonical git URI the release was cut from; empty for a
+            ``v1`` record, which does not name one.
     """
 
     catalogue: str
     version: str
     commit: str
     steps: tuple[StepRecord, ...]
+    source: str = ""
 
     def to_canonical_json(self) -> bytes:
         """Return the canonical JSON encoding of this record.
 
         Keys are sorted, separators are compact, and steps are ordered by
         ``(name, major)``, so the bytes depend only on the record's content.
+        A record without a source is encoded as ``v1``, the form it was
+        parsed from.
 
         Returns:
             The UTF-8 encoded canonical JSON.
         """
-        obj = {
-            "schema": RELEASE_RECORD_SCHEMA,
+        obj: dict[str, Any] = {
+            "schema": (
+                RELEASE_RECORD_SCHEMA if self.source else RELEASE_RECORD_SCHEMA_V1
+            ),
             "catalogue": self.catalogue,
             "version": self.version,
             "commit": self.commit,
@@ -139,6 +157,8 @@ class ReleaseRecord:
                 for step in sorted(self.steps, key=lambda item: (item.name, item.major))
             ],
         }
+        if self.source:
+            obj["source"] = self.source
         return json.dumps(
             obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         ).encode("utf-8")
@@ -167,18 +187,29 @@ class ReleaseRecord:
             raise ReleaseError(f"release record is not valid JSON: {exc}") from exc
         if not isinstance(obj, dict):
             raise ReleaseError("release record: expected a JSON object")
-        unknown = set(obj) - _RECORD_KEYS
+        schema = obj.get("schema")
+        if schema == RELEASE_RECORD_SCHEMA:
+            keys = _RECORD_KEYS
+        elif schema == RELEASE_RECORD_SCHEMA_V1:
+            keys = _RECORD_KEYS_V1
+        elif "schema" not in obj:
+            raise ReleaseError("release record: missing key 'schema'")
+        else:
+            raise ReleaseError(
+                f"release record: schema must be {RELEASE_RECORD_SCHEMA!r} "
+                f"or {RELEASE_RECORD_SCHEMA_V1!r}"
+            )
+        unknown = set(obj) - keys
         if unknown:
             raise ReleaseError(
                 f"release record: unknown key {sorted(unknown, key=str)[0]!r}"
             )
-        missing = _RECORD_KEYS - set(obj)
+        missing = keys - set(obj)
         if missing:
             raise ReleaseError(f"release record: missing key {sorted(missing)[0]!r}")
-        if obj["schema"] != RELEASE_RECORD_SCHEMA:
-            raise ReleaseError(
-                f"release record: schema must be {RELEASE_RECORD_SCHEMA!r}"
-            )
+        source = ""
+        if schema == RELEASE_RECORD_SCHEMA:
+            source = _parse_source(obj["source"])
         catalogue = obj["catalogue"]
         if not isinstance(catalogue, str) or not _CATALOGUE_NAME_RE.fullmatch(
             catalogue
@@ -214,6 +245,7 @@ class ReleaseRecord:
             version=version,
             commit=commit,
             steps=tuple(steps),
+            source=source,
         )
 
     @staticmethod
@@ -294,6 +326,21 @@ class ReleaseRecord:
             if step.name == name and step.major == major:
                 return step
         raise KeyError(f"step not found in release record: {name}@{major}")
+
+
+def _parse_source(value: Any) -> str:
+    """Validate a v2 record's ``source``: a non-empty canonical git URI."""
+    if not isinstance(value, str) or not value:
+        raise ReleaseError("release record: source: must be a non-empty string")
+    try:
+        canonical = canonical_source(value)
+    except ValueError as exc:
+        raise ReleaseError(f"release record: source: {exc}") from exc
+    if canonical != value:
+        raise ReleaseError(
+            f"release record: source: must be canonical ({canonical!r}, not {value!r})"
+        )
+    return value
 
 
 def _is_step_name(name: str) -> bool:
@@ -479,22 +526,32 @@ def discover_steps(root: Path) -> list[tuple[str, StepDefinition]]:
     return [found[key] for key in sorted(found)]
 
 
-def build_release_record(root: Path, commit: str) -> ReleaseRecord:
+def build_release_record(root: Path, commit: str, source: str = "") -> ReleaseRecord:
     """Build the release record for the catalogue at ``root``.
 
     Args:
         root: The catalogue root directory.
         commit: The 40-character lowercase hex git commit being released.
+        source: The git URI the release is cut from, stored canonical
+            (:func:`~gbcommon.catalogue.source.canonical_source`).  Empty
+            builds a record without a source, which encodes as ``v1``: the
+            server reads an unreleased tree that way.
 
     Returns:
         The record, with one entry per step definition.
 
     Raises:
-        ReleaseError: If ``commit`` is malformed, the manifest or a
-            definition is invalid, or a content hash cannot be computed.
+        ReleaseError: If ``commit`` or ``source`` is malformed, the manifest
+            or a definition is invalid, or a content hash cannot be computed.
     """
     if not isinstance(commit, str) or not _COMMIT_RE.fullmatch(commit):
         raise ReleaseError("commit must be 40 lowercase hex characters")
+    canonical = ""
+    if source:
+        try:
+            canonical = canonical_source(source)
+        except ValueError as exc:
+            raise ReleaseError(f"source: {exc}") from exc
     root = Path(root)
     manifest = load_catalogue(root)
     records: list[StepRecord] = []
@@ -522,6 +579,7 @@ def build_release_record(root: Path, commit: str) -> ReleaseRecord:
         version=manifest.version,
         commit=commit,
         steps=tuple(records),
+        source=canonical,
     )
 
 
