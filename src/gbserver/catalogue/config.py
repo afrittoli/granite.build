@@ -5,7 +5,9 @@
 """The ``catalogues:`` list of a space.yaml."""
 
 import re
+from dataclasses import dataclass
 from typing import Any, List, Optional
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -15,6 +17,11 @@ _NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 _VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _CREDENTIAL_RE = re.compile(r"[A-Z_][A-Z0-9_]*")
+_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+_PACKAGE_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?")
+_REPOSITORY_SEGMENT_RE = re.compile(r"[a-z0-9]+([._-][a-z0-9]+)*")
+#: Hosts a ``pypi+http`` pin and a plain-HTTP OCI registry may be on.
+_LOCAL_HTTP_HOSTS = ("localhost", "127.0.0.1")
 
 
 class CatalogueEntry(BaseModel):
@@ -23,13 +30,20 @@ class CatalogueEntry(BaseModel):
     Attributes:
         name: The local name, used in messages and lineage.
         uri: ``file:///abs/path`` (development server only), ``git+https://...``,
-            ``git+ssh://...`` or ``git+file:///abs/path/to/bare.git``.
-        version: The pinned release version, ``x.y.z``.  Ignored for ``file://``.
+            ``git+ssh://...``, ``git+file:///abs/path/to/bare.git``,
+            ``pypi+https://<host>[:port]/<simple path>/<package>==<version>``
+            (``pypi+http`` only on localhost and 127.0.0.1) or
+            ``oci://<host>[:port]/<repository>@sha256:<hex>``.
+        version: The pinned release version, ``x.y.z``.  Ignored for
+            ``file://``; must equal a PyPI URI's version.
         commit: The pinned release commit, 40 lowercase hex.  Ignored for
             ``file://``.
         credential: The name of a space secret holding the git token of a
             private catalogue, an env-var-like name (``ACME_TOKEN``).  Empty
             for a public catalogue.  Ignored for ``file://``.
+        digest: ``sha256:<hex>``.  For a PyPI pin, the sha256 of the wheel
+            (required); for an OCI pin, the manifest digest, which the URI
+            already holds (must match it when given).  Unused otherwise.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -39,6 +53,7 @@ class CatalogueEntry(BaseModel):
     version: str = ""
     commit: str = ""
     credential: str = ""
+    digest: str = ""
 
     @field_validator("name")
     @classmethod
@@ -61,6 +76,13 @@ class CatalogueEntry(BaseModel):
             raise ValueError("commit must be 40 lowercase hex characters")
         return value
 
+    @field_validator("digest")
+    @classmethod
+    def _check_digest(cls, value: str) -> str:
+        if value and not _DIGEST_RE.fullmatch(value):
+            raise ValueError("digest must be sha256: and 64 lowercase hex characters")
+        return value
+
     @field_validator("credential")
     @classmethod
     def _check_credential(cls, value: str) -> str:
@@ -80,6 +102,175 @@ class CatalogueEntry(BaseModel):
     def is_private(self) -> bool:
         """Whether this catalogue is fetched with the space's own credential."""
         return not self.is_file and bool(self.credential)
+
+    @property
+    def scheme(self) -> str:
+        """The channel the catalogue comes through: ``file``, ``git``,
+        ``pypi`` or ``oci`` (``""`` for an unknown scheme)."""
+        return _channel(self.uri)
+
+    @property
+    def identity_uri(self) -> str:
+        """The URI that names the catalogue, without the release it pins.
+
+        A PyPI URI without ``==<version>``, an OCI URI without
+        ``@<digest>``; any other URI unchanged.  Signers, approvers and record
+        sources are configured for this URI.
+        """
+        if self.scheme == "pypi":
+            return self.uri.split("==", 1)[0]
+        if self.scheme == "oci":
+            return self.uri.split("@", 1)[0]
+        return self.uri
+
+    @property
+    def pin_digest(self) -> str:
+        """The pinned ``sha256:<hex>``: an OCI URI's digest, else ``digest``."""
+        if self.scheme == "oci" and "@" in self.uri:
+            return self.uri.rsplit("@", 1)[1]
+        return self.digest
+
+
+def _channel(uri: str) -> str:
+    scheme = uri.split(":", 1)[0].lower() if ":" in uri else ""
+    if scheme == "file":
+        return "file"
+    if scheme.startswith("git+"):
+        return "git"
+    if scheme in ("pypi+https", "pypi+http"):
+        return "pypi"
+    if scheme == "oci":
+        return "oci"
+    return ""
+
+
+@dataclass(frozen=True)
+class BundlePin:
+    """Where a PyPI or OCI pin is fetched from.
+
+    Attributes:
+        channel: ``pypi`` or ``oci``.
+        host: The index or registry host, lowercased.
+        base_url: The PEP 503 simple index URL (PyPI) or the registry base
+            URL (OCI), ``https://`` unless the host is localhost or 127.0.0.1
+            (always ``http://`` there for OCI, as the URI says for PyPI).
+        name: The distribution name (PyPI) or the repository path (OCI).
+        version: The version a PyPI URI names ("" for OCI).
+        digest: The digest an OCI URI names ("" for PyPI).
+    """
+
+    channel: str
+    host: str
+    base_url: str
+    name: str
+    version: str = ""
+    digest: str = ""
+
+
+def parse_bundle_uri(uri: str) -> BundlePin:
+    """Parse a ``pypi+http(s)://`` or ``oci://`` catalogue URI.
+
+    Args:
+        uri: The pin's ``uri``.
+
+    Returns:
+        The index or registry and what to fetch from it.
+
+    Raises:
+        ValueError: If the URI is malformed, uses plain HTTP for a host
+            other than localhost or 127.0.0.1, or is an OCI URI without a
+            digest.
+    """
+    channel = _channel(uri)
+    if channel not in ("pypi", "oci"):
+        raise ValueError(f"not a pypi or oci catalogue uri: {uri!r}")
+    if any(c.isspace() or c == "\\" or ord(c) < 0x20 for c in uri):
+        raise ValueError("a catalogue uri must not hold whitespace or backslashes")
+    try:
+        parts = urlsplit(uri)
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"invalid catalogue uri: {exc}") from exc
+    if not host:
+        raise ValueError("a catalogue uri must name a host")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError("a catalogue uri must not hold user information")
+    if parts.query or parts.fragment:
+        raise ValueError("a catalogue uri must not have a query or fragment")
+    netloc = host if ":" not in host else f"[{host}]"
+    if port is not None:
+        netloc += f":{port}"
+    path = parts.path
+    if channel == "pypi":
+        if parts.scheme.lower() == "pypi+http" and host not in _LOCAL_HTTP_HOSTS:
+            raise ValueError("pypi+http is allowed only for localhost and 127.0.0.1")
+        directory, _, last = path.rstrip("/").rpartition("/")
+        package, sep, version = last.partition("==")
+        if not sep:
+            raise ValueError("a pypi catalogue uri must end in <package>==<version>")
+        if not _PACKAGE_RE.fullmatch(package):
+            raise ValueError(f"invalid package name {package!r}")
+        if not _VERSION_RE.fullmatch(version):
+            raise ValueError(f"version must be x.y.z, got {version!r}")
+        http = "http" if parts.scheme.lower() == "pypi+http" else "https"
+        return BundlePin(
+            channel="pypi",
+            host=host,
+            base_url=f"{http}://{netloc}{directory}",
+            name=package,
+            version=version,
+        )
+    repository, sep, digest = path.lstrip("/").rpartition("@")
+    if not sep or not digest.startswith("sha256:"):
+        raise ValueError("an oci catalogue must be pinned by digest")
+    if not _DIGEST_RE.fullmatch(digest):
+        raise ValueError(
+            "an oci digest must be sha256: and 64 lowercase hex characters"
+        )
+    if ":" in repository.rsplit("/", 1)[-1]:
+        raise ValueError("an oci catalogue must be pinned by digest")
+    if not repository or not all(
+        _REPOSITORY_SEGMENT_RE.fullmatch(segment) for segment in repository.split("/")
+    ):
+        raise ValueError(f"invalid oci repository {repository!r}")
+    http = "http" if host in _LOCAL_HTTP_HOSTS else "https"
+    return BundlePin(
+        channel="oci",
+        host=host,
+        base_url=f"{http}://{netloc}",
+        name=repository,
+        digest=digest,
+    )
+
+
+def check_bundle_pin(entry: CatalogueEntry) -> BundlePin:
+    """Check a PyPI or OCI pin; return where it is fetched from.
+
+    A PyPI pin needs ``digest`` (the wheel's sha256) and a ``version`` equal
+    to its URI's; an OCI pin's ``digest``, when given, must equal its URI's.
+
+    Raises:
+        CatalogueError: If the pin is malformed.
+    """
+
+    def fail(reason: str) -> CatalogueError:
+        return CatalogueError(entry.name, reason, entry.version, entry.commit)
+
+    try:
+        pin = parse_bundle_uri(entry.uri)
+    except ValueError as exc:
+        raise fail(str(exc)) from exc
+    if pin.channel == "pypi":
+        if not entry.digest:
+            raise fail("a pypi catalogue must pin digest, the wheel's sha256")
+        if entry.version and entry.version != pin.version:
+            raise fail(
+                f"version {entry.version} differs from the uri's version {pin.version}"
+            )
+    elif entry.digest and entry.digest != pin.digest:
+        raise fail(f"digest {entry.digest} differs from the uri's digest {pin.digest}")
+    return pin
 
 
 def parse_catalogue_entries(raw: Optional[List[Any]]) -> List[CatalogueEntry]:
@@ -107,6 +298,8 @@ def parse_catalogue_entries(raw: Optional[List[Any]]) -> List[CatalogueEntry]:
             raise CatalogueError(
                 str(label), f"invalid catalogues entry: {exc}"
             ) from exc
+        if entry.scheme in ("pypi", "oci"):
+            check_bundle_pin(entry)
         if not entry.is_file and not (entry.version and entry.commit):
             raise CatalogueError(
                 entry.name, "a git catalogue must pin both version and commit"

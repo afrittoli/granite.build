@@ -31,8 +31,11 @@ from libgbtest.catalogue import (
     approve_release,
     git_approval_source,
     new_keypair,
+    oci_entry,
+    publish_release_oci,
     release_catalogue,
 )
+from libgbtest.oci import FakeRegistryServer
 
 from gbcommon.types.constants import get_gb_home_dir
 from gbserver.catalogue import override_catalogue_settings
@@ -56,6 +59,9 @@ class _CatalogueToyAccuracyBase(AbstractYamlBuildRunnerTest):
     CONFIG: dict = {}
     #: Require an approval, signed by a second key, and publish one.
     REQUIRE_APPROVAL: bool = False
+    #: Pin the release as an OCI artifact by digest, served by a fake
+    #: registry on 127.0.0.1, instead of a git+file commit.
+    OCI: bool = False
 
     def _edit_spec(self, spec: dict) -> None:
         """Adjust the loaded buildtest.yaml before it is written."""
@@ -64,6 +70,16 @@ class _CatalogueToyAccuracyBase(AbstractYamlBuildRunnerTest):
         """Release the catalogue, write the space and spec, trust the test key."""
         self._work = Path(tempfile.mkdtemp(prefix="gb-catalogue-it-"))
         released = release_catalogue(self._work, key_stem="acme-ci")
+        self._registry = None
+        pin = released.entry("acme-eval")
+        if self.OCI:
+            self._registry = FakeRegistryServer().__enter__()
+            digest = publish_release_oci(
+                released, self._registry.url, "acme/eval-steps", self._work
+            )
+            pin = oci_entry(
+                released, "acme-eval", self._registry.url, "acme/eval-steps", digest
+            )
         space = self._work / "space"
         space.mkdir()
         (space / "space.yaml").write_text(
@@ -73,7 +89,7 @@ class _CatalogueToyAccuracyBase(AbstractYamlBuildRunnerTest):
                     "secret_manager": {"type": "local", "config": {}},
                     # Environments and monitors only: no copy of the toy step.
                     "base_uris": [f"file://{REPO_ROOT / 'configurations' / 'assets'}"],
-                    "catalogues": [released.entry("acme-eval")],
+                    "catalogues": [pin],
                 }
             )
         )
@@ -108,7 +124,7 @@ class _CatalogueToyAccuracyBase(AbstractYamlBuildRunnerTest):
             GBServerDeploymentSettings(
                 catalogues_enabled=True,
                 catalogue_store_dir=str(self._work / "store"),
-                catalogue_allowed_hosts=["localhost"],
+                catalogue_allowed_hosts=["localhost", "127.0.0.1"],
                 catalogue_trusted_signers=[
                     CatalogueSignerConfig(
                         name="acme-ci", public_key_file=str(released.public_key)
@@ -127,6 +143,8 @@ class _CatalogueToyAccuracyBase(AbstractYamlBuildRunnerTest):
             super().teardown_method(method)
         finally:
             self._settings.__exit__(None, None, None)
+            if self._registry is not None:
+                self._registry.__exit__(None, None, None)
             shutil.rmtree(self._work, ignore_errors=True)
 
     def _get_yaml_spec_dir(self) -> Path:
@@ -203,3 +221,20 @@ class TestBuildRunnerCatalogueToyAccuracyApproved(TestBuildRunnerCatalogueToyAcc
         stored = json.loads(results[0].read_text())
         assert stored["approval"] == "approved", stored
         assert stored["approver"] == "org-security", stored
+
+
+@pytest.mark.xdist_group(name="buildtest_local")
+class TestBuildRunnerCatalogueToyAccuracyOci(TestBuildRunnerCatalogueToyAccuracy):
+    """The same build with the catalogue pinned as an OCI artifact by digest,
+    pulled over HTTP from a fake registry on 127.0.0.1."""
+
+    OCI = True
+
+    def _verify_build_results(self, build_ids, test_spec, tested_class, test_cancel):
+        """Check the build, then that the store holds the tree under its digest."""
+        super()._verify_build_results(build_ids, test_spec, tested_class, test_cancel)
+        assert self._registry is not None and self._registry.registry.log
+        trees = sorted((self._work / "store").glob("shared/*/sha256-*"))
+        assert [t for t in trees if t.is_dir() and not t.name.endswith(".meta")]
+        bundles = sorted((self._work / "store").glob("shared/*/*.meta/bundle.json"))
+        assert bundles, "no stored bundle"

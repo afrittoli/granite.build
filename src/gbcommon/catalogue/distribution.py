@@ -2206,6 +2206,37 @@ def _list_referrers(
     return found
 
 
+def manifest_digest(
+    registry: str,
+    repository: str,
+    reference: str,
+    *,
+    access: HttpAccess | None = None,
+) -> str:
+    """Return the digest of the manifest ``reference`` names.
+
+    Args:
+        registry: Registry base URL.
+        repository: Repository path.
+        reference: Tag or ``sha256:<hex>`` manifest digest.
+        access: Credentials and host limits.
+
+    Returns:
+        ``sha256:<hex>`` of the manifest bytes the registry serves.
+
+    Raises:
+        DistributionError: If the URL is not allowed, the manifest is
+            missing or invalid, or a digest reference does not match.
+    """
+    data, _manifest, _media_type = _get_manifest(
+        _registry_base(registry),
+        _repository_path(repository),
+        reference,
+        access=access if access is not None else HttpAccess(),
+    )
+    return _digest(data)
+
+
 def list_referrers(
     registry: str,
     repository: str,

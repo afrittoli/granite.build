@@ -52,7 +52,8 @@ class CatalogueSignerConfig(BaseModel):
     """Path to the signer's PEM public key."""
 
     catalogues: List[str] = []
-    """Catalogue URIs this signer may sign; empty means any catalogue."""
+    """Catalogue identity URIs this signer may sign (a pin's ``uri`` without a
+    PyPI ``==version`` or an OCI ``@digest``); empty means any catalogue."""
 
 
 class OciRecordSource(BaseModel):
@@ -111,18 +112,33 @@ class GitApprovalSource(BaseModel):
     """Directory holding the approvals inside the repo ("" for the root)."""
 
 
-# Discriminated on ``kind``: git is the only kind so far, and a one-member
-# Union cannot carry a discriminator, so the alias is the model itself.
-ApprovalSource = GitApprovalSource
-"""Where approvals of a catalogue's releases are published."""
+class OciApprovalSource(BaseModel):
+    """Approvals published as OCI 1.1 referrers of the manifest tagged with
+    the released version in ``registry``/``repository``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["oci"]
+    registry: str
+    """The registry base URL, e.g. ``https://registry.example.com``."""
+    repository: str
+    """The repository path, e.g. ``acme/catalogue``."""
+
+
+ApprovalSource = Annotated[
+    Union[GitApprovalSource, OciApprovalSource],
+    Field(discriminator="kind"),
+]
+"""Where approvals of a catalogue's releases are published (discriminated on ``kind``)."""
 
 
 class CatalogueRecordSourcesConfig(BaseModel):
     """The record sources of one catalogue uri.
 
-    ``uri`` is matched exactly against the ``uri`` of a space.yaml
-    ``catalogues:`` pin; the pin's release record is fetched from these
-    sources, in order, and verified.
+    ``uri`` is matched exactly against the identity URI of a space.yaml
+    ``catalogues:`` pin (its ``uri`` without a PyPI ``==version`` or an OCI
+    ``@digest``); the pin's release record is fetched from these sources, in
+    order, and verified.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -211,15 +227,17 @@ class GBServerDeploymentSettings(BaseModel):
     the data dir being ``GBSERVER_DATA_DIR`` or ``~/.gbserver``."""
 
     catalogue_allowed_hosts: List[str] = []
-    """Hosts git catalogues may be fetched from; empty refuses every git catalogue."""
+    """Hosts catalogues, their record and approval sources, and every HTTP
+    redirect, wheel-link and token-realm host may be on; empty refuses every
+    released catalogue."""
 
     catalogue_trusted_signers: List[CatalogueSignerConfig] = []
     """Signers whose release signatures verify (YAML only).  A signer with a
-    non-empty ``catalogues`` list is used only for pins whose ``uri`` is in it."""
+    non-empty ``catalogues`` list is used only for pins whose identity URI is in it."""
 
     catalogue_record_sources: List[CatalogueRecordSourcesConfig] = []
     """Where each catalogue's release records are published (YAML only),
-    keyed by the catalogue uri of a pin."""
+    keyed by the identity URI of a pin."""
 
     catalogue_policy: CataloguePolicy = "fail"
     """``fail``: a catalogue that does not verify fails the build; ``warn``: the

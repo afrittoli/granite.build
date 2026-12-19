@@ -7,6 +7,8 @@ that holds only records, as a ``git`` record source would serve them.  Used
 by the catalogue resolution tests; nothing here touches the network.
 """
 
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -16,6 +18,15 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from gbcommon.catalogue.approval import build_approval
+from gbcommon.catalogue.distribution import (
+    APPROVAL_MEDIA_TYPE,
+    RECORD_MEDIA_TYPE,
+    HttpAccess,
+    build_oci_layout,
+    build_wheel,
+    push_oci,
+    push_referrer,
+)
 from gbcommon.catalogue.release import build_release_record
 from gbcommon.catalogue.signing import generate_keypair, sign_blob
 
@@ -267,3 +278,154 @@ def git_approval_source(
         {"kind": "git", "uri": f"git+file://{approvals_bare}", "path": path}
     ]
     return entry
+
+
+def catalogue_name(released: ReleasedCatalogue) -> str:
+    """The ``catalogue`` of the release record (not a space's local name)."""
+    return json.loads(released.record_json)["catalogue"]
+
+
+def publish_release_pypi(
+    released: ReleasedCatalogue,
+    wheels_dir: Path,
+    tree: Optional[Path] = None,
+    record_json: Optional[bytes] = None,
+    signature: Optional[str] = None,
+) -> tuple[Path, str]:
+    """Build the release's wheel into ``wheels_dir`` (a PyPIServer root).
+
+    Args:
+        released: The release.
+        wheels_dir: The directory the index serves.
+        tree: The tree to package (``released.pristine`` by default; another
+            one makes a tampered wheel).
+        record_json: The record to carry (the release's by default).
+        signature: Its signature (the release's by default).
+
+    Returns:
+        The wheel and its ``sha256:<hex>`` digest.
+    """
+    wheel = build_wheel(
+        tree or released.pristine,
+        released.record_json if record_json is None else record_json,
+        released.signature if signature is None else signature,
+        Path(wheels_dir),
+    )
+    return wheel, "sha256:" + hashlib.sha256(wheel.read_bytes()).hexdigest()
+
+
+def pypi_entry(
+    released: ReleasedCatalogue,
+    name: str,
+    simple_url: str,
+    digest: str,
+    package: str = "",
+) -> dict:
+    """A space.yaml ``catalogues:`` entry pinning the release's wheel.
+
+    ``simple_url`` is an ``http(s)://`` simple index URL; the pin uses
+    ``pypi+http(s)://``.
+    """
+    package = package or f"gb-catalogue-{catalogue_name(released)}"
+    return {
+        "name": name,
+        "uri": f"pypi+{simple_url.rstrip('/')}/{package}=={released.version}",
+        "version": released.version,
+        "commit": released.commit,
+        "digest": digest,
+    }
+
+
+def publish_release_oci(
+    released: ReleasedCatalogue,
+    registry: str,
+    repository: str,
+    tmp: Path,
+    *,
+    tree_only: bool = False,
+    release_referrer: Optional[bool] = None,
+    tag: Optional[str] = None,
+    tree: Optional[Path] = None,
+    record_json: Optional[bytes] = None,
+    signature: Optional[str] = None,
+    access: Optional[HttpAccess] = None,
+) -> str:
+    """Push the release as an OCI artifact; return its manifest digest.
+
+    Args:
+        released: The release.
+        registry: The registry base URL (a local or fake one only).
+        repository: The repository path.
+        tmp: A scratch directory for the OCI layout.
+        tree_only: Push the tree layer alone.
+        release_referrer: Also push the record and signature as a release
+            referrer of the artifact; by default only for ``tree_only``.
+        tag: The tag (the version by default).
+        tree: The tree to package (``released.pristine`` by default).
+        record_json: The record to carry (the release's by default).
+        signature: Its signature (the release's by default).
+        access: Credentials for the registry.
+    """
+    record = released.record_json if record_json is None else record_json
+    sig = released.signature if signature is None else signature
+    layout = Path(tempfile.mkdtemp(prefix="oci-layout-", dir=tmp))
+    build_oci_layout(
+        tree or released.pristine, record, sig, layout, tree_only=tree_only
+    )
+    digest = push_oci(
+        layout, registry, repository, tag or released.version, access=access
+    )
+    if release_referrer if release_referrer is not None else tree_only:
+        push_referrer(
+            registry,
+            repository,
+            digest,
+            RECORD_MEDIA_TYPE,
+            record,
+            RECORD_MEDIA_TYPE,
+            sig,
+            access=access,
+        )
+    return digest
+
+
+def oci_entry(
+    released: ReleasedCatalogue, name: str, registry: str, repository: str, digest: str
+) -> dict:
+    """A space.yaml ``catalogues:`` entry pinning an OCI artifact by digest.
+
+    ``registry`` is the registry base URL; the pin uses ``oci://<host:port>``.
+    """
+    netloc = registry.split("://", 1)[1].rstrip("/")
+    return {
+        "name": name,
+        "uri": f"oci://{netloc}/{repository}@{digest}",
+        "version": released.version,
+        "commit": released.commit,
+    }
+
+
+def push_approval_referrer(
+    released: ReleasedCatalogue,
+    key: "Path | tuple[Path, Path]",
+    registry: str,
+    repository: str,
+    subject_digest: str,
+    approved_by: str = "security",
+    access: Optional[HttpAccess] = None,
+) -> str:
+    """Sign an approval of ``released`` and push it as a referrer of
+    ``subject_digest``; return the referrer's digest."""
+    private = key[0] if isinstance(key, tuple) else key
+    data = build_approval(released.record_json, approved_by).to_canonical_json()
+    signature = sign_blob(data, Path(private).read_bytes())
+    return push_referrer(
+        registry,
+        repository,
+        subject_digest,
+        APPROVAL_MEDIA_TYPE,
+        data,
+        APPROVAL_MEDIA_TYPE,
+        signature,
+        access=access,
+    )

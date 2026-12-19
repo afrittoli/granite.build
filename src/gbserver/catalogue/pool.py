@@ -43,8 +43,10 @@ class CatalogueHit:
             (``verified``, ``failed`` or ``off``) and the record source used,
             for a released catalogue the approval outcome (``approved``,
             ``missing``, ``failed`` or ``not-required``), approver and
-            approval source, plus ``verification_errors`` when verification
-            or the approval failed under ``warn``.
+            approval source, and the ``channel`` (``git``, ``pypi`` or
+            ``oci``) and pinned ``digest`` ("" for git), plus
+            ``verification_errors`` when verification or the approval failed
+            under ``warn``.
         """
         entry = self.catalogue.entry
         unreleased = self.catalogue.unreleased
@@ -65,6 +67,8 @@ class CatalogueHit:
             record["approval"] = self.catalogue.approval
             record["approver"] = self.catalogue.approver
             record["approval_source"] = self.catalogue.approval_source
+            record["channel"] = entry.scheme
+            record["digest"] = entry.pin_digest if entry.scheme != "git" else ""
         if self.catalogue.errors:
             record["verification_errors"] = list(self.catalogue.errors)
         return record
