@@ -7,20 +7,27 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Mapping, Optional, Tuple
+from typing import Callable, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 from gbcommon.catalogue.approval import ApprovalError, verify_approval
 from gbcommon.catalogue.contenthash import ContentHashError, step_content_hash
 from gbcommon.catalogue.distribution import (
+    APPROVAL_MEDIA_TYPE,
+    RECORD_MEDIA_TYPE,
     DistributionError,
+    HttpAccess,
     ReleaseBundle,
     fetch_wheel,
+    list_referrers,
+    manifest_digest,
     pull_oci,
+    pull_referrer,
     unpack_wheel,
 )
 from gbcommon.catalogue.release import (
@@ -38,7 +45,7 @@ from gbcommon.catalogue.signing import (
     verify_blob,
     verify_release,
 )
-from gbserver.catalogue.config import CatalogueEntry
+from gbserver.catalogue.config import BundlePin, CatalogueEntry, check_bundle_pin
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.settings import catalogue_settings
 from gbserver.catalogue.store import (
@@ -46,6 +53,7 @@ from gbserver.catalogue.store import (
     CatalogueStore,
     FetchError,
     NoRecord,
+    bundle_key,
     catalogue_host,
     fetch_git_files,
     fetch_git_record,
@@ -55,12 +63,14 @@ from gbserver.types.deployment import (
     ApprovalSource,
     CatalogueSignerConfig,
     GBServerDeploymentSettings,
+    GitApprovalSource,
     GitRecordSource,
+    OciApprovalSource,
     OciRecordSource,
     PypiRecordSource,
     RecordSource,
 )
-from gbserver.utils.git_auth import GitToken
+from gbserver.utils.git_auth import GitToken, host_slug
 from gbserver.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -82,6 +92,16 @@ APPROVAL_FAILED = "failed"
 APPROVAL_NOT_REQUIRED = "not-required"
 
 _GIT_SCHEMES = ("git+https", "git+ssh", "git+file")
+
+#: The server env var prefix of a catalogue index's or registry's credential,
+#: followed by ``git_auth.host_slug`` of its host.
+ENV_VAR_CATALOGUE_CREDENTIAL_PREFIX = "GBSERVER_CATALOGUE_CREDENTIAL_"
+
+#: Fetches the ``(record json, signature)`` of one candidate release record.
+_RecordFetch = Callable[[], Tuple[bytes, str]]
+#: Fetches approvals: the ``(approval json, signature)`` pairs found and the
+#: errors of the ones that could not be read.
+_ApprovalFetch = Callable[[], Tuple[List[Tuple[bytes, str]], List[str]]]
 
 
 @dataclass(frozen=True)
@@ -196,9 +216,10 @@ def _approvals_fingerprint(
     return hashlib.sha256(canonical).hexdigest()
 
 
-def _describe_source(source: RecordSource) -> str:
-    """A short, stable description of a record source, for errors and lineage."""
-    if isinstance(source, OciRecordSource):
+def _describe_source(source: "RecordSource | ApprovalSource") -> str:
+    """A short, stable description of a record or approval source, for errors
+    and lineage."""
+    if isinstance(source, (OciRecordSource, OciApprovalSource)):
         return f"oci {source.registry}/{source.repository}"
     if isinstance(source, PypiRecordSource):
         return f"pypi {source.package} at {source.index}"
@@ -207,9 +228,10 @@ def _describe_source(source: RecordSource) -> str:
     return f"git {source.uri}"
 
 
-def _source_host(source: RecordSource) -> str:
-    """The host a record source is reached on (``git+file`` is localhost)."""
-    if isinstance(source, OciRecordSource):
+def _source_host(source: "RecordSource | ApprovalSource") -> str:
+    """The host a record or approval source is reached on (``git+file`` is
+    localhost)."""
+    if isinstance(source, (OciRecordSource, OciApprovalSource)):
         return (urlparse(source.registry).hostname or "").lower()
     if isinstance(source, PypiRecordSource):
         return (urlparse(source.index).hostname or "").lower()
@@ -286,9 +308,9 @@ class CatalogueResolver:
     ) -> List[TrustedSigner]:
         signers = []
         for cfg in configs:
-            # A signer may be limited to catalogue uris; match on the uri,
-            # never on the space's local name for the catalogue.
-            if cfg.catalogues and entry.uri not in cfg.catalogues:
+            # A signer may be limited to catalogue uris; match on the
+            # identity uri, never on the space's local name for the catalogue.
+            if cfg.catalogues and entry.identity_uri not in cfg.catalogues:
                 continue
             try:
                 pem = Path(cfg.public_key_file).read_bytes()
@@ -303,16 +325,16 @@ class CatalogueResolver:
         return signers
 
     def _record_sources(self, entry: CatalogueEntry) -> List[RecordSource]:
-        """The configured record sources of the pin's uri, in order."""
+        """The configured record sources of the pin's identity uri, in order."""
         for config in self.settings.catalogue_record_sources:
-            if config.uri == entry.uri:
+            if config.uri == entry.identity_uri:
                 return list(config.sources)
         return []
 
     def _approval_sources(self, entry: CatalogueEntry) -> List[ApprovalSource]:
-        """The configured approval sources of the pin's uri, in order."""
+        """The configured approval sources of the pin's identity uri, in order."""
         for config in self.settings.catalogue_record_sources:
-            if config.uri == entry.uri:
+            if config.uri == entry.identity_uri:
                 return list(config.approval_sources)
         return []
 
@@ -374,6 +396,8 @@ class CatalogueResolver:
         scheme = entry.uri.split(":", 1)[0]
         if entry.is_file:
             return self._open_file(entry)
+        if entry.scheme in ("pypi", "oci"):
+            return self._open_bundle(entry)
         if scheme not in _GIT_SCHEMES:
             raise CatalogueError(
                 entry.name,
@@ -592,6 +616,7 @@ class CatalogueResolver:
         verified: Optional[Tuple[bytes, bytes]],
         approvers: List[TrustedSigner],
         sources: List[ApprovalSource],
+        first: Optional[Tuple[str, _ApprovalFetch]] = None,
     ) -> Tuple[dict, bool]:
         """Find a verifying approval of the release ``_verify`` passed.
 
@@ -601,6 +626,8 @@ class CatalogueResolver:
                 verified them; None when the release did not verify.
             approvers: The approvers of the pin's uri.
             sources: The approval sources of the pin's uri, in order.
+            first: A label and a fetch of approvals tried before ``sources``
+                (the approval referrers of an OCI pin's digest).
 
         Returns:
             The approval fields of the result, and whether they may be cached:
@@ -618,42 +645,42 @@ class CatalogueResolver:
         record = ReleaseRecord.from_json(blob)
         failures: List[str] = []
         found = False
-        if not sources:
-            failures.append(f"no approval source is configured for {entry.uri}")
+        candidates: List[Tuple[str, _ApprovalFetch]] = [first] if first else []
         for source in sources:
-            label = _describe_source(source)
-            prefix = f"{source.path.strip('/')}/" if source.path.strip("/") else ""
-            path = f"{prefix}{record.catalogue}/{record.version}"
-            try:
-                approval_json, signature = fetch_git_files(
-                    source.uri, [f"{path}.json", f"{path}.sig"]
+            candidates.append(
+                (
+                    _describe_source(source),
+                    lambda source=source: self._fetch_approvals(source, record),
                 )
-            except NoRecord:
-                failures.append(f"{label}: no approval {path}.json at the tip")
-                continue
-            except FetchError as exc:
-                failures.append(f"{label}: {exc}")
-                continue
-            found = True
-            try:
-                approver = verify_approval(
-                    approval_json,
-                    signature.decode("utf-8", errors="replace").strip(),
-                    blob,
-                    approvers,
-                    signer_pem,
-                )
-            except ApprovalError as exc:
-                failures.append(f"{label}: {exc}")
-                continue
-            return (
-                {
-                    "approval": APPROVED,
-                    "approver": approver,
-                    "approval_source": label,
-                },
-                True,
             )
+        if not candidates:
+            failures.append(
+                f"no approval source is configured for {entry.identity_uri}"
+            )
+        for label, fetch in candidates:
+            try:
+                approvals, unreadable = fetch()
+            except (FetchError, DistributionError) as exc:
+                failures.append(f"{label}: {exc}")
+                continue
+            failures.extend(f"{label}: {error}" for error in unreadable)
+            for approval_json, signature in approvals:
+                found = True
+                try:
+                    approver = verify_approval(
+                        approval_json, signature.strip(), blob, approvers, signer_pem
+                    )
+                except ApprovalError as exc:
+                    failures.append(f"{label}: {exc}")
+                    continue
+                return (
+                    {
+                        "approval": APPROVED,
+                        "approver": approver,
+                        "approval_source": label,
+                    },
+                    True,
+                )
         names = ", ".join(a.name for a in approvers) or "(none)"
         reason = (
             f"release {record.catalogue} {record.version} is not approved: this "
@@ -669,6 +696,70 @@ class CatalogueResolver:
             },
             False,
         )
+
+    def _fetch_approvals(
+        self, source: ApprovalSource, record: ReleaseRecord
+    ) -> Tuple[List[Tuple[bytes, str]], List[str]]:
+        """Fetch the approvals of ``record`` from one approval source.
+
+        Returns:
+            The ``(approval json, signature)`` pairs found, and the errors of
+            approvals that were listed but could not be read.
+
+        Raises:
+            NoRecord: If the source holds no approval of the release.
+            FetchError: If a git source cannot be fetched.
+            DistributionError: If an OCI source cannot be read.
+        """
+        if isinstance(source, GitApprovalSource):
+            prefix = f"{source.path.strip('/')}/" if source.path.strip("/") else ""
+            path = f"{prefix}{record.catalogue}/{record.version}"
+            try:
+                approval_json, signature = fetch_git_files(
+                    source.uri, [f"{path}.json", f"{path}.sig"]
+                )
+            except NoRecord as exc:
+                raise NoRecord(f"no approval {path}.json at the tip") from exc
+            return [(approval_json, signature.decode("utf-8", errors="replace"))], []
+        access = self._http_access(None, _source_host(source))
+        digest = manifest_digest(
+            source.registry, source.repository, record.version, access=access
+        )
+        return self._approval_referrers(
+            source.registry, source.repository, digest, access
+        )
+
+    @staticmethod
+    def _approval_referrers(
+        registry: str, repository: str, digest: str, access: HttpAccess
+    ) -> Tuple[List[Tuple[bytes, str]], List[str]]:
+        """Pull the approval referrers of ``digest``.
+
+        Raises:
+            NoRecord: If ``digest`` has no approval referrer.
+            DistributionError: If the referrers cannot be listed.
+        """
+        descriptors = list_referrers(
+            registry, repository, digest, APPROVAL_MEDIA_TYPE, access=access
+        )
+        if not descriptors:
+            raise NoRecord(f"no approval referrer of {digest}")
+        approvals: List[Tuple[bytes, str]] = []
+        errors: List[str] = []
+        for descriptor in descriptors:
+            try:
+                approvals.append(
+                    pull_referrer(
+                        registry,
+                        repository,
+                        descriptor["digest"],
+                        APPROVAL_MEDIA_TYPE,
+                        access=access,
+                    )
+                )
+            except DistributionError as exc:
+                errors.append(f"referrer {descriptor['digest']}: {exc}")
+        return approvals, errors
 
     def _verify(
         self,
@@ -762,6 +853,36 @@ class CatalogueResolver:
         except (FetchError, DistributionError) as exc:
             # Unreachable or not yet published: may pass on the next try.
             return [str(exc)], None, None, True, None
+        errors, signer, record, verified = self._check_record(
+            entry, root, blob, signature, signers
+        )
+        return errors, signer, record, False, verified
+
+    @staticmethod
+    def _check_record(
+        entry: CatalogueEntry,
+        root: Path,
+        blob: bytes,
+        signature: str,
+        signers: List[TrustedSigner],
+    ) -> Tuple[
+        List[str],
+        Optional[str],
+        Optional[ReleaseRecord],
+        Optional[Tuple[bytes, bytes]],
+    ]:
+        """Check one release record against the pin and the tree.
+
+        The signature (:func:`verify_release`), the record's version and
+        commit against the pin's, and the tree against the record
+        (:func:`verify_tree`).
+
+        Returns:
+            The errors (empty when the record passed), the signer that
+            verified it, the record (None when unreadable), and the exact
+            record bytes with the public key that verified them (None when
+            the signature did not verify).
+        """
         errors: List[str] = []
         signer: Optional[str] = None
         verified: Optional[Tuple[bytes, bytes]] = None
@@ -774,7 +895,7 @@ class CatalogueResolver:
             record = ReleaseRecord.from_json(blob)
         except ReleaseError as exc:
             errors.append(f"unreadable release record: {exc}")
-            return errors, signer, None, False, None
+            return errors, signer, None, None
         if record.version != entry.version:
             errors.append(
                 f"release record is for version {record.version}, not {entry.version}"
@@ -787,7 +908,7 @@ class CatalogueResolver:
             verify_tree(root, record)
         except ReleaseError as exc:
             errors.append(str(exc))
-        return errors, signer, record, False, verified
+        return errors, signer, record, verified
 
     def _fetch_record(
         self, entry: CatalogueEntry, source: RecordSource
@@ -797,15 +918,467 @@ class CatalogueResolver:
             # The public credential rule: a catalogue's ``credential`` never
             # applies to its record sources.
             return fetch_git_record(source.uri, source.path, entry.version)
+        access = self._http_access(None, _source_host(source))
         work = Path(tempfile.mkdtemp(prefix="gb-record-"))
         try:
             if isinstance(source, OciRecordSource):
                 bundle: ReleaseBundle = pull_oci(
-                    source.registry, source.repository, entry.version, work
+                    source.registry,
+                    source.repository,
+                    entry.version,
+                    work,
+                    access=access,
                 )
             else:
-                wheel = fetch_wheel(source.index, source.package, entry.version, work)
+                wheel = fetch_wheel(
+                    source.index, source.package, entry.version, work, access=access
+                )
                 bundle = unpack_wheel(wheel, work / "unpacked")
             return bundle.record_json, bundle.signature
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+    # -- PyPI and OCI pins ---------------------------------------------------
+
+    def _http_access(self, entry: Optional[CatalogueEntry], host: str) -> HttpAccess:
+        """The credentials and host limits of HTTP requests to ``host``.
+
+        Every host a request reaches (redirects, wheel links, token realms)
+        must be in ``catalogue_allowed_hosts``.  A private pin (``entry``
+        with a ``credential``) uses only its space secret.  Anything else
+        (a public pin, record and approval sources) uses the server's
+        ``GBSERVER_CATALOGUE_CREDENTIAL_<HOST_SLUG>``, else no credential.  A
+        value ``user:password`` is sent as basic auth, any other value as a
+        bearer token.
+
+        Raises:
+            CatalogueError: If a private pin's secret is missing.
+        """
+        allowed = frozenset(h.lower() for h in self.settings.catalogue_allowed_hosts)
+        value = ""
+        realm_hosts = None
+        if entry is not None and entry.is_private:
+            token = self._credential(entry)
+            value = token.token if token else ""
+            # The space's secret never leaves the pin's own service.
+            realm_hosts = frozenset({host.lower()})
+        else:
+            slug = host_slug(host)
+            if slug:
+                value = os.environ.get(ENV_VAR_CATALOGUE_CREDENTIAL_PREFIX + slug, "")
+        if not value:
+            return HttpAccess(allowed_hosts=allowed)
+        username, sep, password = value.partition(":")
+        if sep and username:
+            return HttpAccess(
+                username=username,
+                password=password,
+                allowed_hosts=allowed,
+                realm_hosts=realm_hosts,
+            )
+        return HttpAccess(bearer=value, allowed_hosts=allowed, realm_hosts=realm_hosts)
+
+    def _open_bundle(self, entry: CatalogueEntry) -> OpenCatalogue:
+        """Open a ``pypi+https``/``pypi+http`` or ``oci`` pin.
+
+        Hosts are checked before any network access.  The bundle (a wheel
+        or an OCI artifact) is fetched by its pinned digest into a scratch
+        directory, verified there, and only then installed into the store
+        under ``sha256-<hex>`` of the pin's identity uri; a later resolution
+        reads the store and, while the verification result holds, makes no
+        HTTP request.
+        """
+
+        def fail(reason: str) -> CatalogueError:
+            return CatalogueError(entry.name, reason, entry.version, entry.commit)
+
+        pin = check_bundle_pin(entry)
+        allowed = {h.lower() for h in self.settings.catalogue_allowed_hosts}
+        if pin.host not in allowed:
+            raise fail(f"host {pin.host!r} is not in catalogue_allowed_hosts")
+        policy = self.settings.catalogue_policy
+        sources = [] if policy == "off" else self._record_sources(entry)
+        require_approval = policy != "off" and self.settings.catalogue_require_approval
+        approval_sources = self._approval_sources(entry) if require_approval else []
+        for kind, configured in (
+            ("record", sources),
+            ("approval", approval_sources),
+        ):
+            for source in configured:
+                source_host = _source_host(source)
+                if source_host not in allowed:
+                    raise fail(
+                        f"{kind} source host {source_host or '(none)'!r} is not in "
+                        "catalogue_allowed_hosts"
+                    )
+        scope = self._scope(entry)
+        access = self._http_access(entry, pin.host)
+        store = self.store()
+        uri = entry.identity_uri
+        key = bundle_key(entry.pin_digest)
+        stored = store.read_bundle(uri, key, scope)
+        work: Optional[Path] = None
+        try:
+            if stored is None:
+                work = Path(tempfile.mkdtemp(prefix="gb-bundle-"))
+                bundle, bundle_source = self._fetch_bundle(entry, pin, access, work)
+                root = bundle.tree
+                record_json, signature = bundle.record_json, bundle.signature
+            else:
+                root = store.tree_dir(uri, key, scope)
+                record_json = stored["record_json"]
+                signature = stored["signature"]
+                bundle_source = stored["record_source"]
+
+            def install() -> Path:
+                if stored is not None:
+                    return root
+                store.write_bundle(
+                    uri, key, record_json, signature, bundle_source, scope
+                )
+                return store.install_tree(uri, key, root, scope)
+
+            if policy == "off":
+                record = self._bundle_record_off(entry, pin, root, record_json)
+                return OpenCatalogue(
+                    entry,
+                    install(),
+                    record,
+                    UNVERIFIED,
+                    (),
+                    verification=OFF,
+                    approval=APPROVAL_NOT_REQUIRED,
+                )
+            signers = self._signers(entry)
+            approvers = self._approvers(entry) if require_approval else []
+            fingerprint = _signers_fingerprint(signers)
+            sources_fingerprint = _sources_fingerprint(sources)
+            approvals_fingerprint = _approvals_fingerprint(
+                require_approval, approvers, approval_sources
+            )
+            # The result is kept per (version, commit) and re-checked against
+            # the pin on every hit: the digest alone does not pin them.
+            result_key = f"{entry.version}-{entry.commit}"
+            result = (
+                store.read_result(uri, key, result_key, scope)
+                if stored is not None
+                else None
+            )
+            if result is not None and not _result_matches(result, entry):
+                result = None
+            keep = False
+            if (
+                result is None
+                or result.get("signers") != fingerprint
+                or result.get("sources") != sources_fingerprint
+                or result.get("approvals") != approvals_fingerprint
+            ):
+                result, keep = self._verify_bundle(
+                    entry,
+                    pin,
+                    access,
+                    root,
+                    (record_json, signature, bundle_source),
+                    signers,
+                    sources,
+                )
+                verified = result.pop("_verified", None)
+                if require_approval:
+                    first = None
+                    if pin.channel == "oci":
+                        first = (
+                            f"referrers of {entry.uri}",
+                            lambda: self._approval_referrers(
+                                pin.base_url, pin.name, pin.digest, access
+                            ),
+                        )
+                    approval, approval_keep = self._approve(
+                        entry, verified, approvers, approval_sources, first
+                    )
+                    result.update(approval)
+                    keep = keep and approval_keep
+                else:
+                    result["approval"] = APPROVAL_NOT_REQUIRED
+                result["signers"] = fingerprint
+                result["sources"] = sources_fingerprint
+                result["approvals"] = approvals_fingerprint
+            errors = tuple(result.get("errors") or ()) + tuple(
+                result.get("approval_errors") or ()
+            )
+            if errors and policy != "warn":
+                # Under fail an unverified bundle is not installed.
+                raise fail("; ".join(errors))
+            if errors:
+                logger.warning(
+                    "catalogue %s %s (%s) fails verification, continuing under "
+                    "policy warn: %s",
+                    entry.name,
+                    entry.version,
+                    entry.uri,
+                    "; ".join(errors),
+                )
+            try:
+                record = ReleaseRecord.from_json(result["record"].encode("utf-8"))
+            except (KeyError, ReleaseError, AttributeError) as exc:
+                raise fail(f"no usable release record: {exc}") from exc
+            root = install()
+            if keep:
+                store.write_result(uri, key, result_key, result, scope)
+            return OpenCatalogue(
+                entry,
+                root,
+                record,
+                result.get("signer") or UNVERIFIED,
+                errors,
+                verification=FAILED if result.get("errors") else VERIFIED,
+                record_source=result.get("record_source") or "",
+                approval=result.get("approval") or APPROVAL_NOT_REQUIRED,
+                approver=result.get("approver") or "",
+                approval_source=result.get("approval_source") or "",
+            )
+        finally:
+            if work is not None:
+                shutil.rmtree(work, ignore_errors=True)
+
+    @staticmethod
+    def _fetch_bundle(
+        entry: CatalogueEntry, pin: BundlePin, access: HttpAccess, work: Path
+    ) -> Tuple[ReleaseBundle, str]:
+        """Fetch the pinned wheel or OCI artifact into ``work`` and unpack it.
+
+        Returns:
+            The bundle, and a description of the record it carries.
+
+        Raises:
+            CatalogueError: If it cannot be fetched or unpacked, or does not
+                match the pinned digest.
+        """
+        try:
+            if pin.channel == "pypi":
+                wheel = fetch_wheel(
+                    pin.base_url,
+                    pin.name,
+                    pin.version,
+                    work / "download",
+                    expected_sha256=entry.digest,
+                    access=access,
+                )
+                return unpack_wheel(wheel, work / "unpacked"), f"wheel {entry.uri}"
+            bundle = pull_oci(pin.base_url, pin.name, pin.digest, work, access=access)
+            return bundle, f"artifact {entry.uri}"
+        except DistributionError as exc:
+            raise CatalogueError(
+                entry.name, f"cannot fetch: {exc}", entry.version, entry.commit
+            ) from exc
+
+    @staticmethod
+    def _package_error(pin: BundlePin, record: ReleaseRecord) -> Optional[str]:
+        """Why a PyPI pin's package cannot hold ``record`` (None if it can)."""
+        if pin.channel != "pypi":
+            return None
+        expected = f"gb-catalogue-{record.catalogue}"
+        if _normalise_package(pin.name) != _normalise_package(expected):
+            return f"package {pin.name} does not hold catalogue {record.catalogue}"
+        return None
+
+    def _bundle_record_off(
+        self,
+        entry: CatalogueEntry,
+        pin: BundlePin,
+        root: Path,
+        record_json: bytes,
+    ) -> ReleaseRecord:
+        """The record of a bundle under policy ``off``: no signature check.
+
+        The tree is still checked against the record the bundle carries, or
+        against a record built from the tree when it carries none.
+
+        Raises:
+            CatalogueError: If the tree, version, commit or package do not
+                match the record.
+        """
+        errors: List[str] = []
+        try:
+            if record_json:
+                record = ReleaseRecord.from_json(record_json)
+            else:
+                record = build_release_record(root, entry.commit)
+        except ReleaseError as exc:
+            raise CatalogueError(
+                entry.name,
+                f"no usable release record: {exc}",
+                entry.version,
+                entry.commit,
+            ) from exc
+        if record.version != entry.version:
+            errors.append(
+                f"release record is for version {record.version}, not {entry.version}"
+            )
+        if record.commit != entry.commit:
+            errors.append(
+                f"release record names commit {record.commit}, not {entry.commit}"
+            )
+        try:
+            verify_tree(root, record)
+        except ReleaseError as exc:
+            errors.append(str(exc))
+        package_error = self._package_error(pin, record)
+        if package_error:
+            errors.append(package_error)
+        if errors:
+            raise CatalogueError(
+                entry.name, "; ".join(errors), entry.version, entry.commit
+            )
+        return record
+
+    def _verify_bundle(
+        self,
+        entry: CatalogueEntry,
+        pin: BundlePin,
+        access: HttpAccess,
+        root: Path,
+        carried: Tuple[bytes, str, str],
+        signers: List[TrustedSigner],
+        sources: List[RecordSource],
+    ) -> Tuple[dict, bool]:
+        """Find a record that verifies the bundle; return what to keep.
+
+        Candidates, in order: the record the bundle carries, the release
+        referrers of an OCI pin's digest, then the configured record
+        sources.  Each is checked with :meth:`_check_record` and, for a PyPI
+        pin, against the package name; the first that passes is used.
+
+        Args:
+            entry: The pin.
+            pin: Where it is fetched from.
+            access: The pin's HTTP access (for its referrers).
+            root: The bundle's tree.
+            carried: The record bytes, signature and description of the
+                record the bundle carries (``b""`` when none).
+            signers: The trusted signers of the pin's identity uri.
+            sources: The record sources of the pin's identity uri.
+
+        Returns:
+            The result, as :meth:`_verify` returns it, and whether it may be
+            cached.
+        """
+        errors: List[str] = []
+        failures: List[str] = []
+        no_record = False
+        chosen: Optional[Tuple[str, str, ReleaseRecord, Tuple[bytes, bytes]]] = None
+        record_json, signature, carried_label = carried
+
+        def attempt(label: str, fetch: _RecordFetch) -> bool:
+            nonlocal chosen, no_record
+            try:
+                blob, sig = fetch()
+            except (FetchError, DistributionError) as exc:
+                # Unreachable or not yet published: may pass on the next try.
+                failures.append(f"{label}: {exc}")
+                no_record = True
+                return False
+            found, signer, record, verified = self._check_record(
+                entry, root, blob, sig, signers
+            )
+            package_error = self._package_error(pin, record) if record else None
+            if package_error:
+                found.append(package_error)
+            if found or signer is None or record is None or verified is None:
+                failures.extend(f"{label}: {error}" for error in found)
+                return False
+            chosen = (signer, label, record, verified)
+            return True
+
+        if not signers:
+            errors.append("no trusted signers are configured")
+        else:
+            candidates: List[Tuple[str, _RecordFetch]] = []
+            if record_json:
+                candidates.append((carried_label, lambda: (record_json, signature)))
+            done = any(attempt(label, fetch) for label, fetch in candidates)
+            if not done and pin.channel == "oci":
+                done = self._attempt_release_referrers(entry, pin, access, attempt)
+            if not done:
+                for source in sources:
+                    if attempt(
+                        _describe_source(source),
+                        lambda source=source: self._fetch_record(entry, source),
+                    ):
+                        done = True
+                        break
+            if not done:
+                if not failures:
+                    no_record = True
+                    errors.append(
+                        f"no release record: {carried_label} carries none, and "
+                        f"no record source is configured for {entry.identity_uri}"
+                    )
+                errors.extend(failures)
+        record: Optional[ReleaseRecord] = chosen[2] if chosen else None
+        if record is None:
+            # Only served under policy warn: what the bundle or tree says.
+            try:
+                record = (
+                    ReleaseRecord.from_json(record_json)
+                    if record_json
+                    else build_release_record(root, entry.commit)
+                )
+            except ReleaseError:
+                try:
+                    record = build_release_record(root, entry.commit)
+                except ReleaseError as exc:
+                    errors.append(f"cannot read the catalogue tree: {exc}")
+        return (
+            {
+                "errors": errors,
+                "signer": chosen[0] if chosen and not errors else None,
+                "record": record.to_canonical_json().decode("utf-8") if record else "",
+                "record_source": chosen[1] if chosen else "",
+                "_verified": chosen[3] if chosen and not errors else None,
+            },
+            not errors or not no_record,
+        )
+
+    def _attempt_release_referrers(
+        self,
+        entry: CatalogueEntry,
+        pin: BundlePin,
+        access: HttpAccess,
+        attempt: Callable[[str, _RecordFetch], bool],
+    ) -> bool:
+        """Try the release referrers of an OCI pin's digest, in order."""
+        try:
+            descriptors = list_referrers(
+                pin.base_url, pin.name, pin.digest, RECORD_MEDIA_TYPE, access=access
+            )
+        except DistributionError as exc:
+            listing_error = exc
+
+            def listing_failed() -> Tuple[bytes, str]:
+                raise listing_error
+
+            return attempt(f"referrers of {entry.uri}", listing_failed)
+        for descriptor in descriptors:
+            digest = descriptor["digest"]
+            if attempt(
+                f"referrer {digest} of {entry.uri}",
+                lambda digest=digest: pull_referrer(
+                    pin.base_url, pin.name, digest, RECORD_MEDIA_TYPE, access=access
+                ),
+            ):
+                return True
+        return False
+
+
+def _result_matches(result: dict, entry: CatalogueEntry) -> bool:
+    """Whether a cached result's record names the pin's version and commit."""
+    try:
+        record = ReleaseRecord.from_json(str(result["record"]).encode("utf-8"))
+    except (KeyError, ReleaseError):
+        return False
+    return record.version == entry.version and record.commit == entry.commit
+
+
+def _normalise_package(name: str) -> str:
+    """The PEP 503 normalised form of a distribution name."""
+    return re.sub(r"[-_.]+", "-", name).lower()

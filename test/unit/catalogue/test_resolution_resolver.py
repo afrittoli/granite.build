@@ -434,8 +434,9 @@ def test_oci_record_source(tmp_path, monkeypatch):
     )
     seen = {}
 
-    def fake_pull(registry, repository, reference, dest):
+    def fake_pull(registry, repository, reference, dest, *, access):
         seen["call"] = (registry, repository, reference)
+        seen["allowed_hosts"] = access.allowed_hosts
         return bundle
 
     monkeypatch.setattr("gbserver.catalogue.resolver.pull_oci", fake_pull)
@@ -453,6 +454,8 @@ def test_oci_record_source(tmp_path, monkeypatch):
     assert opened.signer == "acme-ci" and not opened.errors
     assert opened.record_source == "oci https://localhost:5000/acme/eval"
     assert seen["call"] == ("https://localhost:5000", "acme/eval", released.version)
+    # The server limits every HTTP request to its allowed hosts.
+    assert seen["allowed_hosts"] == frozenset({"localhost"})
 
 
 def test_pypi_record_source(tmp_path, monkeypatch):
@@ -465,8 +468,9 @@ def test_pypi_record_source(tmp_path, monkeypatch):
     )
     seen = {}
 
-    def fake_fetch(index, package, version, dest):
+    def fake_fetch(index, package, version, dest, *, access):
         seen["call"] = (index, package, version)
+        seen["allowed_hosts"] = access.allowed_hosts
         return wheel
 
     monkeypatch.setattr("gbserver.catalogue.resolver.fetch_wheel", fake_fetch)
@@ -491,6 +495,7 @@ def test_pypi_record_source(tmp_path, monkeypatch):
         "gb-catalogue-acme-eval-steps",
         released.version,
     )
+    assert seen["allowed_hosts"] == frozenset({"localhost"})
 
 
 # -- verification: policy warn -------------------------------------------
@@ -673,7 +678,7 @@ def test_unreachable_source_is_not_cached_and_passes_later(tmp_path, monkeypatch
     )
     calls = {"n": 0}
 
-    def flaky_pull(registry, repository, reference, dest):
+    def flaky_pull(registry, repository, reference, dest, *, access):
         calls["n"] += 1
         if calls["n"] == 1:
             raise DistributionError("registry unreachable")

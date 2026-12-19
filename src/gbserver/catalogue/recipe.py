@@ -21,8 +21,13 @@ for that build only.  Every other step resolves through the space.
         commit: <40 hex>
         steps: [eval/toy-accuracy@1, eval/toy-latency@1]
 
-A recipe may pin only catalogue uris its space lists.  The release it pins is
-opened as the space's entry for that uri with the recipe's version and commit,
+A PyPI pin also gives ``digest`` (the wheel's sha256); its ``uri`` names the
+version, an OCI pin's ``uri`` the digest.
+
+A recipe may pin only catalogue uris its space lists (PyPI and OCI uris are
+matched without their ``==<version>`` or ``@<digest>``).  The release it pins is
+opened as the space's entry for that uri with the recipe's version and commit
+(and, for PyPI or OCI, the recipe's uri and digest),
 so the server's host allowlist, record sources, signers, policy, approvals and
 the space's credential apply as they do to the space's own pin.
 """
@@ -34,14 +39,14 @@ from typing import Any, Dict, Optional, Tuple
 
 import yaml
 
-from gbserver.catalogue.config import CatalogueEntry
+from gbserver.catalogue.config import CatalogueEntry, check_bundle_pin
 from gbserver.catalogue.errors import CatalogueError
 
 #: The file in a recipe directory, and in the build archive, read by the server.
 RECIPE_FILE = "recipe.yaml"
 
 _RECIPE_KEYS = frozenset({"name", "description", "catalogues"})
-_PIN_KEYS = frozenset({"name", "uri", "version", "commit", "steps"})
+_PIN_KEYS = frozenset({"name", "uri", "version", "commit", "digest", "steps"})
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 _STEP_RE = re.compile(r"([a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)*)@([0-9]+)")
 
@@ -134,10 +139,17 @@ def _parse_pin(
     fields = {"name": item.get("name"), "uri": uri}
     if not is_file:
         fields.update(version=str(version), commit=str(commit))
+    if item.get("digest"):
+        fields["digest"] = str(item["digest"])
     try:
         entry = CatalogueEntry.model_validate(fields)
     except ValueError as exc:
         raise _fail(recipe, label, f"invalid catalogues entry: {exc}") from exc
+    if entry.scheme in ("pypi", "oci"):
+        try:
+            check_bundle_pin(entry)
+        except CatalogueError as exc:
+            raise _fail(recipe, label, exc.reason, entry.version, entry.commit) from exc
     raw_steps = item.get("steps")
     if not isinstance(raw_steps, list) or not raw_steps:
         raise _fail(recipe, label, f"catalogue {label} must list steps as name@major")

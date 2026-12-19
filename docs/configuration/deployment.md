@@ -143,6 +143,49 @@ catalogues:
     credential: PARTNER_GIT_TOKEN   # a space secret holding the token
 ```
 
+A catalogue can also be pinned as a wheel on a Python index or as an OCI artifact:
+
+- `pypi+https://<host>[:port]/<simple path>/<package>==<version>` (`pypi+http` only for `localhost`
+  and `127.0.0.1`). `digest` (the wheel's `sha256:<hex>`) is required, `version` must equal the
+  URI's, and the package must be `gb-catalogue-<catalogue>` for the release record's catalogue.
+- `oci://<host>[:port]/<repository>@sha256:<hex>`, pinned by manifest digest; a tag or a missing
+  digest is refused. The registry is reached over `https://`, or plain `http://` on `localhost` and
+  `127.0.0.1`. A `digest` field, when given, must equal the URI's.
+
+`commit` stays required for both. Signers' and approvers' `catalogues:` lists and the `uri` of a
+`catalogue_record_sources` entry name the identity URI: the pin's URI without `==<version>` or
+`@<digest>`. The index or registry host, and every record source, approval source, redirect,
+wheel-link and token-realm host, must be in `catalogue_allowed_hosts`. The wheel or artifact is
+fetched by digest and verified before it is stored; under `fail` a bundle that does not verify is
+not stored, and a later resolution of a stored, verified bundle makes no HTTP request. The release
+record is the first that verifies of: the record the bundle carries, the release referrers of an
+OCI pin's digest (for a tree-only artifact, `gb catalogue package --oci-tree-only` plus `gb
+catalogue push-release-referrer`), then the configured record sources. Approvals of an OCI pin are
+looked up first among the approval referrers of its digest (`gb catalogue approve --oci-registry R
+--oci-repository P --digest D`), then in the approval sources; an approval source can also be
+`{kind: oci, registry, repository}`, read from the approval referrers of the manifest tagged with
+the version. Under policy `off` no signature is checked, but the tree is still checked against the
+record the bundle carries (or a record built from the tree). A public pin is fetched with the
+server's `GBSERVER_CATALOGUE_CREDENTIAL_<HOST_SLUG>` env var (`user:password` for basic auth, any
+other value as a bearer token; the slug is the host upper-cased with `.` as `_` and `-` as `__`),
+else anonymously, and stored under `shared`. A private pin (`credential:`) uses only that space
+secret, in the same two forms, and is stored under the space's scope. Lineage records `channel`
+(`git`, `pypi` or `oci`) and `digest`.
+
+```yaml
+# space.yaml
+catalogues:
+  - name: eval-wheel
+    uri: pypi+https://pypi.example.com/simple/gb-catalogue-acme-eval==1.2.0
+    version: 1.2.0
+    commit: 0123456789abcdef0123456789abcdef01234567
+    digest: sha256:<64 hex of the wheel>
+  - name: eval-oci
+    uri: oci://registry.example.com/acme/eval-steps@sha256:<64 hex>
+    version: 1.2.0
+    commit: 0123456789abcdef0123456789abcdef01234567
+```
+
 With the Helm chart, set these under `deploymentSettings:` in your values file
 (see [`k8s/chart/values.yaml`](../../k8s/chart/values.yaml)). A blank env var counts as unset.
 

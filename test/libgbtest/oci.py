@@ -17,7 +17,7 @@ It can be used two ways:
   each URL to the registry owning its host.  This runs ``_request`` itself,
   including challenges, token exchange and redirects.
 
-Nothing here opens a socket.
+Only :class:`FakeRegistryServer` opens a socket, on the loopback interface.
 """
 
 from __future__ import annotations
@@ -406,3 +406,75 @@ def serve(monkeypatch: Any, *registries: FakeRegistry) -> None:
     monkeypatch.setattr(
         distribution.requests, "Session", lambda: _RoutingSession(routes)
     )
+
+
+class FakeRegistryServer:
+    """A :class:`FakeRegistry` served over HTTP on ``127.0.0.1:0``.
+
+    For tests that run code which makes its own HTTP connections (a build
+    in the integration tests).  The registry's token realm is
+    ``<url>/auth``.  Use as a context manager.
+
+    Args:
+        registry_kwargs: Passed to :class:`FakeRegistry` (not ``base`` or
+            ``realm``).
+
+    Attributes:
+        url: ``http://127.0.0.1:<port>``, set on entry.
+        registry: The registry, set on entry.
+    """
+
+    def __init__(self, **registry_kwargs: Any) -> None:
+        self._kwargs = registry_kwargs
+        self.url = ""
+        self.registry: FakeRegistry | None = None
+        self._server: Any = None
+        self._thread: Any = None
+
+    def __enter__(self) -> FakeRegistryServer:
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _answer(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                data = self.rfile.read(length) if length else b""
+                assert owner.registry is not None
+                response = owner.registry.route(
+                    self.command,
+                    owner.url + self.path,
+                    {key: value for key, value in self.headers.items()},
+                    data,
+                )
+                self.send_response(response.status_code)
+                for name, value in response.headers.items():
+                    if name.lower() != "content-length":
+                        self.send_header(name, value)
+                self.send_header("Content-Length", str(len(response.content)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(response.content)
+
+            do_GET = do_HEAD = do_PUT = do_POST = do_PATCH = do_DELETE = _answer
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        self.registry = FakeRegistry(self.url, realm=f"{self.url}/auth", **self._kwargs)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, name="fake-registry", daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)

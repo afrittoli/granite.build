@@ -9,6 +9,12 @@ Layout, for a catalogue uri and a pinned commit::
     <store>/<scope>/<sha256 of uri>/<commit>/                 the tree (no .git)
     <store>/<scope>/<sha256 of uri>/<commit>.meta/<version>.result.json
 
+and for a PyPI or OCI pin, keyed by its identity uri and pinned digest::
+
+    <store>/<scope>/<sha256 of identity uri>/sha256-<hex>/               the tree
+    <store>/<scope>/<sha256 of identity uri>/sha256-<hex>.meta/bundle.json
+    <store>/<scope>/<sha256 of identity uri>/sha256-<hex>.meta/<version>.result.json
+
 ``scope`` separates who may read a tree: ``shared`` for the trees of public
 catalogues (every space), ``space-<hash>`` for the trees a space fetched with
 its own credential (that space only).  Nothing is fetched twice within a
@@ -18,6 +24,8 @@ repo: they are fetched from the configured record sources
 (:func:`fetch_git_record` for the git ones) each time a pin is verified.
 """
 
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -250,6 +258,11 @@ def fetch_git_record(uri: str, path: str, version: str) -> Tuple[bytes, str]:
     return blob, signature.decode("utf-8", errors="replace")
 
 
+def bundle_key(digest: str) -> str:
+    """The store key of a pinned digest: ``sha256:<hex>`` -> ``sha256-<hex>``."""
+    return digest.replace(":", "-", 1)
+
+
 class CatalogueStore:
     """Fetched catalogue commits, kept by (scope, uri, commit)."""
 
@@ -298,6 +311,102 @@ class CatalogueStore:
         meta = self.meta_dir(uri, commit, scope)
         meta.mkdir(parents=True, exist_ok=True)
         self._atomic_write(meta / f"{version}.result.json", json.dumps(result).encode())
+
+    def read_bundle(
+        self, uri: str, key: str, scope: str = SHARED_SCOPE
+    ) -> Optional[Dict]:
+        """The stored release of a PyPI or OCI pin, or None.
+
+        Args:
+            uri: The pin's identity uri.
+            key: :func:`bundle_key` of the pinned digest.
+            scope: The store scope.
+
+        Returns:
+            None unless both the tree and its ``bundle.json`` are stored;
+            else ``record_json`` (the exact bytes the bundle carried, ``b""``
+            when it carried none), ``signature`` and ``record_source``.
+        """
+        if not self.has_tree(uri, key, scope):
+            return None
+        try:
+            data = json.loads(
+                (self.meta_dir(uri, key, scope) / "bundle.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            return {
+                "record_json": base64.b64decode(data["record_json"], validate=True),
+                "signature": str(data["signature"]),
+                "record_source": str(data["record_source"]),
+            }
+        except (OSError, ValueError, KeyError, TypeError, binascii.Error):
+            return None
+
+    def write_bundle(
+        self,
+        uri: str,
+        key: str,
+        record_json: bytes,
+        signature: str,
+        record_source: str,
+        scope: str = SHARED_SCOPE,
+    ) -> None:
+        """Keep the record a PyPI or OCI bundle carried (atomically).
+
+        Args:
+            uri: The pin's identity uri.
+            key: :func:`bundle_key` of the pinned digest.
+            record_json: The exact record bytes the bundle carried (``b""``
+                for a tree-only OCI artifact).
+            signature: Their base64 signature (``""`` when none).
+            record_source: A description of where the record came from.
+            scope: The store scope.
+        """
+        meta = self.meta_dir(uri, key, scope)
+        meta.mkdir(parents=True, exist_ok=True)
+        data = {
+            "record_json": base64.b64encode(bytes(record_json)).decode("ascii"),
+            "signature": signature,
+            "record_source": record_source,
+        }
+        self._atomic_write(meta / "bundle.json", json.dumps(data).encode("utf-8"))
+
+    def install_tree(
+        self, uri: str, key: str, tree: Path, scope: str = SHARED_SCOPE
+    ) -> Path:
+        """Copy a fetched tree into the store under ``key``, unless present.
+
+        The copy is made next to its final place and renamed into it, so a
+        reader never sees a partial tree; when another process installed the
+        same key first, theirs is kept.
+
+        Args:
+            uri: The pin's identity uri.
+            key: :func:`bundle_key` of the pinned digest.
+            tree: The fetched tree (not changed).
+            scope: The store scope.
+
+        Returns:
+            The installed tree's directory.
+        """
+        target = self.tree_dir(uri, key, scope)
+        if target.is_dir():
+            return target
+        base = self._base(uri, scope)
+        base.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(dir=base, prefix=".install-"))
+        try:
+            staged = work / "tree"
+            shutil.copytree(tree, staged, symlinks=True)
+            try:
+                os.rename(staged, target)
+            except OSError:
+                if not target.is_dir():
+                    raise
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        return target
 
     @staticmethod
     def _atomic_write(target: Path, data: bytes) -> None:

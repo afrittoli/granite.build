@@ -156,12 +156,16 @@ class HttpAccess:
         bearer: A token sent as ``Authorization: Bearer``.
         allowed_hosts: When set, every host contacted (the service, redirect
             targets, wheel download hosts and token realms) must be in it.
+        realm_hosts: When set, a ``Bearer`` challenge's token realm must be
+            on one of these hosts (for credentials that must not leave the
+            service, such as a space's own secret).
     """
 
     username: str = ""
     password: str = field(default="", repr=False)
     bearer: str = field(default="", repr=False)
     allowed_hosts: frozenset[str] | None = None
+    realm_hosts: frozenset[str] | None = None
     # Registry tokens obtained from a Bearer challenge, keyed by service and
     # scope.  Excluded from comparison, hashing and repr.
     _tokens: dict[tuple[str, str], str] = field(
@@ -174,6 +178,12 @@ class HttpAccess:
                 self,
                 "allowed_hosts",
                 frozenset(host.lower() for host in self.allowed_hosts),
+            )
+        if self.realm_hosts is not None:
+            object.__setattr__(
+                self,
+                "realm_hosts",
+                frozenset(host.lower() for host in self.realm_hosts),
             )
 
 
@@ -460,6 +470,13 @@ def _fetch_token(
     except DistributionError as exc:
         raise DistributionError(f"invalid token realm: {exc}") from exc
     _check_host(access, realm, "token realm host")
+    if access.realm_hosts is not None:
+        realm_host = _url_host(realm)
+        if realm_host not in access.realm_hosts:
+            raise DistributionError(
+                f"token realm host {realm_host or '(none)'} is not the service's "
+                "host; the credential is not sent there"
+            )
     parts = urlsplit(realm)
     query = parse_qsl(parts.query, keep_blank_values=True)
     if service:
@@ -2204,6 +2221,37 @@ def _list_referrers(
         if len(found) == MAX_REFERRERS:
             break
     return found
+
+
+def manifest_digest(
+    registry: str,
+    repository: str,
+    reference: str,
+    *,
+    access: HttpAccess | None = None,
+) -> str:
+    """Return the digest of the manifest ``reference`` names.
+
+    Args:
+        registry: Registry base URL.
+        repository: Repository path.
+        reference: Tag or ``sha256:<hex>`` manifest digest.
+        access: Credentials and host limits.
+
+    Returns:
+        ``sha256:<hex>`` of the manifest bytes the registry serves.
+
+    Raises:
+        DistributionError: If the URL is not allowed, the manifest is
+            missing or invalid, or a digest reference does not match.
+    """
+    data, _manifest, _media_type = _get_manifest(
+        _registry_base(registry),
+        _repository_path(repository),
+        reference,
+        access=access if access is not None else HttpAccess(),
+    )
+    return _digest(data)
 
 
 def list_referrers(

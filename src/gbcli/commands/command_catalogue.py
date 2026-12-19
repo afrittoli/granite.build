@@ -4,8 +4,9 @@
 
 These run without a gbserver: they are what a catalogue's CI (``check``,
 ``diff``), its release job (``keygen``, ``release``, ``verify``,
-``package``, ``publish-pypi``, ``push-oci``, ``mirror``, ``fetch``) and a
-security team approving a release (``approve``) run.  The
+``package``, ``publish-pypi``, ``push-oci``, ``push-release-referrer``,
+``mirror``, ``fetch``) and a security team approving a release
+(``approve``) run.  The
 gbcommon.catalogue imports are deliberately inside the command functions so
 they never add to ``gb``'s startup cost.
 """
@@ -183,6 +184,133 @@ def _fetch_release(records_uri: str, version: str, trusts: tuple[str, ...]):
     if record.version != version:
         _fail(f"record {version} names version {record.version}")
     return record, signer
+
+
+def _uri_channel(uri: str) -> str:
+    """``pypi``, ``oci`` or ``git`` (anything else) for a catalogue uri."""
+    scheme = uri.split(":", 1)[0].lower()
+    if scheme in ("pypi+https", "pypi+http"):
+        return "pypi"
+    if scheme == "oci":
+        return "oci"
+    return "git"
+
+
+def _pypi_uri(uri: str, requested: str | None) -> str:
+    """The pin uri of a PyPI catalogue: ``uri`` ending in ``==<version>``.
+
+    ``uri`` may name the version or not; ``--version`` must then agree with
+    it or supply it.  Exits with a one-line error otherwise.
+    """
+    if requested is not None and not _VERSION_RE.fullmatch(requested):
+        _fail("--version must be MAJOR.MINOR.PATCH")
+    identity, sep, version = uri.partition("==")
+    if sep and requested and requested != version:
+        _fail(f"--version {requested} differs from the uri's version {version}")
+    if not sep and not requested:
+        _fail("a pypi catalogue needs --version or a uri ending in ==<version>")
+    return f"{identity}=={version if sep else requested}"
+
+
+def _bundle_release(uri: str, trusts: tuple[str, ...], records: str | None):
+    """Fetch and check the release a PyPI or OCI pin names.
+
+    The wheel or artifact is fetched anonymously.  Its record is the one it
+    carries; for a tree-only OCI artifact, the first release referrer of its
+    digest that verifies (any, without ``--trust``), else the record of its
+    version in ``records``.  With ``--trust`` the record's signature is
+    verified; the tree is always checked against the record.
+
+    Returns:
+        ``(record, signer, digest)``: ``signer`` is None without ``--trust``;
+        ``digest`` is the wheel's ``sha256:<hex>`` for PyPI, "" for OCI.
+
+    Exits with a one-line error when anything does not fetch or check.
+    """
+    import hashlib
+
+    from gbcommon.catalogue.distribution import (
+        RECORD_MEDIA_TYPE,
+        DistributionError,
+        fetch_wheel,
+        list_referrers,
+        pull_oci,
+        pull_referrer,
+        unpack_wheel,
+    )
+    from gbcommon.catalogue.release import ReleaseError, ReleaseRecord, verify_tree
+    from gbcommon.catalogue.signing import SignatureError, verify_release
+    from gbserver.catalogue.config import parse_bundle_uri
+    from gbserver.catalogue.store import FetchError, fetch_git_record
+
+    try:
+        pin = parse_bundle_uri(uri)
+    except ValueError as exc:
+        _fail(str(exc))
+    signers = _trusted_signers(trusts)
+    work = Path(tempfile.mkdtemp(prefix="gb-catalogue-add-"))
+    try:
+        digest = ""
+        try:
+            if pin.channel == "pypi":
+                wheel = fetch_wheel(pin.base_url, pin.name, pin.version, work / "dl")
+                digest = "sha256:" + hashlib.sha256(wheel.read_bytes()).hexdigest()
+                bundle = unpack_wheel(wheel, work / "unpacked")
+            else:
+                bundle = pull_oci(pin.base_url, pin.name, pin.digest, work)
+        except DistributionError as exc:
+            _fail(str(exc))
+        candidates = []
+        if bundle.record_json:
+            candidates.append((bundle.record_json, bundle.signature))
+        elif pin.channel == "oci":
+            try:
+                for descriptor in list_referrers(
+                    pin.base_url, pin.name, pin.digest, RECORD_MEDIA_TYPE
+                ):
+                    candidates.append(
+                        pull_referrer(
+                            pin.base_url,
+                            pin.name,
+                            descriptor["digest"],
+                            RECORD_MEDIA_TYPE,
+                        )
+                    )
+            except DistributionError as exc:
+                _fail(str(exc))
+        if not candidates and records:
+            version = _select_version(records, None)
+            try:
+                candidates.append(fetch_git_record(records, "", version))
+            except FetchError as exc:
+                _fail(str(exc))
+        if not candidates:
+            _fail(f"{uri} carries no release record and has no release referrer")
+        errors = []
+        for record_json, signature in candidates:
+            try:
+                signer = (
+                    verify_release(record_json, signature, signers) if signers else None
+                )
+                record = ReleaseRecord.from_json(record_json)
+                verify_tree(bundle.tree, record)
+            except (SignatureError, ReleaseError) as exc:
+                errors.append(str(exc))
+                continue
+            break
+        else:
+            _fail("; ".join(errors))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if pin.channel == "pypi":
+        if record.version != pin.version:
+            _fail(
+                f"the wheel's record names version {record.version}, not {pin.version}"
+            )
+        expected = f"gb-catalogue-{record.catalogue}"
+        if re.sub(r"[-_.]+", "-", pin.name).lower() != expected:
+            _fail(f"package {pin.name} does not hold catalogue {record.catalogue}")
+    return record, signer, digest
 
 
 def _fetch_old_record(records_uri: str, version: str):
@@ -566,16 +694,44 @@ def release(root, commit, key, out, force):
 )
 @click.option(
     "--out",
-    required=True,
     type=click.Path(file_okay=False),
     help="Directory to write <catalogue>/<version>.json and .sig into.",
 )
-def approve(record_file, signature_file, key, approver, out):
+@click.option(
+    "--oci-registry",
+    help="Also push the approval as an OCI referrer to this registry's base URL.",
+)
+@click.option(
+    "--oci-repository",
+    help="The repository of the artifact the approval refers to.",
+)
+@click.option(
+    "--digest",
+    help="The sha256 manifest digest of the artifact the approval refers to.",
+)
+def approve(
+    record_file,
+    signature_file,
+    key,
+    approver,
+    out,
+    oci_registry,
+    oci_repository,
+    digest,
+):
     """Sign an approval of a release record.
 
+    Writes it to --out, pushes it as an OCI referrer of --digest, or both.
     Checks no trust: the release signature is read only to refuse an approval
     signed with the key that signed the release.
     """
+    oci = (oci_registry, oci_repository, digest)
+    if any(oci) and not all(oci):
+        _fail("--oci-registry, --oci-repository and --digest go together")
+    if digest and not _DIGEST_RE.fullmatch(digest):
+        _fail("--digest must be sha256:<64 lowercase hex>")
+    if not out and not oci_registry:
+        _fail("nowhere to write the approval: pass --out and/or --oci-registry")
     from cryptography.hazmat.primitives import serialization
 
     from gbcommon.catalogue.approval import ApprovalError, build_approval
@@ -610,13 +766,34 @@ def approve(record_file, signature_file, key, approver, out):
         signature = sign_blob(data, private_pem)
     except SignatureError as exc:
         _fail(str(exc))
-    approval_path = Path(out) / approval.catalogue / f"{approval.version}.json"
-    signature_path = approval_path.with_suffix(".sig")
-    approval_path.parent.mkdir(parents=True, exist_ok=True)
-    approval_path.write_bytes(data)
-    signature_path.write_text(signature + "\n", encoding="ascii")
-    click.echo(str(approval_path))
-    click.echo(str(signature_path))
+    if out:
+        approval_path = Path(out) / approval.catalogue / f"{approval.version}.json"
+        signature_path = approval_path.with_suffix(".sig")
+        approval_path.parent.mkdir(parents=True, exist_ok=True)
+        approval_path.write_bytes(data)
+        signature_path.write_text(signature + "\n", encoding="ascii")
+        click.echo(str(approval_path))
+        click.echo(str(signature_path))
+    if oci_registry:
+        from gbcommon.catalogue.distribution import (
+            APPROVAL_MEDIA_TYPE,
+            DistributionError,
+            push_referrer,
+        )
+
+        try:
+            referrer = push_referrer(
+                oci_registry,
+                oci_repository,
+                digest,
+                APPROVAL_MEDIA_TYPE,
+                data,
+                APPROVAL_MEDIA_TYPE,
+                signature,
+            )
+        except DistributionError as exc:
+            _fail(str(exc))
+        click.echo(f"pushed approval {referrer} of {oci_repository}@{digest}")
 
 
 @cli.command()
@@ -712,7 +889,15 @@ def verify(root, record, signature, trusts, steps):
     default=True,
     help="Build an OCI image layout carrying the tree and its release record.",
 )
-def package(root, record, signature, out, wheel, oci):
+@click.option(
+    "--oci-tree-only",
+    is_flag=True,
+    help=(
+        "Put only the tree in the OCI layout; publish the record with "
+        "push-release-referrer."
+    ),
+)
+def package(root, record, signature, out, wheel, oci, oci_tree_only):
     """Build release artifacts (wheel, OCI layout) from a catalogue tree."""
     from gbcommon.catalogue.distribution import (
         DistributionError,
@@ -723,6 +908,8 @@ def package(root, record, signature, out, wheel, oci):
 
     if not wheel and not oci:
         _fail("nothing to build: pass --wheel and/or --oci")
+    if oci_tree_only and not oci:
+        _fail("--oci-tree-only needs --oci")
     try:
         record_bytes = Path(record).read_bytes()
         signature_bytes = Path(signature).read_bytes()
@@ -742,7 +929,11 @@ def package(root, record, signature, out, wheel, oci):
             wheel_path = build_wheel(Path(root), record_bytes, signature_b64, Path(out))
         if oci:
             layout_path = build_oci_layout(
-                Path(root), record_bytes, signature_b64, Path(out)
+                Path(root),
+                record_bytes,
+                signature_b64,
+                Path(out),
+                tree_only=oci_tree_only,
             )
     except (DistributionError, ReleaseError, OSError) as exc:
         _fail(str(exc))
@@ -815,6 +1006,61 @@ def push_oci(layout, registry, repository, tag):
     except (DistributionError, OSError) as exc:
         _fail(str(exc))
     click.echo(f"pushed {registry}/{repository}:{tag}@{digest}")
+
+
+@cli.command("push-release-referrer")
+@click.option("--registry", required=True, help="The registry's base URL.")
+@click.option("--repository", required=True, help="The repository path.")
+@click.option(
+    "--digest",
+    required=True,
+    help="The sha256 manifest digest of the artifact the release refers to.",
+)
+@click.option(
+    "--record",
+    required=True,
+    type=click.Path(dir_okay=False),
+    help="The exact signed release record JSON.",
+)
+@click.option(
+    "--signature",
+    required=True,
+    type=click.Path(dir_okay=False),
+    help="The base64 signature file for the record.",
+)
+def push_release_referrer(registry, repository, digest, record, signature):
+    """Attach a release record and its signature to an artifact as a referrer."""
+    from gbcommon.catalogue.distribution import (
+        RECORD_MEDIA_TYPE,
+        DistributionError,
+        push_referrer,
+    )
+    from gbcommon.catalogue.release import ReleaseError, ReleaseRecord
+
+    if not _DIGEST_RE.fullmatch(digest):
+        _fail("--digest must be sha256:<64 lowercase hex>")
+    try:
+        record_bytes = Path(record).read_bytes()
+        signature_b64 = Path(signature).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        _fail(f"cannot read release record or signature: {exc}")
+    try:
+        ReleaseRecord.from_json(record_bytes)
+    except ReleaseError as exc:
+        _fail(str(exc))
+    try:
+        referrer = push_referrer(
+            registry,
+            repository,
+            digest,
+            RECORD_MEDIA_TYPE,
+            record_bytes,
+            RECORD_MEDIA_TYPE,
+            signature_b64,
+        )
+    except DistributionError as exc:
+        _fail(str(exc))
+    click.echo(f"pushed release {referrer} of {repository}@{digest}")
 
 
 @cli.command()
@@ -960,17 +1206,26 @@ def fetch(
 @click.option(
     "--uri",
     required=True,
-    help="The catalogue's git URI to pin.",
+    help=(
+        "The catalogue URI to pin: git+https://..., "
+        "pypi+https://<index>/<package>[==<version>] or "
+        "oci://<registry>/<repository>@sha256:<hex>."
+    ),
 )
 @click.option(
     "--records",
     metavar="GIT_URI",
-    help="The records repo holding <version>.json and <version>.sig "
-    "(required unless --branch is given).",
+    help=(
+        "The records repo holding <version>.json and <version>.sig; required "
+        "for a git catalogue unless --branch is given, a fallback for a tree-only OCI artifact."
+    ),
 )
 @click.option(
     "--version",
-    help="The release version to pin; the highest in the records repo by default.",
+    help=(
+        "The release version to pin; for git the highest in the records repo "
+        "by default, for PyPI the uri's."
+    ),
 )
 @click.option(
     "--trust",
@@ -1011,7 +1266,9 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch):
             )
         if not is_valid_branch(branch):
             _fail(f"invalid branch name {branch!r}")
-    elif not records:
+        if _uri_channel(uri) != "git":
+            _fail("--branch applies to git catalogues only")
+    elif not records and _uri_channel(uri) == "git":
         _fail("--records is required unless --branch is given")
     path = Path(space_yaml)
     text, entries = _read_space(path)
@@ -1023,18 +1280,29 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch):
             f"catalogue {name!r} is already pinned in {path}; "
             f"use 'gb catalogue update' to move it"
         )
+    record = signer = None
+    digest = ""
     if branch is not None:
         entry = {"name": name, "uri": uri, "branch": branch}
-        record = signer = None
     else:
-        selected = _select_version(records, version)
-        record, signer = _fetch_release(records, selected, trusts)
+        channel = _uri_channel(uri)
+        if channel == "pypi":
+            uri = _pypi_uri(uri, version)
+        if channel in ("pypi", "oci"):
+            record, signer, digest = _bundle_release(uri, trusts, records)
+            if version is not None and record.version != version:
+                _fail(f"{uri} holds version {record.version}, not {version}")
+        else:
+            selected = _select_version(records, version)
+            record, signer = _fetch_release(records, selected, trusts)
         entry = {
             "name": name,
             "uri": uri,
             "version": record.version,
             "commit": record.commit,
         }
+        if digest:
+            entry["digest"] = digest
     dropped = ""
     if credential:
         entry["credential"] = credential
@@ -1084,11 +1352,21 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch):
 @click.option(
     "--records",
     metavar="GIT_URI",
-    help="The records repo holding <version>.json and <version>.sig (required).",
+    help=(
+        "The records repo holding <version>.json and <version>.sig; required "
+        "for a git catalogue, a fallback for a tree-only OCI artifact."
+    ),
 )
 @click.option(
     "--version",
-    help="The release version to move to; the highest in the records repo by default.",
+    help=(
+        "The release version to move to; for git the highest in the records "
+        "repo by default; required for PyPI."
+    ),
+)
+@click.option(
+    "--digest",
+    help="The sha256 manifest digest to move an OCI catalogue to.",
 )
 @click.option(
     "--trust",
@@ -1097,7 +1375,7 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch):
     metavar="NAME=PUBLIC_PEM",
     help="A trusted signer as NAME=PUBLIC_PEM; repeat for more than one.",
 )
-def update(space_yaml, name, records, version, trusts):
+def update(space_yaml, name, records, version, digest, trusts):
     """Move catalogue NAME's pin in SPACE_YAML to another release."""
     path = Path(space_yaml)
     text, entries = _read_space(path)
@@ -1118,23 +1396,55 @@ def update(space_yaml, name, records, version, trusts):
             f"--uri {old_entry.get('uri', '<uri>')} --records <records> "
             f"--version <version>' to move it to a release"
         )
-    if not records:
-        _fail("--records is required")
     old_version = str(old_entry.get("version") or "")
     old_commit = str(old_entry.get("commit") or "")
-    selected = _select_version(records, version)
-    record, signer = _fetch_release(records, selected, trusts)
-    if old_version == record.version and old_commit == record.commit:
+    old_uri = str(old_entry.get("uri") or "")
+    channel = _uri_channel(old_uri)
+    new_uri, new_digest = old_uri, ""
+    if digest is not None and channel != "oci":
+        _fail("--digest moves an OCI catalogue only")
+    if channel == "pypi":
+        if version is None:
+            _fail("--version is required to update a pypi catalogue")
+        new_uri = _pypi_uri(old_uri.partition("==")[0], version)
+    elif channel == "oci":
+        if digest is None or not _DIGEST_RE.fullmatch(digest):
+            _fail(
+                "--digest sha256:<64 lowercase hex> is required to update an oci catalogue"
+            )
+        new_uri = f"{old_uri.rpartition('@')[0]}@{digest}"
+    if channel in ("pypi", "oci"):
+        record, signer, new_digest = _bundle_release(new_uri, trusts, records)
+        if version is not None and record.version != version:
+            _fail(f"{new_uri} holds version {record.version}, not {version}")
+    else:
+        if not records:
+            _fail("--records is required for a git catalogue")
+        selected = _select_version(records, version)
+        record, signer = _fetch_release(records, selected, trusts)
+    if (
+        old_version == record.version
+        and old_commit == record.commit
+        and old_uri == new_uri
+    ):
         click.echo(
             f"nothing to do: {name} is already at {record.version} ({record.commit})"
         )
         return
     old_record = None
     if old_version and old_version != record.version:
-        old_record = _fetch_old_record(records, old_version)
+        if channel in ("pypi", "oci"):
+            old_record, _signer, _digest = _bundle_release(old_uri, (), records)
+        else:
+            old_record = _fetch_old_record(records, old_version)
     new_entry = dict(old_entry)
+    new_entry["uri"] = new_uri
     new_entry["version"] = record.version
     new_entry["commit"] = record.commit
+    if new_digest:
+        new_entry["digest"] = new_digest
+    elif channel == "oci":
+        new_entry.pop("digest", None)
     new_entries = list(entries)
     new_entries[index] = new_entry
     _validate_entries(new_entries, path)

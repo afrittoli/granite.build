@@ -56,7 +56,9 @@ class CatalogueHit:
             ``private``, the verification outcome (``verified``, ``failed``
             or ``off``) and the record source used, for a released catalogue
             the approval outcome (``approved``, ``missing``, ``failed`` or
-            ``not-required``), approver and approval source, plus
+            ``not-required``), approver and approval source, and the
+            ``channel`` (``git``, ``pypi`` or ``oci``) and pinned ``digest``
+            ("" for git), plus
             ``verification_errors`` when verification or the approval failed
             under ``warn``.  A development pin records an empty version and
             the commit it was served at; a branch pin adds ``branch``; a
@@ -85,6 +87,8 @@ class CatalogueHit:
             record["approval"] = self.catalogue.approval
             record["approver"] = self.catalogue.approver
             record["approval_source"] = self.catalogue.approval_source
+            record["channel"] = entry.scheme
+            record["digest"] = entry.pin_digest if entry.scheme != "git" else ""
         if entry.branch:
             record["branch"] = entry.branch
         if self.override:
@@ -154,7 +158,7 @@ class CataloguePool:
         # recipe pins by the release they open.
         self._opened: Dict[str, OpenCatalogue] = {}
         self._opened_overrides: Dict[CatalogueEntry, OpenCatalogue] = {}
-        self._opened_recipe: Dict[Tuple[str, str, str], OpenCatalogue] = {}
+        self._opened_recipe: Dict[CatalogueEntry, OpenCatalogue] = {}
         # The recipe steps a lookup served, and those whose release differs
         # from the space's and were already reported.
         self._recipe_used: Set[str] = set()
@@ -334,7 +338,7 @@ class CataloguePool:
             CatalogueError: If the space does not list the uri.
         """
         for entry in self.entries:
-            if entry.uri == pin.entry.uri:
+            if entry.identity_uri == pin.entry.identity_uri:
                 return entry
         space = self.resolver.space_name or "(unnamed)"
         raise CatalogueError(
@@ -361,20 +365,22 @@ class CataloguePool:
         if space_entry.is_file:
             # A live working tree has no releases: the recipe takes it as is.
             return self._open(space_entry), space_entry
-        entry = space_entry.model_copy(
-            update={
-                "version": pin.entry.version,
-                "commit": pin.entry.commit,
-                "branch": "",
-            }
-        )
+        update = {
+            "version": pin.entry.version,
+            "commit": pin.entry.commit,
+            "branch": "",
+        }
+        if space_entry.scheme in ("pypi", "oci"):
+            # The release is named by the uri (==version, @digest) and digest.
+            update.update(uri=pin.entry.uri, digest=pin.entry.digest)
+        entry = space_entry.model_copy(update=update)
         if entry == space_entry:
             return self._open(space_entry), space_entry
-        key = (entry.uri, entry.version, entry.commit)
-        cached = self._opened_recipe.get(key)
+        # Keyed on the whole entry: a PyPI pin's digest names the wheel.
+        cached = self._opened_recipe.get(entry)
         if cached is None:
             cached = self.resolver.open(entry)
-            self._opened_recipe[key] = cached
+            self._opened_recipe[entry] = cached
         return cached, space_entry
 
     def _missing_step(
