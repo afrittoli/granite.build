@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -129,7 +130,11 @@ class SpaceURI(URI):
         if uri_suffix.startswith(STEPS_PREFIX):
             # Pinned catalogues come first; only a step none of them has goes on
             # to the base_uris.
-            catalogue_step = SpaceURI._resolve_catalogue_step(uri_suffix, uristr)
+            # Check for qualified syntax: steps/<catalogue>:<step>[@<major>][/<rest>]
+            # The ':' only appears in the first segment after 'steps/'.
+            catalogue_step = SpaceURI._resolve_qualified_or_unqualified_catalogue_step(
+                uri_suffix, uristr
+            )
             if catalogue_step is not None:
                 return catalogue_step  # type: ignore[return-value]
             try:
@@ -165,6 +170,146 @@ class SpaceURI(URI):
             if after is None or SpaceURI._fallback_steps_ok(base_uri, after, pinned):
                 return resolved  # type: ignore[return-value]
         raise ValueError(f"Unresolvable space uri : {uristr}")
+
+    @staticmethod
+    def _resolve_qualified_or_unqualified_catalogue_step(
+        uri_suffix: str, uristr: str
+    ) -> Optional[URI]:
+        """Resolve ``steps/<catalogue>:<step>[@<major>][/<rest>]`` or ``steps/<step>[@<major>][/<rest>]``.
+
+        The qualified form has a ``:`` in the first segment after ``steps/``:
+        ``steps/acme-eval:eval/toy-accuracy@1``.  The unqualified form has no
+        ``:`` in the first segment: ``steps/eval/toy-accuracy@1``.
+
+        Qualified URIs search only the catalogue whose record names the given
+        namespace (or the default catalogue ``gb`` for unqualified names).
+        Unqualified URIs search all pinned catalogues in order, then fall back
+        to ``base_uris``.
+
+        Args:
+            uri_suffix: The scheme-stripped ``steps/...`` suffix.
+            uristr: The whole URI, for messages.
+
+        Returns:
+            The step's URI, or ``None`` when the space pins no catalogue or
+            none has a step of that name (the caller falls back to
+            ``base_uris`` for unqualified URIs; qualified URIs never fall back).
+
+        Raises:
+            ValueError: If the namespace is invalid, a qualified URI's
+            namespace has no matching catalogue or has aliases requiring a
+            mapping, the step has no implementation for the active env, or two
+            equally specific implementations admit it.
+        """
+        pool = getattr(SpaceURI._thread_local, "catalogues", None)
+        after = SpaceURI._steps_suffix(uri_suffix)
+        if pool is None or after is None:
+            return None
+
+        # Check if the first segment contains a ':' (qualified syntax)
+        first_segment = after.split("/")[0]
+        if ":" in first_segment:
+            # Qualified syntax: steps/<catalogue>:<step>[@<major>][/<rest>]
+            namespace, _, step_rest = first_segment.partition(":")
+            if not namespace:
+                raise ValueError(
+                    f"Invalid catalogue namespace in space uri : {uristr}"
+                )
+            # Validate namespace format: [a-z0-9][a-z0-9-]*
+            if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", namespace):
+                raise ValueError(
+                    f"Invalid catalogue namespace in space uri : {uristr}"
+                )
+            # Rebuild the 'after' for the step part
+            after = step_rest + ("/" + "/".join(after.split("/")[1:]) if "/" in after else "")
+            return SpaceURI._resolve_qualified_catalogue_step(
+                namespace, after, uristr, pool
+            )
+        else:
+            # Unqualified syntax: search all catalogues, then fall back to base_uris
+            return SpaceURI._resolve_catalogue_step(uri_suffix, uristr)
+
+    @staticmethod
+    def _resolve_qualified_catalogue_step(
+        namespace: str, after: str, uristr: str, pool
+    ) -> Optional[URI]:
+        """Resolve a qualified ``steps/<catalogue>:<step>[@<major>][/<rest>]``.
+
+        The namespace is already extracted and validated. This searches only
+        the catalogue whose record names the namespace (or the default
+        catalogue ``gb``).  A qualified URI never falls back to ``base_uris``.
+
+        Args:
+            namespace: The catalogue namespace (e.g. ``acme-eval``).
+            after: The step part of the URI (e.g. ``eval/toy-accuracy@1/foo``).
+            uristr: The whole URI, for messages.
+            pool: The CataloguePool to search.
+
+        Returns:
+            The step's URI.
+
+        Raises:
+            ValueError: If the namespace has no matching catalogue or has
+            aliases requiring a mapping, the step has no implementation for
+            the active env, or two equally specific implementations admit it.
+            CatalogueError from pool.lookup is wrapped in ValueError.
+        """
+        # Default catalogue "gb" resolves only in the space's own steps/,
+        # base_uris, and builtins - never in the pinned catalogues.
+        if namespace == "gb":
+            return None
+
+        for candidate, rest in SpaceURI._iter_name_rest_candidates(after):
+            head, _, last = candidate.rpartition("/")
+            if "@" in head or "@" in rest:
+                continue  # only a name's last segment may carry ``@<major>``
+            last, at, major_text = last.partition("@")
+            if at and not major_text.isdigit():
+                raise ValueError(f"Invalid step major in space uri : {uristr}")
+            name = f"{head}/{last}" if head else last
+            try:
+                hit = pool.lookup(name, int(major_text) if at else None, namespace)
+            except Exception as exc:
+                # Wrap CatalogueError in ValueError for consistency with
+                # _resolve_catalogue_step
+                raise ValueError(str(exc)) from exc
+            if hit is None:
+                # Qualified URI: step not found in the named catalogue is an error,
+                # never falls back to base_uris.
+                space_name = pool.resolver.space_name or "(unnamed)"
+                raise ValueError(
+                    f"Unresolvable space uri : step {name}"
+                    + (f"@{major_text}" if at else "")
+                    + f" not found in catalogue {namespace!r} of space {space_name!r}"
+                )
+            step_dir, template = SpaceURI._catalogue_implementation(hit, name)
+            uri = SpaceURI._step_uri_from_dir(step_dir, rest)
+            if uri is None:
+                raise ValueError(f"Unresolvable space uri : {uristr}")
+            SpaceURI._thread_local.catalogue_lineage = {
+                **getattr(SpaceURI._thread_local, "catalogue_lineage", {}),
+                uristr: hit.lineage(),
+            }
+            if template is not None:
+                SpaceURI._thread_local.catalogue_step_templates = {
+                    **getattr(SpaceURI._thread_local, "catalogue_step_templates", {}),
+                    uristr: template,
+                }
+            SpaceURI._thread_local.catalogue_step_dirs = {
+                **getattr(SpaceURI._thread_local, "catalogue_step_dirs", {}),
+                uristr: str(hit.step_dir),
+            }
+            SpaceURI._thread_local.catalogue_roots = {
+                **getattr(SpaceURI._thread_local, "catalogue_roots", {}),
+                uristr: str(hit.catalogue.root),
+            }
+            return uri
+        # No candidate matched the name pattern - this is also an error for
+        # qualified URIs.
+        space_name = pool.resolver.space_name or "(unnamed)"
+        raise ValueError(
+            f"Unresolvable space uri : no step name matched in catalogue {namespace!r} of space {space_name!r}"
+        )
 
     @staticmethod
     def _resolve_catalogue_step(uri_suffix: str, uristr: str) -> Optional[URI]:

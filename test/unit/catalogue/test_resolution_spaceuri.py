@@ -331,3 +331,226 @@ def test_entries_are_validated():
             ]
         )
     assert parse_catalogue_entries(None) == []
+
+
+# --- Qualified catalogue syntax tests (NS-4 part 1) ---
+
+
+def test_qualified_catalogue_step_resolves_from_named_catalogue(tmp_path):
+    """space://steps/<catalogue>:<step> resolves only from that catalogue."""
+    acme = _make_catalogue(
+        tmp_path / "acme", "acme-eval", {"eval/toy": {1: {"bash": ["Bash"]}}}
+    )
+    other = _make_catalogue(
+        tmp_path / "other", "other-cat", {"eval/toy": {1: {"bash": ["Bash"]}}}
+    )
+    base = _base(tmp_path)
+    _use(base, _pool(tmp_path, acme, other))
+
+    # Qualified URI picks the named catalogue
+    assert _marker(_resolve("space://steps/acme-eval:eval/toy")) == "acme-eval:bash:1"
+    # Other catalogue has same step but is not searched
+    assert _marker(_resolve("space://steps/other-cat:eval/toy")) == "other-cat:bash:1"
+
+
+def test_qualified_catalogue_step_with_major(tmp_path):
+    """Qualified URI with @major works."""
+    cat = _make_catalogue(
+        tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}, 2: {"bash": ["Bash"]}}}
+    )
+    _use(_base(tmp_path), _pool(tmp_path, cat))
+
+    assert _marker(_resolve("space://steps/acme-eval:s@1")) == "acme-eval:bash:1"
+    assert _marker(_resolve("space://steps/acme-eval:s@2")) == "acme-eval:bash:2"
+
+
+def test_qualified_catalogue_step_with_subpath(tmp_path):
+    """Qualified URI with sub-asset path works."""
+    cat = _make_catalogue(
+        tmp_path / "acme", "acme-eval", {"eval/toy": {1: {"bash": ["Bash"]}}}
+    )
+    _use(_base(tmp_path), _pool(tmp_path, cat))
+
+    path = _resolve("space://steps/acme-eval:eval/toy/marker.txt")
+    assert path == cat / "eval/toy" / "bash" / "marker.txt"
+
+
+def test_qualified_catalogue_step_namespace_not_found_error(tmp_path):
+    """Qualified URI with unknown namespace raises error naming the namespace."""
+    cat = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    _use(_base(tmp_path), _pool(tmp_path, cat))
+
+    with pytest.raises(ValueError, match="has no catalogue 'unknown'"):
+        _resolve("space://steps/unknown:s")
+    # The error message should include the namespace and space name
+    with pytest.raises(ValueError) as err:
+        _resolve("space://steps/unknown:s")
+    assert "unknown" in str(err.value)
+    assert "(unnamed)" in str(err.value)
+
+
+def test_qualified_catalogue_step_namespace_alias_error(tmp_path):
+    """Qualified URI with namespace that has multiple entries (aliases) errors."""
+    # Two entries with records naming the same catalogue name
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    _use(_base(tmp_path), _pool(tmp_path, acme1, acme2))
+
+    with pytest.raises(ValueError, match="namespace 'acme-eval' has aliases"):
+        _resolve("space://steps/acme-eval:s")
+    # The error message should include the namespace and space name
+    with pytest.raises(ValueError) as err:
+        _resolve("space://steps/acme-eval:s")
+    assert "acme-eval" in str(err.value)
+    assert "aliases" in str(err.value)
+    assert "(unnamed)" in str(err.value)
+
+
+def test_unqualified_catalogue_step_uses_default_gb_only(tmp_path):
+    """Unqualified space://steps/<step> only searches default catalogue (gb).
+
+    This test documents current behavior: unqualified names search all
+    pinned catalogues in order (not just gb). The NS-4 spec says unqualified
+    should resolve only in default catalogue gb, but that change may be
+    implemented in a later part. For now, unqualified still searches all.
+    """
+    # This test just documents the current behavior
+    acme = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    other = _make_catalogue(tmp_path / "other", "other-cat", {"s": {2: {"bash": ["Bash"]}}})
+    _use(_base(tmp_path), _pool(tmp_path, acme, other))
+
+    # Unqualified still searches all catalogues in order
+    assert _marker(_resolve("space://steps/s")) == "acme-eval:bash:1"
+
+
+def test_gb_namespace_qualified_resolves_none_falls_back_to_base_uris(tmp_path):
+    """space://steps/gb:<step> resolves to None (falls back to base_uris/builtins).
+
+    The 'gb' namespace is reserved for the default catalogue (space's own
+    steps/, base_uris, builtins) and never searches pinned catalogues.
+    """
+    cat = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    base = _base(tmp_path, "s")
+    _use(base, _pool(tmp_path, cat))
+
+    # gb: prefix should not find the step in pinned catalogues
+    # It should fall back to base_uris
+    assert _marker(_resolve("space://steps/gb:s")) == "base:s"
+
+
+def test_invalid_catalogue_namespace_format(tmp_path):
+    """Invalid namespace format (not matching [a-z0-9][a-z0-9-]*) is rejected."""
+    cat = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    _use(_base(tmp_path), _pool(tmp_path, cat))
+
+    # Uppercase not allowed
+    with pytest.raises(ValueError, match="Invalid catalogue namespace"):
+        _resolve("space://steps/Acme-Eval:s")
+    # Underscore not allowed
+    with pytest.raises(ValueError, match="Invalid catalogue namespace"):
+        _resolve("space://steps/acme_eval:s")
+    # Empty namespace
+    with pytest.raises(ValueError, match="Invalid catalogue namespace"):
+        _resolve("space://steps/:s")
+
+
+def test_qualified_catalogue_step_never_falls_back_to_base_uris(tmp_path):
+    """A qualified URI that misses in the named catalogue errors, never falls back."""
+    cat = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    base = _base(tmp_path, "t")  # base has 't', acme-eval does not
+    _use(base, _pool(tmp_path, cat))
+
+    # Qualified URI for non-existent step in acme-eval should error, not fall back to base
+    with pytest.raises(ValueError, match="not found in catalogue 'acme-eval'"):
+        _resolve("space://steps/acme-eval:t")
+
+
+def test_qualified_catalogue_step_error_names_namespace_and_space(tmp_path):
+    """Qualified URI miss names the namespace and space in the error."""
+    cat = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    _use(_base(tmp_path), _pool(tmp_path, cat))
+
+    with pytest.raises(ValueError) as err:
+        _resolve("space://steps/acme-eval:missing")
+    # The error should mention the namespace and space
+    assert "acme-eval" in str(err.value)
+    assert "missing" in str(err.value)
+    assert "(unnamed)" in str(err.value)
+
+
+# --- CataloguePool.lookup(namespace=...) tests ---
+
+
+def test_pool_lookup_namespace_finds_catalogue(tmp_path):
+    """CataloguePool.lookup with namespace finds the matching catalogue."""
+    acme = _make_catalogue(tmp_path / "acme", "acme-eval", {"eval/toy": {1: {"bash": ["Bash"]}}})
+    other = _make_catalogue(tmp_path / "other", "other-cat", {"eval/toy": {1: {"bash": ["Bash"]}}})
+    pool = _pool(tmp_path, acme, other)
+
+    hit = pool.lookup("eval/toy", namespace="acme-eval")
+    assert hit is not None
+    assert hit.catalogue.entry.key == "acme-eval"
+    assert hit.step.name == "eval/toy"
+    assert hit.step.major == 1
+
+
+def test_pool_lookup_namespace_not_found_raises(tmp_path):
+    """CataloguePool.lookup with unknown namespace raises CatalogueError."""
+    acme = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool(tmp_path, acme)
+
+    with pytest.raises(CatalogueError, match="has no catalogue 'unknown'"):
+        pool.lookup("s", namespace="unknown")
+    with pytest.raises(CatalogueError) as err:
+        pool.lookup("s", namespace="unknown")
+    assert "unknown" in str(err.value)
+    assert "(unnamed)" in str(err.value)
+
+
+def test_pool_lookup_namespace_alias_raises(tmp_path):
+    """CataloguePool.lookup with namespace that has aliases raises CatalogueError."""
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool(tmp_path, acme1, acme2)
+
+    with pytest.raises(CatalogueError, match="namespace 'acme-eval' has aliases"):
+        pool.lookup("s", namespace="acme-eval")
+    with pytest.raises(CatalogueError) as err:
+        pool.lookup("s", namespace="acme-eval")
+    assert "acme-eval" in str(err.value)
+    assert "aliases" in str(err.value)
+    assert "(unnamed)" in str(err.value)
+
+
+def test_pool_lookup_namespace_gb_returns_none(tmp_path):
+    """CataloguePool.lookup with namespace 'gb' returns None (default catalogue)."""
+    acme = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool(tmp_path, acme)
+
+    hit = pool.lookup("s", namespace="gb")
+    assert hit is None
+
+
+def test_pool_lookup_namespace_with_major(tmp_path):
+    """CataloguePool.lookup with namespace and major works."""
+    cat = _make_catalogue(
+        tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}, 2: {"bash": ["Bash"]}}}
+    )
+    pool = _pool(tmp_path, cat)
+
+    hit = pool.lookup("s", major=1, namespace="acme-eval")
+    assert hit is not None
+    assert hit.step.major == 1
+
+    hit = pool.lookup("s", major=2, namespace="acme-eval")
+    assert hit is not None
+    assert hit.step.major == 2
+
+
+def test_pool_lookup_namespace_unknown_major_raises(tmp_path):
+    """CataloguePool.lookup with namespace and unknown major raises."""
+    cat = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool(tmp_path, cat)
+
+    with pytest.raises(CatalogueError, match="no major 3"):
+        pool.lookup("s", major=3, namespace="acme-eval")

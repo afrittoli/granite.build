@@ -714,7 +714,9 @@ class CataloguePool:
             )
         return CatalogueHit(opened, step, override=True)
 
-    def lookup(self, name: str, major: Optional[int] = None) -> Optional[CatalogueHit]:
+    def lookup(
+        self, name: str, major: Optional[int] = None, namespace: Optional[str] = None
+    ) -> Optional[CatalogueHit]:
         """Find step ``name`` (at ``major``, else its highest) in the pinned catalogues.
 
         A step the build's recipe pins comes from the release the recipe
@@ -724,16 +726,77 @@ class CataloguePool:
             name: The step name, e.g. ``eval/toy-accuracy``.
             major: The major requested, or None for the highest (for a step
                 the recipe pins, the pinned major).
+            namespace: Optional catalogue namespace to restrict the search
+                to. When given, only entries whose record's ``catalogue``
+                field equals ``namespace`` are searched. When ``namespace``
+                is ``gb``, only the default catalogue (space's own ``steps/``,
+                ``base_uris``, builtins) is searched, which never reaches
+                the space's pinned catalogues.  When None (the default), all
+                space-pinned catalogues are searched in order.
 
         Returns:
-            The step in the first catalogue that has it, or None when no
-            catalogue has a step of that name.
+            The step in the first matching catalogue that has it, or None when
+            no matching catalogue has a step of that name.
 
         Raises:
-            CatalogueError: If a catalogue cannot be opened, some catalogue
-                has the step but not at the requested major, or the recipe
-                pins the step at another major or to a release that lacks it.
+            CatalogueError: If a catalogue cannot be opened, some matching
+                catalogue has the step but not at the requested major, or the
+                recipe pins the step at another major or to a release that
+                lacks it.  When ``namespace`` is given and no entry's record
+                names that namespace, a ``CatalogueError`` is raised naming
+                the namespace.  When more than one entry's record names the
+                namespace, a ``CatalogueError`` is raised saying a mapping is
+                required.
         """
+        # Handle the default catalogue namespace "gb" - it never searches
+        # the space's pinned catalogues, only the space's own steps/,
+        # base_uris, and builtins (handled by the caller falling back).
+        if namespace == "gb":
+            return None
+
+        # When a namespace is given, find candidates whose record names it.
+        if namespace is not None:
+            candidates: List[CatalogueEntry] = []
+            for entry in self.entries:
+                record = self._record(entry)
+                if record is not None and record.catalogue == namespace:
+                    candidates.append(entry)
+            if not candidates:
+                raise CatalogueError(
+                    namespace,
+                    f"space {self.resolver.space_name or '(unnamed)'} has no catalogue {namespace!r}",
+                    "",
+                    "",
+                )
+            if len(candidates) > 1:
+                # Multiple entries have records naming the same namespace -
+                # a mapping is required to disambiguate.
+                names = ", ".join(e.key or e.uri for e in candidates)
+                raise CatalogueError(
+                    namespace,
+                    f"namespace {namespace!r} has aliases in space {self.resolver.space_name or '(unnamed)'} "
+                    f"({names}); give --catalogue {namespace}=<name or source> or save a default with gb catalogue map",
+                    "",
+                    "",
+                )
+            # Exactly one candidate - search only that entry.
+            entry = candidates[0]
+            opened = self._open(entry)
+            step = opened.find_step(name, major)
+            if step is not None:
+                return CatalogueHit(opened, step)
+            majors = opened.majors(name)
+            if majors:
+                raise CatalogueError(
+                    entry.key or entry.uri,
+                    f"step {name} has no major {major}; available: "
+                    + ", ".join(f"{entry.key or entry.uri}: {m}" for m in majors),
+                    entry.version,
+                    entry.commit,
+                )
+            return None
+
+        # No namespace given - search all entries in order (original behavior).
         override = self.overrides.get(name)
         if override is not None:
             return self._lookup_override(override, name, major)
