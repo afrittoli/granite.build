@@ -6,14 +6,14 @@
 
 The CLI writes the mappings into the build archive as
 :data:`~gbcommon.catalogue.mappings.CATALOGUE_MAPPINGS_FILE`.  When a build is
-created from its directory, :func:`install_catalogue_mappings` reads that file
+created from its directory, :func:`install_build_mappings` reads that file
 and sets the mappings on the catalogue pool step resolution uses.  Unlike step
 overrides, mappings are accepted by any server: they only choose among the
 space's verified catalogues, never add one.
 
 The first run of a build records, in :data:`RESOLVED_MAPPINGS_FILE` inside the
 stored build archive, the namespace each mapped reference resolved to
-(:func:`record_resolved_mappings`); a restart reads the build's mappings file
+(:func:`write_resolved_mappings`); a restart reads the build's mappings file
 again and resolves the same way.
 """
 
@@ -192,7 +192,7 @@ def record_resolved_mappings(pool: CataloguePool) -> Dict[str, Dict[str, str]]:
     return pool.resolved_mappings()
 
 
-def install_catalogue_mappings(build_dir: Path) -> Dict[str, str]:
+def install_build_mappings(build_dir: Path) -> Dict[str, str]:
     """Read the build's namespace mappings and set them on the pool in force.
 
     The mappings are added to the catalogue pool of the space in force on
@@ -226,7 +226,7 @@ def install_catalogue_mappings(build_dir: Path) -> Dict[str, str]:
     return mappings
 
 
-def record_resolved_mappings(build_dir: Path) -> bool:
+def write_resolved_mappings(build_dir: Path) -> bool:
     """Write the namespaces the thread's pool resolved, once per build.
 
     Called after the build was created, when its steps have resolved.  Does

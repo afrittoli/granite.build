@@ -236,7 +236,7 @@ def test_disambiguate_by_commit_on_picks_recipe_commit(tmp_path):
         entry=CatalogueEntry(name="acme1", uri=f"file://{acme1}", version="1.0.0", commit=commit_a),
         steps=[("s", 1)],
     )
-    recipe = Recipe(name="test-recipe", pins=[recipe_pin])
+    recipe = Recipe(name="test-recipe", pins=[recipe_pin], description="")
     pool = pool.with_recipe(recipe)
 
     run_mappings = {}
@@ -331,7 +331,7 @@ def test_record_resolved_mappings_commit_origin(tmp_path):
         entry=CatalogueEntry(name="acme1", uri=f"file://{acme1}", version="1.0.0", commit=commit_a),
         steps=[("s", 1)],
     )
-    recipe = Recipe(name="test-recipe", pins=[recipe_pin])
+    recipe = Recipe(name="test-recipe", pins=[recipe_pin], description="")
     pool = pool.with_recipe(recipe)
 
     run_mappings = {}
@@ -425,9 +425,10 @@ def test_same_source_different_repo_path():
 
 def test_same_source_local_paths_case_sensitive(tmp_path):
     """same_source compares local paths case-sensitively."""
-    # Create two directories with different case
+    # Create two distinct directories (names differing only by case collide
+    # on case-insensitive filesystems)
     path1 = tmp_path / "Repo"
-    path2 = tmp_path / "repo"
+    path2 = tmp_path / "repo-other"
     path1.mkdir()
     path2.mkdir()
     uri1 = canonical_source(f"file://{path1}")

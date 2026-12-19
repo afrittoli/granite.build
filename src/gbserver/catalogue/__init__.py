@@ -18,8 +18,10 @@ from gbserver.catalogue.config import CatalogueEntry, parse_catalogue_entries
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.mappings import (
     RESOLVED_MAPPINGS_FILE,
+    install_build_mappings,
     install_catalogue_mappings,
     record_resolved_mappings,
+    write_resolved_mappings,
 )
 from gbserver.catalogue.overrides import (
     RESOLVED_COMMITS_FILE,
@@ -59,10 +61,12 @@ __all__ = [
     "install_recipe",
     "parse_recipe",
     "read_recipe",
+    "install_build_mappings",
     "install_catalogue_mappings",
     "install_recorded_commits",
     "record_resolved_commits",
     "record_resolved_mappings",
+    "write_resolved_mappings",
     "CatalogueEntry",
     "CatalogueError",
     "CatalogueHit",
