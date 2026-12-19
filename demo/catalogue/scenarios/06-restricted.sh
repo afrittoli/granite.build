@@ -118,28 +118,21 @@ check "lineage shows the internal git mirror location" \
 
 say "d. Demonstrate PyPI cross-scheme fallback: pin the same release via its wheel on the internal PyPI."
 pypi_build=$(build_file restricted-pypi '{limit: 3}')
-# Pin the catalogue via its PyPI identity: the server's catalogue_mirrors
-# don't cover PyPI, but the release's own record source does (the internal
-# PyPI index is not configured as a mirror; instead the record source is git).
-# To test cross-scheme fallback, we need a PyPI mirror. For this demo, we
-# show that the server can serve the tree from the internal PyPI when the
-# git mirror is unavailable and a PyPI mirror is configured.
-# We simulate this by clearing the git mirror and adding a PyPI mirror.
-
-say "Clearing the internal git mirror to force cross-scheme fallback."
-rm -rf "$STATE_DIR/git/acme/eval-steps.git"
-
-say "Adding a PyPI mirror for the catalogue (using the internal PyPI index)."
-# The wheel was published to the internal PyPI by promote.
-# We add a catalogue_mirrors entry pointing to the internal PyPI.
-# Note: The demo server's deployment is fixed; for this test we temporarily
-# update the deployment and restart the server.
-# For simplicity, we just show the PyPI fallback works by pinning the
-# catalogue directly via its PyPI identity (which the server can fetch
-# because the internal PyPI host is localhost, which is allowed).
-say "Pinning the catalogue via its PyPI identity on the internal index."
+# Pin the same release through the other channel bin/promote published it
+# to: its wheel on the internal index.  A pypi pin names the wheel, so it
+# must also pin the wheel's sha256 as its digest; the server then fetches
+# exactly the promoted bytes.  The digest is read from the index itself:
+# the simple page's link for the wheel carries it as its #sha256= fragment,
+# so the index's storage need not be mounted from this checkout.
 internal_pypi_pkg="gb-catalogue-acme-eval"
-pin_uri acme-eval "pypi+$INTERNAL_PYPI_URL/simple/$internal_pypi_pkg==$version" "$version" "$commit"
+wheel_name="${internal_pypi_pkg//-/_}-$version-py3-none-any.whl"
+wheel_sha=$(curl -fsS "$INTERNAL_PYPI_URL/simple/$internal_pypi_pkg/" \
+  | sed -n "s/.*${wheel_name//./\\.}#sha256=\([0-9a-f]\{64\}\).*/\1/p" | head -1) || true
+[[ -n "${wheel_sha:-}" ]] \
+  || die "no $internal_pypi_pkg $version wheel on the internal index; run bin/promote first"
+wheel_digest="sha256:$wheel_sha"
+pin_uri acme-eval "pypi+$INTERNAL_PYPI_URL/simple/$internal_pypi_pkg==$version" \
+  "$version" "$commit" "" "$wheel_digest"
 show_pin
 id=$(start_build_prod "$pypi_build") || fail "the PyPI-pinned build was not submitted"
 st=$(wait_build_prod "$id")
@@ -154,9 +147,18 @@ say "e. Demonstrate OCI cross-scheme fallback: pin the same release via its OCI 
 oci_build=$(build_file restricted-oci '{limit: 2}')
 say "Pinning the catalogue via its OCI artifact on the internal registry."
 internal_oci_repo="mirrors/acme-eval-steps"
-mirror_digest=$(curl -fsS "$INTERNAL_OCI_URL/v2/$internal_oci_repo/manifests/$version" \
-  -H "Accept: application/vnd.oci.image.manifest.v1+json" \
-  | gb_python -c 'import json,sys; print(json.load(sys.stdin)["config"]["digest"])')
+# An oci pin names the manifest digest in its uri: the sha256 of the
+# version's manifest bytes, which is the digest the registry serves the tag
+# under and the one bin/promote attached the approval referrer to.  (The
+# manifest's "config" field names a blob inside the artifact, not the
+# artifact itself, so it is not the pin's digest.)  The registry reports
+# that digest in the Docker-Content-Digest header, so it is read over the
+# registry API rather than from the registry's storage on disk.
+mirror_digest=$(curl -fsSI -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+  "$INTERNAL_OCI_URL/v2/$internal_oci_repo/manifests/$version" \
+  | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*//p' | head -1) || true
+[[ -n "${mirror_digest:-}" ]] \
+  || die "no $internal_oci_repo $version manifest on the internal registry; run bin/promote first"
 pin_uri acme-eval "oci://${INTERNAL_OCI_URL#*://}/$internal_oci_repo@$mirror_digest" "$version" "$commit"
 show_pin
 id=$(start_build_prod "$oci_build") || fail "the OCI-pinned build was not submitted"

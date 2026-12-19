@@ -148,9 +148,12 @@ pin() {
   pin_uri "$name" "$(catalogue_uri "$org" "$repo")" "$version" "$commit" "$credential"
 }
 
-# pin_uri NAME URI VERSION COMMIT [CREDENTIAL] -- as pin, with an explicit URI.
-# PIN_SPACE names the space.yaml to rewrite; it defaults to the development
-# server's space, so a scenario that pins into another profile sets it.
+# pin_uri NAME URI VERSION COMMIT [CREDENTIAL] [DIGEST] -- as pin, with an
+# explicit URI.  DIGEST is written as the pin's digest field: a PyPI pin
+# names the wheel's sha256 there (required), an OCI pin's uri already names
+# the manifest digest (so DIGEST is rarely given for OCI).  PIN_SPACE names
+# the space.yaml to rewrite; it defaults to the development server's space,
+# so a scenario that pins into another profile sets it.
 pin_uri() {
   local space="${PIN_SPACE:-$(bash "$DEMO_BIN/demo-server" space-dir)/space.yaml}"
   gb_python - "$space" "$@" <<'PY'
@@ -158,10 +161,13 @@ import sys
 import yaml
 path, name, uri, version, commit = sys.argv[1:6]
 credential = sys.argv[6] if len(sys.argv) > 6 else ""
+digest = sys.argv[7] if len(sys.argv) > 7 else ""
 space = yaml.safe_load(open(path))
 entry = {"name": name, "uri": uri, "version": version, "commit": commit}
 if credential:
     entry["credential"] = credential
+if digest:
+    entry["digest"] = digest
 space["catalogues"] = [entry]
 open(path, "w").write(yaml.safe_dump(space, sort_keys=False))
 PY
