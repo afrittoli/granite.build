@@ -401,29 +401,45 @@ def _catalogues_block(entries: list[dict]) -> str:
     return "catalogues:\n" + yaml.safe_dump(entries, sort_keys=False)
 
 
-def _replace_catalogues(text: str, entries: list[dict]) -> str:
-    """Replace the top-level ``catalogues:`` block, leaving every other line.
+def _mappings_block(mappings: dict) -> str:
+    """Render the ``catalogue_mappings:`` block for ``mappings``.
 
-    The block runs from the ``catalogues:`` key to the next top-level key or
-    end of file.  When there is no such key, the block is appended.
+    An empty mapping renders as no block at all: the key is removed rather
+    than left holding ``{}``.
+    """
+    import yaml
+
+    if not mappings:
+        return ""
+    return "catalogue_mappings:\n" + yaml.safe_dump(mappings, sort_keys=True)
+
+
+def _replace_top_level(text: str, key: str, block: str) -> str:
+    """Replace the top-level ``key:`` block, leaving every other line.
+
+    The block runs from the ``key:`` line to the next top-level key or end of
+    file.  When there is no such key, ``block`` is appended (nothing changes
+    when ``block`` is empty).  An empty ``block`` removes an existing block.
 
     Args:
         text: The whole space.yaml.
-        entries: The new ``catalogues:`` list.
+        key: The top-level key whose block is replaced.
+        block: The rendered replacement block ("" removes the key).
 
     Returns:
         The edited text.
     """
-    block = _catalogues_block(entries)
     lines = text.splitlines(keepends=True)
-    if sum(1 for line in lines if _top_level_key(line) == "catalogues") > 1:
-        _fail("space.yaml has more than one top-level catalogues: key; keep one")
+    if sum(1 for line in lines if _top_level_key(line) == key) > 1:
+        _fail(f"space.yaml has more than one top-level {key}: key; keep one")
     start = None
     for index, line in enumerate(lines):
-        if _top_level_key(line) == "catalogues":
+        if _top_level_key(line) == key:
             start = index
             break
     if start is None:
+        if not block:
+            return text
         if text and not text.endswith(("\n", "\r")):
             text += "\n"
         return text + block
@@ -438,6 +454,11 @@ def _replace_catalogues(text: str, entries: list[dict]) -> str:
     ):
         end -= 1
     return "".join(lines[:start]) + block + "".join(lines[end:])
+
+
+def _replace_catalogues(text: str, entries: list[dict]) -> str:
+    """Replace the top-level ``catalogues:`` block, leaving every other line."""
+    return _replace_top_level(text, "catalogues", _catalogues_block(entries))
 
 
 def _validate_entries(entries: list[dict], path: Path) -> None:
@@ -457,8 +478,8 @@ def _validate_entries(entries: list[dict], path: Path) -> None:
         _fail(f"{path}: {exc}")
 
 
-def _checked_space_text(path: Path, old: str, new: str, entries: list[dict]) -> str:
-    """Return ``new`` if it loads back as ``old`` with only ``catalogues`` changed.
+def _checked_space_text(path: Path, old: str, new: str, key: str, value) -> str:
+    """Return ``new`` if it loads back as ``old`` with only ``key`` changed.
 
     Exits with a one-line error, writing nothing, when the edit would leave a
     file that does not parse, is not a mapping, or changes any other key.
@@ -472,10 +493,10 @@ def _checked_space_text(path: Path, old: str, new: str, entries: list[dict]) -> 
         _fail(f"{path}: the edit would not leave valid YAML ({exc}); nothing written")
     if not isinstance(before, dict) or not isinstance(after, dict):
         _fail(f"{path}: expected a YAML mapping; nothing written")
-    before = {k: v for k, v in before.items() if k != "catalogues"}
-    rest = {k: v for k, v in after.items() if k != "catalogues"}
-    if rest != before or (after.get("catalogues") or []) != entries:
-        _fail(f"{path}: the edit would change more than catalogues:; nothing written")
+    if {k: v for k, v in before.items() if k != key} != {
+        k: v for k, v in after.items() if k != key
+    } or (after.get(key) or None) != (value or None):
+        _fail(f"{path}: the edit would change more than {key}:; nothing written")
     return new
 
 

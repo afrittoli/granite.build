@@ -180,9 +180,10 @@ class CataloguePool:
             recipe: The build's recipe, consulted after ``overrides`` for the
                 steps it pins.  Use :meth:`with_recipe`, which checks that the
                 space lists every uri the recipe pins.
-            mappings: The namespace mappings in force, ``{namespace: key or
-                source uri}``: the build's ``--catalogue`` flags over the
-                space's ``catalogue_mappings:``.
+            mappings: The space's default namespace mappings
+                (``catalogue_mappings:``), ``{namespace: key or source uri}``;
+                a build's ``--catalogue`` flags layer over them
+                (:meth:`with_mappings`).
             by_commit: Whether ``--disambiguate-by-commit`` was given: a
                 recipe-pinned step may then pick the candidate whose record
                 phase matches the recipe's commit.
@@ -191,6 +192,10 @@ class CataloguePool:
         self.resolver = resolver
         self.overrides: Dict[str, CatalogueEntry] = dict(overrides or {})
         self.recipe = recipe
+        # The space's own ``catalogue_mappings:`` (never removed by a build's
+        # ``--catalogue`` flags, which layer over them) and the mappings in
+        # force, run flags over the space's defaults.
+        self.space_mappings: Dict[str, str] = dict(mappings or {})
         self.mappings: Dict[str, str] = dict(mappings or {})
         self.by_commit = bool(by_commit)
         # Space pins by their key (``name``, else ``catalogue``, else the
@@ -219,7 +224,9 @@ class CataloguePool:
     ) -> "CataloguePool":
         """A pool over the same pins and resolver that shares the opened catalogues.
 
-        ``mappings`` and ``by_commit`` default to this pool's.
+        ``mappings`` and ``by_commit`` default to this pool's.  The derived
+        pool keeps this pool's space defaults (``space_mappings``); a
+        ``mappings`` given here is the effective mapping in force.
         """
         pool = CataloguePool(
             self.entries,
@@ -229,6 +236,7 @@ class CataloguePool:
             self.mappings if mappings is None else mappings,
             self.by_commit if by_commit is None else by_commit,
         )
+        pool.space_mappings = self.space_mappings
         pool._opened = self._opened
         pool._derived_keys = self._derived_keys
         pool._opened_overrides = self._opened_overrides
@@ -275,18 +283,24 @@ class CataloguePool:
         """A pool over the same pins and resolver that resolves namespaces
         per ``mappings``, with ``--disambiguate-by-commit`` when given.
 
+        The mappings layer over the space's own ``catalogue_mappings:``
+        (a run flag for a namespace wins over the space's default for it).
         The new pool shares this pool's opened catalogues, so a pin opened by
         either is not opened again.
         """
         return self._derive(
             self.overrides,
             self.recipe,
-            mappings=dict(mappings or {}),
+            mappings={**self.space_mappings, **(mappings or {})},
             by_commit=by_commit,
         )
 
     def without_mappings(self) -> "CataloguePool":
-        """A pool over the same pins and resolver, without namespace mappings."""
+        """A pool over the same pins and resolver, without run mappings.
+
+        The space's own ``catalogue_mappings:`` stay in force: only the
+        mappings a build's ``--catalogue`` flags added are removed.
+        """
         if not self.mappings and not self.by_commit:
             return self
         return self._derive(
@@ -362,7 +376,7 @@ class CataloguePool:
 
         catalogues = recorded.get("catalogues") or {}
         overrides = recorded.get("overrides") or {}
-        return CataloguePool(
+        pool = CataloguePool(
             [at_commit(e, catalogues, _recorded_key(e)) for e in self.entries],
             self.resolver,
             {step: at_commit(e, overrides, step) for step, e in self.overrides.items()},
@@ -370,6 +384,8 @@ class CataloguePool:
             self.mappings,
             self.by_commit,
         )
+        pool.space_mappings = self.space_mappings
+        return pool
 
     def validate(self) -> None:
         """Open every pinned catalogue now, including the recipe's releases.
