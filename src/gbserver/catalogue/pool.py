@@ -517,6 +517,27 @@ class CataloguePool:
         self._opened[key] = opened
         return opened
 
+    def _namespace_of(self, entry: CatalogueEntry) -> str:
+        """The namespace a qualified ``space://steps/<namespace>:`` uses.
+
+        The release record's ``catalogue`` name, or, for a live ``file://``
+        working tree or a development pin (no release record), the ``name``
+        of its ``catalogue.yaml``.
+
+        Args:
+            entry: A space pin.
+
+        Returns:
+            The catalogue name, or ``""`` when the tree names none.
+        """
+        record = self._record(entry)
+        if record.record is not None:
+            return record.record.catalogue
+        root = record.root
+        if root is None:
+            root = self._open(entry).root
+        return _tree_catalogue_name(root)
+
     def _derived_key(self, entry: CatalogueEntry, opened: OpenCatalogue) -> str:
         """The key a keyless entry takes from its release record.
 
@@ -714,6 +735,67 @@ class CataloguePool:
             )
         return CatalogueHit(opened, step, override=True)
 
+    def lookup_unqualified(
+        self, name: str, major: Optional[int] = None
+    ) -> Optional[CatalogueHit]:
+        """Find step ``name`` in the build's overlays, never the space's pins.
+
+        An unqualified ``space://steps/<name>`` resolves from the default
+        catalogue (the space's own ``steps/``, ``base_uris`` and builtins),
+        never from the space's pinned catalogues.  A ``--with-step`` override
+        or a recipe pin is a per-build directive rather than a pinned
+        catalogue, so it still applies to the unqualified name.
+
+        Args:
+            name: The step name, e.g. ``eval/toy-accuracy``.
+            major: The major requested, or None for the highest (for a step
+                the recipe pins, the pinned major).
+
+        Returns:
+            The override's or recipe's hit, or None when neither names the
+            step (the caller resolves the default catalogue).
+
+        Raises:
+            CatalogueError: If the override or recipe cannot serve the step.
+        """
+        override = self.overrides.get(name)
+        if override is not None:
+            return self._lookup_override(override, name, major)
+        if self.recipe is not None:
+            found = self.recipe.step_pin(name)
+            if found is not None:
+                pin, pinned = found
+                return self._lookup_recipe(self.recipe, pin, pinned, name, major)
+        return None
+
+    def catalogue_step_namespaces(
+        self, name: str, major: Optional[int] = None
+    ) -> List[Tuple[str, int]]:
+        """The pinned catalogues that have ``name``, as ``(namespace, major)``.
+
+        ``namespace`` is the name a qualified
+        ``space://steps/<namespace>:<step>`` uses (:meth:`_namespace_of`).
+        When ``major`` is given, only catalogues that have that major are
+        listed; otherwise each catalogue is listed with its highest major.
+        Entries are in the space's pin order.
+
+        Args:
+            name: The step name, e.g. ``eval/toy-accuracy``.
+            major: The requested major, or None for each catalogue's highest.
+
+        Returns:
+            ``(namespace, major)`` for every pinned catalogue that has the
+            step, in pin order.  Empty when none has it.
+        """
+        found: List[Tuple[str, int]] = []
+        for entry in self.entries:
+            opened = self._open(entry)
+            step = opened.find_step(name, major)
+            if step is None:
+                continue
+            found.append((self._namespace_of(entry), step.major))
+        return found
+
     def lookup(
         self, name: str, major: Optional[int] = None, namespace: Optional[str] = None
     ) -> Optional[CatalogueHit]:
@@ -758,18 +840,7 @@ class CataloguePool:
         if namespace is not None:
             candidates: List[CatalogueEntry] = []
             for entry in self.entries:
-                record = self._record(entry)
-                if record.record is not None:
-                    catalogue = record.record.catalogue
-                else:
-                    # No release record (a development pin, a live file://
-                    # tree): the tree's catalogue.yaml names it, the way
-                    # _derived_key names a keyless entry.
-                    root = record.root
-                    if root is None:
-                        root = self._open(entry).root
-                    catalogue = _tree_catalogue_name(root)
-                if catalogue == namespace:
+                if self._namespace_of(entry) == namespace:
                     candidates.append(entry)
             if not candidates:
                 raise CatalogueError(

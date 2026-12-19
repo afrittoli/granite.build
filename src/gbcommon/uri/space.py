@@ -127,6 +127,7 @@ class SpaceURI(URI):
         # beats shared ones, and among shared ones the fewest classes wins; a tie
         # raises ``Ambiguous space uri``.  See _resolve_step_by_base_order.
         pinned: Optional[str] = None
+        unqualified_steps = False
         if uri_suffix.startswith(STEPS_PREFIX):
             # ``steps/gb:<step>`` names the reserved default catalogue: it must
             # resolve exactly as the unqualified ``steps/<step>`` does from the
@@ -140,11 +141,15 @@ class SpaceURI(URI):
                 if step_suffix and not step_suffix.startswith("/"):
                     uri_suffix = STEPS_PREFIX + step_suffix
                     default_only = True
-            # Pinned catalogues come first; only a step none of them has goes on
-            # to the base_uris.  A ``gb:`` qualified step skips them entirely.
-            # Check for qualified syntax: steps/<catalogue>:<step>[@<major>][/<rest>]
-            # The ':' only appears in the first segment after 'steps/'.
+            # A ``steps/<catalogue>:<step>`` reference searches only the named
+            # catalogue.  An unqualified ``steps/<step>`` resolves from the
+            # default catalogue only (the space's own steps/, base_uris and
+            # builtins): the pinned catalogues are consulted for a build's
+            # overrides and recipe, never for the space's pins.
             if not default_only:
+                after = SpaceURI._steps_suffix(uri_suffix)
+                first_segment = after.split("/")[0] if after else ""
+                unqualified_steps = ":" not in first_segment
                 catalogue_step = (
                     SpaceURI._resolve_qualified_or_unqualified_catalogue_step(
                         uri_suffix, uristr
@@ -184,31 +189,35 @@ class SpaceURI(URI):
                 continue
             if after is None or SpaceURI._fallback_steps_ok(base_uri, after, pinned):
                 return resolved  # type: ignore[return-value]
+        if unqualified_steps:
+            hint = SpaceURI._unqualified_catalogue_hint(uri_suffix, uristr)
+            if hint is not None:
+                raise ValueError(hint)
         raise ValueError(f"Unresolvable space uri : {uristr}")
 
     @staticmethod
     def _resolve_qualified_or_unqualified_catalogue_step(
         uri_suffix: str, uristr: str
     ) -> Optional[URI]:
-        """Resolve ``steps/<catalogue>:<step>[@<major>][/<rest>]`` or ``steps/<step>[@<major>][/<rest>]``.
+        """Resolve the catalogue part of a ``steps/`` URI, if any.
 
-        The qualified form has a ``:`` in the first segment after ``steps/``:
-        ``steps/acme-eval:eval/toy-accuracy@1``.  The unqualified form has no
-        ``:`` in the first segment: ``steps/eval/toy-accuracy@1``.
-
-        Qualified URIs search only the catalogue whose record names the given
-        namespace (or the default catalogue ``gb`` for unqualified names).
-        Unqualified URIs search all pinned catalogues in order, then fall back
-        to ``base_uris``.
+        A qualified ``steps/<catalogue>:<step>[@<major>][/<rest>]`` searches
+        only the catalogue whose record names the namespace (or the default
+        catalogue ``gb``).  An unqualified ``steps/<step>[@<major>][/<rest>]``
+        never searches the space's pinned catalogues: only a build's
+        ``--with-step`` override or recipe pin applies, and the caller then
+        resolves the default catalogue (the space's own ``steps/``,
+        ``base_uris`` and builtins).
 
         Args:
             uri_suffix: The scheme-stripped ``steps/...`` suffix.
             uristr: The whole URI, for messages.
 
         Returns:
-            The step's URI, or ``None`` when the space pins no catalogue or
-            none has a step of that name (the caller falls back to
-            ``base_uris`` for unqualified URIs; qualified URIs never fall back).
+            The step's URI, or ``None`` when no qualified catalogue or build
+            overlay serves it (the caller falls back to the default
+            catalogue; a qualified URI that names a catalogue never falls
+            back, it raises).
 
         Raises:
             ValueError: If the namespace is invalid, a qualified URI's
@@ -240,9 +249,9 @@ class SpaceURI(URI):
             return SpaceURI._resolve_qualified_catalogue_step(
                 namespace, after, uristr, pool
             )
-        else:
-            # Unqualified syntax: search all catalogues, then fall back to base_uris
-            return SpaceURI._resolve_catalogue_step(uri_suffix, uristr)
+        # Unqualified syntax: only the build's overlays, never the space's
+        # pinned catalogues; the caller resolves the default catalogue.
+        return SpaceURI._resolve_unqualified_catalogue_step(after, uristr, pool)
 
     @staticmethod
     def _resolve_qualified_catalogue_step(
@@ -253,6 +262,8 @@ class SpaceURI(URI):
         The namespace is already extracted and validated. This searches only
         the catalogue whose record names the namespace (or the default
         catalogue ``gb``).  A qualified URI never falls back to ``base_uris``.
+        The step name is the longest prefix of ``after`` the catalogue has;
+        the remainder is a sub-asset path inside the step.
 
         Args:
             namespace: The catalogue namespace (e.g. ``acme-eval``).
@@ -261,19 +272,73 @@ class SpaceURI(URI):
             pool: The CataloguePool to search.
 
         Returns:
-            The step's URI.
+            The step's URI, or ``None`` for the reserved ``gb`` namespace
+            (the caller resolves it from the default catalogue).
 
         Raises:
             ValueError: If the namespace has no matching catalogue or has
-            aliases requiring a mapping, the step has no implementation for
-            the active env, or two equally specific implementations admit it.
-            CatalogueError from pool.lookup is wrapped in ValueError.
+                aliases requiring a mapping, the step has no implementation
+                for the active env, or two equally specific implementations
+                admit it.  A ``CatalogueError`` from ``pool.lookup``
+                propagates as-is (it is already a ``ValueError``).
         """
         # Default catalogue "gb" resolves only in the space's own steps/,
         # base_uris, and builtins - never in the pinned catalogues.
         if namespace == "gb":
             return None
 
+        first_name: Optional[str] = None
+        first_major: Optional[int] = None
+        for name, major, rest in SpaceURI._iter_step_name_major_rest(after, uristr):
+            if first_name is None:
+                first_name, first_major = name, major
+            try:
+                hit = pool.lookup(name, major, namespace)
+            except ValueError:
+                # CatalogueError is already a ValueError; keep its type so
+                # callers can inspect the catalogue it names.
+                raise
+            except Exception as exc:
+                raise ValueError(str(exc)) from exc
+            if hit is None:
+                # A longer candidate may be a sub-asset path of the step
+                # (e.g. ``eval/toy/marker.txt``): try the shorter name.
+                continue
+            return SpaceURI._catalogue_hit_uri(hit, name, rest, uristr)
+        # No candidate named a step in the catalogue: a qualified URI never
+        # falls back to base_uris.
+        space_name = pool.resolver.space_name or "(unnamed)"
+        if first_name is not None:
+            raise ValueError(
+                f"Unresolvable space uri : step {first_name}"
+                + (f"@{first_major}" if first_major is not None else "")
+                + f" not found in catalogue {namespace!r} of space {space_name!r}"
+            )
+        raise ValueError(
+            f"Unresolvable space uri : no step name matched in catalogue {namespace!r} of space {space_name!r}"
+        )
+
+    @staticmethod
+    def _iter_step_name_major_rest(
+        after: str, uristr: str
+    ) -> Iterator[Tuple[str, Optional[int], str]]:
+        """Yield ``(name, major, rest)`` splits of ``after``, longest name first.
+
+        ``after`` is the path below ``steps/``.  A step's canonical name may
+        span segments; only its last segment may carry ``@<major>``.  ``rest``
+        is the sub-asset path below the step.
+
+        Args:
+            after: The URI suffix with the leading ``steps/`` stripped.
+            uristr: The whole URI, for messages.
+
+        Yields:
+            ``(name, major, rest)`` tuples, longest name first; ``major`` is
+            ``None`` when the URI has no ``@<major>``.
+
+        Raises:
+            ValueError: If a candidate's ``@<major>`` is not a number.
+        """
         for candidate, rest in SpaceURI._iter_name_rest_candidates(after):
             head, _, last = candidate.rpartition("/")
             if "@" in head or "@" in rest:
@@ -282,118 +347,127 @@ class SpaceURI(URI):
             if at and not major_text.isdigit():
                 raise ValueError(f"Invalid step major in space uri : {uristr}")
             name = f"{head}/{last}" if head else last
-            try:
-                hit = pool.lookup(name, int(major_text) if at else None, namespace)
-            except Exception as exc:
-                # Wrap CatalogueError in ValueError for consistency with
-                # _resolve_catalogue_step
-                raise ValueError(str(exc)) from exc
-            if hit is None:
-                # Qualified URI: step not found in the named catalogue is an error,
-                # never falls back to base_uris.
-                space_name = pool.resolver.space_name or "(unnamed)"
-                raise ValueError(
-                    f"Unresolvable space uri : step {name}"
-                    + (f"@{major_text}" if at else "")
-                    + f" not found in catalogue {namespace!r} of space {space_name!r}"
-                )
-            step_dir, template = SpaceURI._catalogue_implementation(hit, name)
-            uri = SpaceURI._step_uri_from_dir(step_dir, rest)
-            if uri is None:
-                raise ValueError(f"Unresolvable space uri : {uristr}")
-            SpaceURI._thread_local.catalogue_lineage = {
-                **getattr(SpaceURI._thread_local, "catalogue_lineage", {}),
-                uristr: hit.lineage(),
-            }
-            if template is not None:
-                SpaceURI._thread_local.catalogue_step_templates = {
-                    **getattr(SpaceURI._thread_local, "catalogue_step_templates", {}),
-                    uristr: template,
-                }
-            SpaceURI._thread_local.catalogue_step_dirs = {
-                **getattr(SpaceURI._thread_local, "catalogue_step_dirs", {}),
-                uristr: str(hit.step_dir),
-            }
-            SpaceURI._thread_local.catalogue_roots = {
-                **getattr(SpaceURI._thread_local, "catalogue_roots", {}),
-                uristr: str(hit.catalogue.root),
-            }
-            return uri
-        # No candidate matched the name pattern - this is also an error for
-        # qualified URIs.
-        space_name = pool.resolver.space_name or "(unnamed)"
-        raise ValueError(
-            f"Unresolvable space uri : no step name matched in catalogue {namespace!r} of space {space_name!r}"
-        )
+            yield name, int(major_text) if at else None, rest
 
     @staticmethod
-    def _resolve_catalogue_step(uri_suffix: str, uristr: str) -> Optional[URI]:
-        """Resolve ``steps/<name>[@<major>][/<rest>]`` from the space's catalogues.
+    def _catalogue_hit_uri(hit, name: str, rest: str, uristr: str) -> URI:
+        """Build the file URI of a catalogue hit and record its provenance.
 
-        The first pinned catalogue whose release has the step wins (the highest
-        major when the URI has no ``@<major>``).  Within the step, the
-        implementation subdirectory whose ``step.yaml`` implements
-        ``<name>@<major>`` and admits the active env (:meth:`_env_ok`, ranked by
-        :meth:`_specificity` like the base_uris copies) is returned as a file
-        URI, so the rest of the build sees a step like any other.
+        Picks the implementation directory that admits the active env
+        (:meth:`_catalogue_implementation`), appends the sub-asset ``rest``
+        inside it, and records the lineage, render template, step directory
+        and catalogue root for ``uristr``.
+
+        Args:
+            hit: The ``CatalogueHit`` for the step.
+            name: The step name, for messages.
+            rest: The sub-asset path below the step (empty for a bare URI).
+            uristr: The whole URI, for messages and provenance keys.
+
+        Returns:
+            The step's file URI.
+
+        Raises:
+            ValueError: If the implementation has no admitting directory, or
+                ``rest`` escapes it / does not exist.
+        """
+        step_dir, template = SpaceURI._catalogue_implementation(hit, name)
+        uri = SpaceURI._step_uri_from_dir(step_dir, rest)
+        if uri is None:
+            raise ValueError(f"Unresolvable space uri : {uristr}")
+        SpaceURI._thread_local.catalogue_lineage = {
+            **getattr(SpaceURI._thread_local, "catalogue_lineage", {}),
+            uristr: hit.lineage(),
+        }
+        # For an implementation that has only a step-template.yaml, what
+        # the server needs to render its step.yaml when it serves the
+        # step (Step._render_step_template): the template, the tree its
+        # gb-includes resolve in, and the image reference.
+        if template is not None:
+            SpaceURI._thread_local.catalogue_step_templates = {
+                **getattr(SpaceURI._thread_local, "catalogue_step_templates", {}),
+                uristr: template,
+            }
+        # The step's directory in the catalogue tree, for callers that
+        # need its definition.yaml (the build-time config validation).
+        SpaceURI._thread_local.catalogue_step_dirs = {
+            **getattr(SpaceURI._thread_local, "catalogue_step_dirs", {}),
+            uristr: str(hit.step_dir),
+        }
+        # The catalogue tree's root, for copying the step's shared_files.
+        SpaceURI._thread_local.catalogue_roots = {
+            **getattr(SpaceURI._thread_local, "catalogue_roots", {}),
+            uristr: str(hit.catalogue.root),
+        }
+        return uri
+
+    @staticmethod
+    def _resolve_unqualified_catalogue_step(
+        after: str, uristr: str, pool
+    ) -> Optional[URI]:
+        """Resolve an unqualified step from the build's overlays only.
+
+        A ``--with-step`` override or a recipe pin is a per-build directive,
+        so it still applies to an unqualified ``space://steps/<name>``; the
+        space's pinned catalogues never do.  When neither names the step,
+        ``None`` lets the caller resolve the default catalogue.
+
+        Args:
+            after: The URI suffix with the leading ``steps/`` stripped.
+            uristr: The whole URI, for messages.
+            pool: The CataloguePool holding the build's overlays.
+
+        Returns:
+            The step's URI, or ``None`` when no override or recipe pin names
+            the step.
+
+        Raises:
+            ValueError: If the overlay cannot serve the step, or the step has
+                no implementation for the active env.
+        """
+        for name, major, rest in SpaceURI._iter_step_name_major_rest(after, uristr):
+            hit = pool.lookup_unqualified(name, major)
+            if hit is None:
+                continue
+            return SpaceURI._catalogue_hit_uri(hit, name, rest, uristr)
+        return None
+
+    @staticmethod
+    def _unqualified_catalogue_hint(uri_suffix: str, uristr: str) -> Optional[str]:
+        """The qualified form to suggest when an unqualified step misses.
+
+        An unqualified ``space://steps/<name>`` resolves from the default
+        catalogue only.  When the default catalogue has no such step and
+        exactly one of the space's pinned catalogues does, the error should
+        point at the qualified ``space://steps/<catalogue>:<name>@<major>``
+        that would resolve it.  When several pinned catalogues have it the
+        choice is the user's, so no hint is given.
 
         Args:
             uri_suffix: The scheme-stripped ``steps/...`` suffix.
             uristr: The whole URI, for messages.
 
         Returns:
-            The step's URI, or ``None`` when the space pins no catalogue or none
-            has a step of that name (the caller falls back to ``base_uris``).
-
-        Raises:
-            ValueError: If a pinned catalogue fails (``CatalogueError``), the
-                step has no implementation for the active env, or two equally
-                specific implementations admit it.
+            The hint message, or ``None`` when there is no pool, no step
+            name, or not exactly one pinned catalogue has the step.
         """
         pool = getattr(SpaceURI._thread_local, "catalogues", None)
         after = SpaceURI._steps_suffix(uri_suffix)
         if pool is None or after is None:
             return None
-        for candidate, rest in SpaceURI._iter_name_rest_candidates(after):
-            head, _, last = candidate.rpartition("/")
-            if "@" in head or "@" in rest:
-                continue  # only a name's last segment may carry ``@<major>``
-            last, at, major_text = last.partition("@")
-            if at and not major_text.isdigit():
-                raise ValueError(f"Invalid step major in space uri : {uristr}")
-            name = f"{head}/{last}" if head else last
-            hit = pool.lookup(name, int(major_text) if at else None)
-            if hit is None:
+        for name, major, _rest in SpaceURI._iter_step_name_major_rest(after, uristr):
+            hits = pool.catalogue_step_namespaces(name, major)
+            if not hits:
                 continue
-            step_dir, template = SpaceURI._catalogue_implementation(hit, name)
-            uri = SpaceURI._step_uri_from_dir(step_dir, rest)
-            if uri is None:
-                raise ValueError(f"Unresolvable space uri : {uristr}")
-            SpaceURI._thread_local.catalogue_lineage = {
-                **getattr(SpaceURI._thread_local, "catalogue_lineage", {}),
-                uristr: hit.lineage(),
-            }
-            # For an implementation that has only a step-template.yaml, what
-            # the server needs to render its step.yaml when it serves the
-            # step (Step._render_step_template): the template, the tree its
-            # gb-includes resolve in, and the image reference.
-            if template is not None:
-                SpaceURI._thread_local.catalogue_step_templates = {
-                    **getattr(SpaceURI._thread_local, "catalogue_step_templates", {}),
-                    uristr: template,
-                }
-            # The step's directory in the catalogue tree, for callers that
-            # need its definition.yaml (the build-time config validation).
-            SpaceURI._thread_local.catalogue_step_dirs = {
-                **getattr(SpaceURI._thread_local, "catalogue_step_dirs", {}),
-                uristr: str(hit.step_dir),
-            }
-            # The catalogue tree's root, for copying the step's shared_files.
-            SpaceURI._thread_local.catalogue_roots = {
-                **getattr(SpaceURI._thread_local, "catalogue_roots", {}),
-                uristr: str(hit.catalogue.root),
-            }
-            return uri
+            if len(hits) > 1:
+                return None
+            namespace, hit_major = hits[0]
+            if not namespace:
+                return None
+            return (
+                f"step {name} is not in the default catalogue; did you mean "
+                f"{namespace}:{name}@{hit_major}?"
+            )
         return None
 
     @staticmethod

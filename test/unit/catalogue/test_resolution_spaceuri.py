@@ -115,13 +115,13 @@ def _reset_space_uri():
     SpaceURI.set_baseuris(["file:"], {})
 
 
-def test_catalogue_is_searched_before_base_uris(tmp_path):
+def test_qualified_catalogue_step_is_used_before_base_uris(tmp_path):
     cat = _make_catalogue(
         tmp_path / "acme", "acme", {"eval/toy": {1: {"bash": ["Bash"]}}}
     )
     base = _base(tmp_path, "eval/toy", "only-in-base")
     _use(base, _pool(tmp_path, cat))
-    assert _marker(_resolve("space://steps/eval/toy")) == "acme:bash:1"
+    assert _marker(_resolve("space://steps/acme:eval/toy")) == "acme:bash:1"
     # a step no catalogue has still comes from base_uris, exactly as today
     assert _marker(_resolve("space://steps/only-in-base")) == "base:only-in-base"
 
@@ -132,20 +132,19 @@ def test_without_catalogues_base_uris_resolve_as_today(tmp_path):
     assert _marker(_resolve("space://steps/eval/toy")) == "base:eval/toy"
 
 
-def test_first_catalogue_in_the_list_wins(tmp_path):
+def test_qualified_catalogue_step_picks_the_named_catalogue(tmp_path):
     one = _make_catalogue(tmp_path / "one", "one", {"s": {1: {"bash": ["Bash"]}}})
     two = _make_catalogue(tmp_path / "two", "two", {"s": {1: {"bash": ["Bash"]}}})
     _use(_base(tmp_path), _pool(tmp_path, one, two))
-    assert _marker(_resolve("space://steps/s")) == "one:bash:1"
-    _use(_base(tmp_path), _pool(tmp_path, two, one))
-    assert _marker(_resolve("space://steps/s")) == "two:bash:1"
+    assert _marker(_resolve("space://steps/one:s")) == "one:bash:1"
+    assert _marker(_resolve("space://steps/two:s")) == "two:bash:1"
 
 
 def test_later_catalogue_serves_what_the_first_lacks(tmp_path):
     one = _make_catalogue(tmp_path / "one", "one", {"a": {1: {"bash": ["Bash"]}}})
     two = _make_catalogue(tmp_path / "two", "two", {"b": {1: {"bash": ["Bash"]}}})
     _use(_base(tmp_path), _pool(tmp_path, one, two))
-    assert _marker(_resolve("space://steps/b")) == "two:bash:1"
+    assert _marker(_resolve("space://steps/two:b")) == "two:bash:1"
 
 
 def test_highest_major_without_at_major(tmp_path):
@@ -153,17 +152,17 @@ def test_highest_major_without_at_major(tmp_path):
         tmp_path / "acme", "acme", {"s": {1: {"bash": ["Bash"]}, 2: {"bash": ["Bash"]}}}
     )
     _use(_base(tmp_path), _pool(tmp_path, cat))
-    assert _marker(_resolve("space://steps/s")) == "acme:bash:2"
-    assert _marker(_resolve("space://steps/s@1")) == "acme:bash:1"
-    assert _marker(_resolve("space://steps/s@2")) == "acme:bash:2"
+    assert _marker(_resolve("space://steps/acme:s")) == "acme:bash:2"
+    assert _marker(_resolve("space://steps/acme:s@1")) == "acme:bash:1"
+    assert _marker(_resolve("space://steps/acme:s@2")) == "acme:bash:2"
 
 
 def test_major_is_matched_per_catalogue_in_order(tmp_path):
     one = _make_catalogue(tmp_path / "one", "one", {"s": {1: {"bash": ["Bash"]}}})
     two = _make_catalogue(tmp_path / "two", "two", {"s": {2: {"bash": ["Bash"]}}})
     _use(_base(tmp_path), _pool(tmp_path, one, two))
-    assert _marker(_resolve("space://steps/s")) == "one:bash:1"  # first catalogue wins
-    assert _marker(_resolve("space://steps/s@2")) == "two:bash:2"
+    assert _marker(_resolve("space://steps/one:s")) == "one:bash:1"
+    assert _marker(_resolve("space://steps/two:s@2")) == "two:bash:2"
 
 
 def test_unknown_major_is_an_error_naming_the_catalogue(tmp_path):
@@ -171,7 +170,7 @@ def test_unknown_major_is_an_error_naming_the_catalogue(tmp_path):
     # even though base_uris has a step of that name: the catalogue has it, at no such major
     _use(_base(tmp_path, "s"), _pool(tmp_path, cat))
     with pytest.raises(ValueError, match="no major 3") as err:
-        _resolve("space://steps/s@3")
+        _resolve("space://steps/acme:s@3")
     assert isinstance(err.value, CatalogueError) and "'acme'" in str(err.value)
 
 
@@ -179,7 +178,7 @@ def test_malformed_major(tmp_path):
     cat = _make_catalogue(tmp_path / "acme", "acme", {"s": {1: {"bash": ["Bash"]}}})
     _use(_base(tmp_path), _pool(tmp_path, cat))
     with pytest.raises(ValueError, match="Invalid step major"):
-        _resolve("space://steps/s@x")
+        _resolve("space://steps/acme:s@x")
 
 
 def test_implementation_follows_the_active_environment(tmp_path):
@@ -189,11 +188,11 @@ def test_implementation_follows_the_active_environment(tmp_path):
         {"s": {1: {"bash": ["Bash"], "sky": ["Skypilot", "K8s"]}}},
     )
     _use(_base(tmp_path), _pool(tmp_path, cat))
-    assert _marker(_resolve("space://steps/s", "Bash")) == "acme:bash:1"
-    assert _marker(_resolve("space://steps/s", "Skypilot")) == "acme:sky:1"
-    assert _marker(_resolve("space://steps/s", "K8s")) == "acme:sky:1"
+    assert _marker(_resolve("space://steps/acme:s", "Bash")) == "acme:bash:1"
+    assert _marker(_resolve("space://steps/acme:s", "Skypilot")) == "acme:sky:1"
+    assert _marker(_resolve("space://steps/acme:s", "K8s")) == "acme:sky:1"
     with pytest.raises(ValueError, match="no implementation for environment Lsf"):
-        _resolve("space://steps/s", "Lsf")
+        _resolve("space://steps/acme:s", "Lsf")
 
 
 def test_more_specific_implementation_wins_and_ties_are_ambiguous(tmp_path):
@@ -203,14 +202,14 @@ def test_more_specific_implementation_wins_and_ties_are_ambiguous(tmp_path):
         {"s": {1: {"generic": ["Bash", "K8s"], "exact": ["Bash"]}}},
     )
     _use(_base(tmp_path), _pool(tmp_path, cat))
-    assert _marker(_resolve("space://steps/s", "Bash")) == "acme:exact:1"
-    assert _marker(_resolve("space://steps/s", "K8s")) == "acme:generic:1"
+    assert _marker(_resolve("space://steps/acme:s", "Bash")) == "acme:exact:1"
+    assert _marker(_resolve("space://steps/acme:s", "K8s")) == "acme:generic:1"
     tie = _make_catalogue(
         tmp_path / "tie", "tie", {"t": {1: {"a": ["Bash"], "b": ["Bash"]}}}
     )
     _use(_base(tmp_path), _pool(tmp_path, tie))
     with pytest.raises(ValueError, match="Ambiguous space uri"):
-        _resolve("space://steps/t", "Bash")
+        _resolve("space://steps/tie:t", "Bash")
 
 
 def test_implementation_must_implement_the_step_and_major(tmp_path):
@@ -221,13 +220,13 @@ def test_implementation_must_implement_the_step_and_major(tmp_path):
     path.write_text(yaml.safe_dump(data))
     _use(_base(tmp_path), _pool(tmp_path, cat))
     with pytest.raises(ValueError, match="no implementation"):
-        _resolve("space://steps/s")
+        _resolve("space://steps/acme:s")
 
 
 def test_resolved_step_looks_like_a_base_uri_step(tmp_path):
     cat = _make_catalogue(tmp_path / "acme", "acme", {"s": {1: {"bash": ["Bash"]}}})
     _use(_base(tmp_path), _pool(tmp_path, cat))
-    path = _resolve("space://steps/s")
+    path = _resolve("space://steps/acme:s")
     assert (path / "step.yaml").is_file()  # a dir holding step.yaml, as for base_uris
     assert path == cat / "s" / "bash"
 
@@ -235,17 +234,23 @@ def test_resolved_step_looks_like_a_base_uri_step(tmp_path):
 def test_sub_asset_path_inside_the_implementation(tmp_path):
     cat = _make_catalogue(tmp_path / "acme", "acme", {"s": {1: {"bash": ["Bash"]}}})
     _use(_base(tmp_path), _pool(tmp_path, cat))
-    assert _resolve("space://steps/s/marker.txt") == cat / "s" / "bash" / "marker.txt"
-    assert _resolve("space://steps/s@1/marker.txt") == cat / "s" / "bash" / "marker.txt"
+    assert (
+        _resolve("space://steps/acme:s/marker.txt")
+        == cat / "s" / "bash" / "marker.txt"
+    )
+    assert (
+        _resolve("space://steps/acme:s@1/marker.txt")
+        == cat / "s" / "bash" / "marker.txt"
+    )
     with pytest.raises(ValueError):
-        _resolve("space://steps/s/../../x")
+        _resolve("space://steps/acme:s/../../x")
 
 
 def test_set_baseuris_drops_the_previous_spaces_catalogues(tmp_path):
     cat = _make_catalogue(tmp_path / "acme", "acme", {"s": {1: {"bash": ["Bash"]}}})
     base = _base(tmp_path, "s")
     _use(base, _pool(tmp_path, cat))
-    assert _marker(_resolve("space://steps/s")) == "acme:bash:1"
+    assert _marker(_resolve("space://steps/acme:s")) == "acme:bash:1"
     _use(base, None)
     assert _marker(_resolve("space://steps/s")) == "base:s"
 
@@ -253,9 +258,9 @@ def test_set_baseuris_drops_the_previous_spaces_catalogues(tmp_path):
 def test_lineage_is_recorded_for_the_resolved_step(tmp_path):
     cat = _make_catalogue(tmp_path / "acme", "acme", {"s": {1: {"bash": ["Bash"]}}})
     _use(_base(tmp_path, "other"), _pool(tmp_path, cat))
-    _resolve("space://steps/s")
+    _resolve("space://steps/acme:s")
     _resolve("space://steps/other")
-    lineage = SpaceURI.catalogue_lineage("space://steps/s")
+    lineage = SpaceURI.catalogue_lineage("space://steps/acme:s")
     assert lineage["catalogue"] == "acme" and lineage["step"] == "s"
     assert lineage["major"] == 1 and lineage["signer"] == "unreleased"
     assert lineage["content_hash"].startswith("sha256:")
@@ -268,7 +273,7 @@ def test_broken_catalogue_fails_resolution_with_its_name(tmp_path):
     (cat / "catalogue.yaml").unlink()
     _use(_base(tmp_path, "s"), pool)
     with pytest.raises(ValueError, match="'acme'"):
-        _resolve("space://steps/s")
+        _resolve("space://steps/acme:s")
 
 
 def test_released_git_catalogue_resolves_through_space_uri(tmp_path):
@@ -287,10 +292,10 @@ def test_released_git_catalogue_resolves_through_space_uri(tmp_path):
         CatalogueResolver(settings),
     )
     _use(_base(tmp_path), pool)
-    path = _resolve("space://steps/eval/toy-accuracy")
+    path = _resolve("space://steps/acme-eval:eval/toy-accuracy")
     assert path.name == "bash" and (path / "step.yaml").is_file()
     assert str(tmp_path / "store") in str(path)
-    lineage = SpaceURI.catalogue_lineage("space://steps/eval/toy-accuracy")
+    lineage = SpaceURI.catalogue_lineage("space://steps/acme-eval:eval/toy-accuracy")
     assert lineage == {
         "catalogue": "acme-eval",
         "uri": released.uri,
@@ -406,21 +411,41 @@ def test_qualified_catalogue_step_namespace_alias_error(tmp_path):
     assert "(unnamed)" in str(err.value)
 
 
-def test_unqualified_catalogue_step_uses_default_gb_only(tmp_path):
-    """Unqualified space://steps/<step> only searches default catalogue (gb).
+def test_unqualified_step_resolves_from_default_catalogue_only(tmp_path):
+    """Unqualified space://steps/<step> never searches pinned catalogues."""
+    acme = _make_catalogue(
+        tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}}
+    )
+    base = _base(tmp_path, "s")
+    _use(base, _pool(tmp_path, acme))
 
-    This test documents current behavior: unqualified names search all
-    pinned catalogues in order (not just gb). The NS-4 spec says unqualified
-    should resolve only in default catalogue gb, but that change may be
-    implemented in a later part. For now, unqualified still searches all.
-    """
-    # This test just documents the current behavior
-    acme = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
-    other = _make_catalogue(tmp_path / "other", "other-cat", {"s": {2: {"bash": ["Bash"]}}})
-    _use(_base(tmp_path), _pool(tmp_path, acme, other))
+    # The space's own step wins; the pinned catalogue is not searched.
+    assert _marker(_resolve("space://steps/s")) == "base:s"
 
-    # Unqualified still searches all catalogues in order
-    assert _marker(_resolve("space://steps/s")) == "acme-eval:bash:1"
+
+def test_unqualified_step_miss_hints_the_qualified_form(tmp_path):
+    """A miss hints the qualified form when one pinned catalogue has it."""
+    acme = _make_catalogue(
+        tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}}
+    )
+    _use(_base(tmp_path), _pool(tmp_path, acme))
+
+    with pytest.raises(
+        ValueError,
+        match=r"step s is not in the default catalogue; "
+        r"did you mean acme-eval:s@1\?",
+    ):
+        _resolve("space://steps/s")
+
+
+def test_unqualified_step_miss_with_several_catalogues_has_no_hint(tmp_path):
+    """No qualified form is suggested when several catalogues have the step."""
+    one = _make_catalogue(tmp_path / "one", "one", {"s": {1: {"bash": ["Bash"]}}})
+    two = _make_catalogue(tmp_path / "two", "two", {"s": {1: {"bash": ["Bash"]}}})
+    _use(_base(tmp_path), _pool(tmp_path, one, two))
+
+    with pytest.raises(ValueError, match="Unresolvable space uri"):
+        _resolve("space://steps/s")
 
 
 def test_gb_namespace_qualified_resolves_none_falls_back_to_base_uris(tmp_path):
@@ -489,7 +514,9 @@ def test_pool_lookup_namespace_finds_catalogue(tmp_path):
 
     hit = pool.lookup("eval/toy", namespace="acme-eval")
     assert hit is not None
-    assert hit.catalogue.entry.key == "acme-eval"
+    # The entry's key is its local name ('acme'), not the catalogue it holds
+    # ('acme-eval').
+    assert hit.catalogue.entry.key == "acme"
     assert hit.step.name == "eval/toy"
     assert hit.step.major == 1
 

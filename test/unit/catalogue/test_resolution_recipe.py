@@ -331,15 +331,16 @@ def test_installed_recipe_resolves_space_uris_and_a_later_build_has_none(
         )
         lineage = SpaceURI.catalogue_lineage(f"space://steps/{TOY_ACCURACY}")
         assert lineage["pinned_by"] == "recipe"
-        # a later build without a recipe on the same thread gets no overlay
+        # a later build without a recipe on the same thread gets no overlay:
+        # the space's pin needs a qualified reference
         assert install_recipe(tmp_path / "no-recipe") is None
         assert SpaceURI.current_catalogues().recipe is None
-        path = _resolve(f"space://steps/{TOY_ACCURACY}")
+        path = _resolve(f"space://steps/acme-eval:{TOY_ACCURACY}")
         assert (
             "# release 1.1.0"
             in (path / "bash_scripts/toy-accuracy/score.py").read_text()
         )
-        lineage = SpaceURI.catalogue_lineage(f"space://steps/{TOY_ACCURACY}")
+        lineage = SpaceURI.catalogue_lineage(f"space://steps/acme-eval:{TOY_ACCURACY}")
         assert lineage["pinned_by"] == "space"
 
 

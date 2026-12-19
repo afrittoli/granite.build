@@ -859,7 +859,7 @@ def test_restart_through_the_build_dir_and_the_stored_archive(tmp_path, monkeypa
         # first run: the space loads, the build resolves its steps
         SpaceURI.set_catalogues(space_pool())
         install_recorded_commits(build_dir)
-        first = _resolve(f"space://steps/{TOY_ACCURACY}")
+        first = _resolve(f"space://steps/acme-eval:{TOY_ACCURACY}")
         BuildRunner._BuildRunner__record_resolved_commits(runner, build_dir)
         assert len(updates) == 1 and (build_dir / RESOLVED_COMMITS_FILE).is_file()
         archive = runner.stored_build.load_from_build_archive()
@@ -869,16 +869,16 @@ def test_restart_through_the_build_dir_and_the_stored_archive(tmp_path, monkeypa
         assert extract_archive(archive, restarted)
         SpaceURI.set_catalogues(space_pool())
         install_recorded_commits(restarted)
-        again = _resolve(f"space://steps/{TOY_ACCURACY}")
-        lineage = SpaceURI.catalogue_lineage(f"space://steps/{TOY_ACCURACY}")
+        again = _resolve(f"space://steps/acme-eval:{TOY_ACCURACY}")
+        lineage = SpaceURI.catalogue_lineage(f"space://steps/acme-eval:{TOY_ACCURACY}")
         assert again == first and lineage["commit"] == released.commit != newer
         # the restart does not record again
         BuildRunner._BuildRunner__record_resolved_commits(runner, restarted)
         assert len(updates) == 1
         # a new build of the same space follows the branch to its new head
         SpaceURI.set_catalogues(space_pool())
-        _resolve(f"space://steps/{TOY_ACCURACY}")
-        lineage = SpaceURI.catalogue_lineage(f"space://steps/{TOY_ACCURACY}")
+        _resolve(f"space://steps/acme-eval:{TOY_ACCURACY}")
+        lineage = SpaceURI.catalogue_lineage(f"space://steps/acme-eval:{TOY_ACCURACY}")
         assert lineage["commit"] == newer
 
 
