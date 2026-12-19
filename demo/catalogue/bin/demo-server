@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# demo-server start|stop|status|restart -- a standalone gbserver for the
-# catalogue scenarios, on its own port and with its own home and data dirs, so
-# it never touches a gbserver you run for other work.
+# demo-server start|stop|status|restart|store-dir|clear-store -- a standalone
+# gbserver for the catalogue scenarios, on its own port and with its own home
+# and data dirs, so it never touches a gbserver you run for other work.
 #
 # The server trusts the demo CI keys (acme-ci, granite-ci), reads release
 # records from the records repos, and allows catalogues from localhost only.
@@ -262,5 +262,15 @@ case "${1:-}" in
   status) if is_up; then echo "up $SERVER_URL"; else echo down; exit 1; fi ;;
   url) echo "$SERVER_URL" ;;
   space-dir) echo "$SPACE_DIR" ;;
-  *) die "usage: demo-server start|stop|restart|status|url|space-dir" ;;
+  store-dir) echo "$SERVER_DIR/store" ;;
+  clear-store)
+    # Empty the profile's catalogue store: a tree left there by an earlier
+    # run is served with no fetch (and so no mirror location), and the
+    # scenarios assert where a pin was fetched from.  Only this directory is
+    # removed - never anything else under .state - and the server opens the
+    # store per request, so it needs no stop/start around it.
+    rm -rf "$SERVER_DIR/store"
+    log "cleared the catalogue store at $SERVER_DIR/store"
+    ;;
+  *) die "usage: demo-server start|stop|restart|status|url|space-dir|store-dir|clear-store" ;;
 esac

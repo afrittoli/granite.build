@@ -34,6 +34,12 @@ ORG=acme REPO=eval-steps
 public_uri="git+http://${PUBLIC_GIT_URL#*://}/$ORG/$REPO.git"
 mirror_uri="git+http://${INTERNAL_GIT_URL#*://}/mirrors/$ORG-$REPO.git"
 
+# Empty the production server's catalogue store first: a tree left there by
+# an earlier run of this scenario would serve step c's pin from the cache,
+# with no fetch (and so no mirror location in its lineage).
+say "Clearing the production server's catalogue store, so step c fetches through the mirror."
+prod clear-store
+
 # Start the production server.
 say "Starting the production server on port 8092 (catalogue_policy: fail, approval required, mirrors to internal git)."
 prod start
