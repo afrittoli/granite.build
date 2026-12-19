@@ -3,19 +3,30 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Mirrors: a pin whose repo a ``catalogue_mirrors`` entry names is fetched
-only from the mirror's locations, in order (git mirrors; cross-scheme PyPI
-and OCI fallback is a later part).
+only from the mirror's locations, in order.  A git location is fetched by
+the pinned commit; a PyPI or OCI location is fetched by the pin's version
+and must carry a signed record naming the pinned commit.
 
-The mirror locations are remote uris, so every test redirects them to local
-bare repos by wrapping ``gbserver.catalogue.store._fetch_urls``: the wrapper
-records which uris the server tried to reach, so a test can assert that the
-pin's own uri was never used.  Nothing here touches the network.
+The git mirror locations are remote uris, so those tests redirect them to
+local bare repos by wrapping ``gbserver.catalogue.store._fetch_urls``: the
+wrapper records which uris the server tried to reach, so a test can assert
+that the pin's own uri was never used.  The cross-scheme tests use the local
+PyPI index and the in-process fake registry.  Nothing here touches the
+network.
 """
 
 import shutil
 
 import pytest
-from libgbtest.catalogue import git, release_catalogue
+from libgbtest.catalogue import (
+    catalogue_name,
+    git,
+    publish_release_oci,
+    publish_release_pypi,
+    release_catalogue,
+)
+from libgbtest.oci import FakeRegistry, serve
+from libgbtest.pypi import PyPIServer
 from pydantic import ValidationError
 
 from gbserver.catalogue import (
@@ -39,6 +50,9 @@ DOWN = "git+https://down.example.com/acme/eval-steps"
 INTERNAL = "git+https://internal.example.com/acme/eval-steps"
 #: A source in canonical form, for the configuration tests.
 UPSTREAM = "https://upstream.example.com/acme/eval-steps"
+#: The fake OCI registry and repository of the cross-scheme tests.
+REGISTRY = "https://registry.example"
+REPOSITORY = "acme/eval-steps"
 
 
 def _settings(tmp_path, released=None, *, mirrors=None, **overrides):
@@ -194,6 +208,85 @@ def test_a_private_pin_is_never_mirrored(tmp_path, monkeypatch):
     # under the space's own scope, not the shared one.
     assert released.uri in seen and MIRROR not in seen
     assert opened.location == released.uri
+    assert not CatalogueStore(tmp_path / "store").has_tree(
+        released.uri, released.commit
+    )
+
+
+# -- cross scheme -----------------------------------------------------------
+
+
+def _tamper(work):
+    """Edit one step of a work tree, so its commit differs from another's."""
+    step = next(p for p in sorted(work.rglob("*.sh")))
+    step.write_text(step.read_text() + "\necho mirror\n")
+
+
+def test_git_pin_served_from_a_pypi_location(tmp_path):
+    released = release_catalogue(tmp_path)
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    publish_release_pypi(released, wheels)
+    with PyPIServer(wheels) as index:
+        location = f"pypi+{index.simple_url}/gb-catalogue-{catalogue_name(released)}"
+        settings = _settings(
+            tmp_path,
+            released,
+            mirrors=[_mirror_of(released, [location])],
+            catalogue_allowed_hosts=["localhost", "127.0.0.1"],
+        )
+        opened = CatalogueResolver(settings).open(_entry(released))
+    assert opened.signer == "acme-ci" and not opened.errors
+    assert opened.location == location
+    # The wheel's tree is stored under the git pin's uri and commit.
+    assert opened.root == (
+        tmp_path / "store" / "shared" / uri_digest(released.uri) / released.commit
+    )
+    assert (opened.root / "catalogue.yaml").is_file()
+
+
+def test_git_pin_served_from_an_oci_location(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    registry = FakeRegistry(REGISTRY)
+    serve(monkeypatch, registry)
+    publish_release_oci(released, REGISTRY, REPOSITORY, tmp_path)
+    location = f"oci://{REGISTRY.split('://', 1)[1]}/{REPOSITORY}"
+    settings = _settings(
+        tmp_path,
+        released,
+        mirrors=[_mirror_of(released, [location])],
+        catalogue_allowed_hosts=["localhost", "registry.example"],
+    )
+    opened = CatalogueResolver(settings).open(_entry(released))
+    assert opened.signer == "acme-ci" and not opened.errors
+    assert opened.location == location
+    assert (opened.root / "catalogue.yaml").is_file()
+
+
+def test_cross_scheme_bundle_naming_another_commit_is_refused(tmp_path):
+    released = release_catalogue(tmp_path)
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    # A release with the same version and signer, but another commit.
+    other = release_catalogue(
+        other_dir,
+        key=(released.private_key, released.public_key),
+        tamper=_tamper,
+    )
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    publish_release_pypi(other, wheels)
+    with PyPIServer(wheels) as index:
+        location = f"pypi+{index.simple_url}/gb-catalogue-{catalogue_name(other)}"
+        settings = _settings(
+            tmp_path,
+            released,
+            mirrors=[_mirror_of(released, [location])],
+            catalogue_allowed_hosts=["localhost", "127.0.0.1"],
+        )
+        with pytest.raises(CatalogueError) as err:
+            CatalogueResolver(settings).open(_entry(released))
+    assert f"names commit {other.commit}, not {released.commit}" in err.value.reason
     assert not CatalogueStore(tmp_path / "store").has_tree(
         released.uri, released.commit
     )

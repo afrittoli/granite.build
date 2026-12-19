@@ -211,8 +211,10 @@ class CatalogueMirrorConfig(BaseModel):
 
     locations: List[str] = Field(min_length=1)
     """Where to fetch it from, in order: catalogue uris of any scheme, none
-    of them local and none of them pinned (no version, commit or digest);
-    the pinned commit or digest is fetched from them."""
+    of them local and none of them pinned (no version, commit or digest).
+    A location of the pin's own scheme is fetched by the pinned commit or
+    digest; one of another scheme (PyPI, OCI) is fetched by the pinned
+    version and must carry the signed release record naming the commit."""
 
     @field_validator("source")
     @classmethod
@@ -348,9 +350,10 @@ class GBServerDeploymentSettings(BaseModel):
     catalogue_mirrors: List[CatalogueMirrorConfig] = []
     """Mirrors of catalogue repos (YAML only): a pin whose repo a mirror's
     ``source`` names is fetched only from that mirror's ``locations``, in
-    order, by its pinned commit or digest; its signers, record sources,
-    approvals and store key stay the pin's.  A private pin is never
-    mirrored."""
+    order; a location of the pin's scheme by its pinned commit or digest,
+    one of another scheme by its version (the signed record it carries must
+    name the pinned commit).  Its signers, record sources, approvals and
+    store key stay the pin's.  A private pin is never mirrored."""
 
     catalogue_policy: CataloguePolicy = "fail"
     """``fail``: a catalogue that does not verify fails the build; ``warn``: the

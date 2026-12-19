@@ -51,6 +51,7 @@ from gbserver.catalogue.config import (
     CatalogueEntry,
     check_bundle_pin,
     check_record_identity,
+    parse_bundle_uri,
 )
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.settings import catalogue_settings
@@ -502,6 +503,7 @@ class CatalogueResolver:
         commit: str,
         scope: str,
         credential: Optional[GitToken],
+        record: Optional[ReleaseRecord] = None,
     ) -> str:
         """Fetch the tree of ``commit`` into the store; its location.
 
@@ -512,6 +514,22 @@ class CatalogueResolver:
         all.  The tree is stored under the pin's own uri either way, and a
         mirror location is fetched with the public rule for its host (a
         private pin is never mirrored, so no space secret is used).
+
+        A location of the pin's own scheme (git) is fetched by the pinned
+        commit.  A location of another scheme (a PyPI or OCI mirror) is
+        fetched by the pin's version instead, and accepted only when the
+        signed release record it carries names the pinned commit and the
+        tree matches that record; a pin digest, when given, must match too.
+        Signers, record sources, approvals and the store key stay the pin's.
+
+        Args:
+            entry: The pin.
+            commit: The commit whose tree is fetched.
+            scope: The store scope.
+            credential: The pin's own credential (never used for a mirror).
+            record: The record the record phase verified, for a cross-scheme
+                mirror whose artifact carries no record of its own (a
+                tree-only OCI artifact).
 
         Returns:
             The uri the tree was fetched from: the mirror location that
@@ -538,15 +556,167 @@ class CatalogueResolver:
                     "catalogue_allowed_hosts"
                 )
                 continue
-            try:
-                store.fetch(entry.uri, commit, scope, None, locations=[location])
-            except FetchError as exc:
-                tried.append(f"{location}: {exc}")
-                continue
-            return location
+            channel = self._location_channel(location)
+            if channel == "git":
+                try:
+                    store.fetch(entry.uri, commit, scope, None, locations=[location])
+                except FetchError as exc:
+                    tried.append(f"{location}: {exc}")
+                    continue
+                return location
+            if channel in ("pypi", "oci"):
+                try:
+                    self._fetch_bundle_mirror(entry, location, commit, scope, record)
+                except FetchError as exc:
+                    tried.append(f"{location}: {exc}")
+                    continue
+                return location
+            tried.append(
+                f"{location}: unsupported mirror scheme "
+                f"{location.split(':', 1)[0]!r}"
+            )
         raise FetchError(
             f"no allowed location for {entry.uri}: tried {'; '.join(tried)}"
         )
+
+    @staticmethod
+    def _location_channel(location: str) -> str:
+        """The channel a mirror location names: ``git``, ``pypi`` or ``oci``."""
+        scheme = location.split(":", 1)[0].lower() if ":" in location else ""
+        if scheme.startswith("git+"):
+            return "git"
+        if scheme in ("pypi+https", "pypi+http"):
+            return "pypi"
+        if scheme == "oci":
+            return "oci"
+        return ""
+
+    @classmethod
+    def _bundle_mirror_pin(cls, location: str, version: str) -> BundlePin:
+        """Parse a cross-scheme mirror location into what to fetch by version.
+
+        A PyPI location names the package, like a pin's identity uri; an OCI
+        location names the repository.  The version is appended for a PyPI
+        location (to parse it) and used as the tag for an OCI one.
+
+        Raises:
+            FetchError: If the location does not name a usable target.
+        """
+        channel = cls._location_channel(location)
+        try:
+            if channel == "pypi":
+                return parse_bundle_uri(f"{location}=={version}")
+            # An OCI identity uri has no digest; parse it with a placeholder
+            # one, which is not used: the version is the tag.
+            return parse_bundle_uri(f"{location}@sha256:{'0' * 64}")
+        except ValueError as exc:
+            raise FetchError(f"not a usable {channel} mirror location: {exc}") from exc
+
+    def _fetch_bundle_mirror(
+        self,
+        entry: CatalogueEntry,
+        location: str,
+        commit: str,
+        scope: str,
+        record: Optional[ReleaseRecord] = None,
+    ) -> None:
+        """Fetch a git pin's tree from a PyPI or OCI mirror, by its version.
+
+        The bundle is fetched by the pin's version rather than its commit.
+        Its signed release record must name the pinned commit and be signed
+        by the pin's signers, and the tree must match that record.  A bundle
+        that carries no record of its own (a tree-only OCI artifact) is
+        checked against ``record``, the one the record phase verified.  A pin
+        digest, when given, must match the fetched wheel or manifest too.
+        The tree is installed under the pin's own uri and commit.
+
+        Raises:
+            FetchError: If the bundle cannot be fetched, does not verify, or
+                names another commit.
+        """
+        store = self.store()
+        if store.has_tree(entry.uri, commit, scope):
+            return
+        pin = self._bundle_mirror_pin(location, entry.version)
+        access = self._http_access(None, pin.host)
+        work = Path(tempfile.mkdtemp(prefix="gb-mirror-"))
+        try:
+            try:
+                if pin.channel == "pypi":
+                    wheel = fetch_wheel(
+                        pin.base_url,
+                        pin.name,
+                        entry.version,
+                        work / "download",
+                        expected_sha256=entry.pin_digest,
+                        access=access,
+                    )
+                    bundle = unpack_wheel(wheel, work / "unpacked")
+                else:
+                    bundle = pull_oci(
+                        pin.base_url, pin.name, entry.version, work, access=access
+                    )
+                    if entry.pin_digest:
+                        actual = manifest_digest(
+                            pin.base_url, pin.name, entry.version, access=access
+                        )
+                        if actual != entry.pin_digest:
+                            raise FetchError(
+                                f"manifest digest is {actual}, "
+                                f"pinned {entry.pin_digest}"
+                            )
+            except DistributionError as exc:
+                raise FetchError(f"cannot fetch: {exc}") from exc
+            self._check_mirror_bundle(entry, pin, bundle, record)
+            store.install_tree(entry.uri, commit, bundle.tree, scope)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def _check_mirror_bundle(
+        self,
+        entry: CatalogueEntry,
+        pin: BundlePin,
+        bundle: ReleaseBundle,
+        record: Optional[ReleaseRecord] = None,
+    ) -> None:
+        """Check that a cross-scheme mirror's bundle is the pinned release.
+
+        Under policy ``off`` the record's signatures are not checked, but its
+        version, commit and package (and the tree, later) still are.  Under
+        any other policy the record the bundle carries must verify with the
+        pin's signers, and must name the pin's version and commit, and the
+        tree must match it.  A bundle that carries no record of its own is
+        checked against ``record``, the one the record phase verified.
+
+        Raises:
+            FetchError: If the bundle is not the pin's release.
+        """
+        if self.settings.catalogue_policy == "off":
+            try:
+                self._bundle_record_off(entry, pin, bundle.tree, bundle.record_json)
+            except CatalogueError as exc:
+                raise FetchError(exc.reason) from exc
+            return
+        if bundle.record_json:
+            signers = self._signers(entry)
+            if not signers:
+                raise FetchError("no trusted signers are configured")
+            errors, signer, record, _verified = self._check_record(
+                entry, bundle.record_json, bundle.signature, signers
+            )
+            if errors or signer is None or record is None:
+                raise FetchError(
+                    "; ".join(errors) or "the bundle carries no signed release record"
+                )
+            package_error = self._package_error(pin, record)
+            if package_error:
+                raise FetchError(package_error)
+        elif record is None:
+            raise FetchError("the bundle carries no signed release record")
+        try:
+            verify_tree(bundle.tree, record)
+        except ReleaseError as exc:
+            raise FetchError(str(exc)) from exc
 
     def open(self, entry: CatalogueEntry, override: bool = False) -> OpenCatalogue:
         """Open a pinned catalogue: read its record, then fetch its tree.
@@ -656,7 +826,9 @@ class CatalogueResolver:
             scope = self._scope(entry)
             credential = self._credential(entry)
             try:
-                location = self._fetch_tree(entry, rec.commit, scope, credential)
+                location = self._fetch_tree(
+                    entry, rec.commit, scope, credential, record=record
+                )
             except FetchError as exc:
                 raise CatalogueError(
                     entry.name,
