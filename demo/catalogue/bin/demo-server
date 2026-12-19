@@ -106,6 +106,21 @@ catalogue_trusted_signers:
       - $PUBLIC_GIT_URL/acme/eval-steps
       - $PUBLIC_GIT_URL/community/eval-steps
       - $PUBLIC_GIT_URL/granite/core
+# The production profile requires an approval of every release.  bin/promote
+# signs approvals with the org-security key, so org-security is the approver
+# (its key differs from the release signer's, which approval verification
+# requires), scoped like its trusted-signer entry.
+catalogue_approvers:
+  - name: org-security
+    public_key_file: $STATE_DIR/keys/org-security.pub
+    catalogues:
+      - git+file://$git/acme/eval-steps.git
+      - git+file://$git/community/eval-steps.git
+      - git+file://$git/granite/core.git
+    sources:
+      - $PUBLIC_GIT_URL/acme/eval-steps
+      - $PUBLIC_GIT_URL/community/eval-steps
+      - $PUBLIC_GIT_URL/granite/core
 catalogue_record_sources:
   - uri: git+file://$git/acme/eval-steps.git
     sources:
