@@ -186,10 +186,13 @@ class OpenCatalogue:
                     )
                 except ContentHashError as exc:
                     raise CatalogueError(
-                        self.entry.key or entry.uri, f"cannot hash step {name}@{major}: {exc}"
+                        self.entry.key or self.entry.uri,
+                        f"cannot hash step {name}@{major}: {exc}",
                     ) from exc
                 return StepRecord(name, major, step_dir, digest, tuple(images))
-        raise CatalogueError(self.entry.key or entry.uri, f"step {name}@{major} vanished")
+        raise CatalogueError(
+            self.entry.key or self.entry.uri, f"step {name}@{major} vanished"
+        )
 
 
 @dataclass(frozen=True)
@@ -504,7 +507,10 @@ class CatalogueResolver:
         A release pin is verified from its configured record sources, without
         fetching the catalogue tree.  A live ``file://`` catalogue, a
         development pin (a branch or a bare commit) and policy ``off`` need the
-        tree itself, and fetch it here.
+        tree itself, and fetch it here.  The record's identity (catalogue name
+        and source) is checked against the entry even when the record itself
+        comes from the cache: the cache is keyed by uri, version and commit,
+        not by the names the entry claims.
 
         Args:
             entry: The pin.
@@ -522,17 +528,24 @@ class CatalogueResolver:
         if entry.is_file:
             return self._record_file(entry)
         if entry.scheme in ("pypi", "oci"):
-            return self._record_bundle(entry)
-        if scheme not in _GIT_SCHEMES:
-            raise CatalogueError(
-                entry.key or entry.uri,
-                f"unsupported catalogue uri {entry.uri!r}",
-                entry.version,
-                entry.commit,
-            )
-        if entry.is_development_pin or override:
-            return self._record_development_pin(entry, override)
-        return self._record_git(entry)
+            rec = self._record_bundle(entry)
+        else:
+            if scheme not in _GIT_SCHEMES:
+                raise CatalogueError(
+                    entry.key or entry.uri,
+                    f"unsupported catalogue uri {entry.uri!r}",
+                    entry.version,
+                    entry.commit,
+                )
+            if entry.is_development_pin or override:
+                return self._record_development_pin(entry, override)
+            rec = self._record_git(entry)
+        # A record read from the cache was verified, but against the pin it
+        # was cached under: its identity (catalogue name and source) must be
+        # re-checked against this entry, like a freshly verified one is.
+        if rec.record is not None and rec.signer not in (UNVERIFIED, UNRELEASED):
+            check_record_identity(entry, rec.record)
+        return rec
 
     def open_tree(
         self, rec: CatalogueRecord, override: bool = False
@@ -876,7 +889,7 @@ class CatalogueResolver:
             commit=entry.commit,
             key=entry.commit,
             cache_uri=entry.uri,
-            source=getattr(record, "source", "") or "",
+            source=record.source if record is not None else "",
             check_tree=record is not None,
         )
 
@@ -1434,7 +1447,7 @@ class CatalogueResolver:
                 commit=entry.commit,
                 key=key,
                 cache_uri=uri,
-                source=getattr(record, "source", "") or "",
+                source=record.source if record is not None else "",
                 root=root,
                 check_tree=record is not None,
             )

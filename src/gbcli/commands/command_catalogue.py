@@ -1384,7 +1384,7 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch, as_
             key = name or catalogue
         if key == "gb":
             _fail("the catalogue name 'gb' is reserved for the default catalogue")
-        record_source = getattr(record, "source", "")
+        record_source = record.source
         if _is_source_uri(key):
             if not record_source:
                 _fail(
@@ -1544,7 +1544,7 @@ def update(space_yaml, name, records, version, digest, trusts):
     expected = str(
         old_entry.get("catalogue") or ("" if alias_source else old_name) or ""
     )
-    record_source = getattr(record, "source", "")
+    record_source = record.source
     if record.catalogue == "gb":
         _fail("the catalogue name 'gb' is reserved for the default catalogue")
     if expected and record.catalogue != expected:

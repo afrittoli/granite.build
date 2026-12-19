@@ -430,7 +430,7 @@ def check_record_identity(entry: CatalogueEntry, record: Any) -> None:
     catalogue = getattr(record, "catalogue", "")
     alias_source = not entry.catalogue and _is_uri(entry.name)
     name = entry.key or catalogue
-    source = getattr(record, "source", "")
+    source = record.source
     if catalogue == DEFAULT_CATALOGUE:
         raise CatalogueError(
             name,
