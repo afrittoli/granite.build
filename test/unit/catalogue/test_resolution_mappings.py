@@ -259,7 +259,9 @@ def test_disambiguate_by_commit_on_picks_recipe_commit(tmp_path):
     hit = mapped_pool.lookup("s", namespace="acme-eval")
     assert hit is not None
     assert hit.catalogue.entry.key == "acme1"
-    assert hit.catalogue.commit == commit_a
+    # A live file:// tree records no commit of its own: the recipe pin's
+    # commit picks the candidate, but is not stamped on the opened tree.
+    assert hit.catalogue.commit == ""
 
 
 def test_disambiguate_by_commit_ignored_without_recipe_commit(tmp_path):
@@ -631,8 +633,8 @@ def test_build_runner_records_resolved_mappings(tmp_path):
     }
 
 
-def test_write_resolved_mappings_keeps_the_first_record(tmp_path):
-    """A restart does not overwrite the first run's record."""
+def test_write_resolved_mappings_overwrites_an_existing_record(tmp_path):
+    """A restart overwrites the record: the server's own record is the truth."""
     acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
     acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
     pool = _pool_with_aliases(tmp_path, acme1, acme2)
@@ -644,8 +646,10 @@ def test_write_resolved_mappings_keeps_the_first_record(tmp_path):
     SpaceURI.set_catalogues(mapped)
     try:
         mapped.lookup("s", namespace="acme-eval")
-        assert not write_resolved_mappings(build_dir)
+        assert write_resolved_mappings(build_dir)
     finally:
         SpaceURI.set_catalogues(None)
 
-    assert (build_dir / RESOLVED_MAPPINGS_FILE).read_text() == "first: record\n"
+    assert yaml.safe_load((build_dir / RESOLVED_MAPPINGS_FILE).read_text()) == {
+        "acme-eval": {"target": "acme2", "origin": "run-flag"}
+    }
