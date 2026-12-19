@@ -10,6 +10,7 @@ assertions cover what the command wired through; the bad-flag tests run the
 real service, whose strict parse fails before any server contact.
 """
 
+from contextlib import contextmanager
 from unittest import mock
 
 import pytest
@@ -27,19 +28,18 @@ def _invoke(args):
     return CliRunner(mix_stderr=False).invoke(cli, args)
 
 
+@contextmanager
 def _cli_patches():
     """Patch the command module's config and token lookups (no auth needed)."""
     config = mock.MagicMock()
     config.has_github = False
     config.web_ui_url = "http://127.0.0.1:1234"
-    return (
-        mock.patch(
-            "gbcli.commands.command_build.cli_config", return_value=config
-        ),
-        mock.patch(
-            "gbcli.commands.command_build.get_user_token", return_value="token"
-        ),
-    )
+    with mock.patch(
+        "gbcli.commands.command_build.cli_config", return_value=config
+    ), mock.patch(
+        "gbcli.commands.command_build.get_user_token", return_value="token"
+    ):
+        yield
 
 
 @pytest.fixture
@@ -55,8 +55,10 @@ def build_yaml(tmp_path):
 def test_start_passes_catalogue_flags_to_service(build_yaml):
     """--catalogue (repeatable) and --disambiguate-by-commit reach the service."""
     with _cli_patches(), mock.patch(
-        "gbcli.client.client.build_start", return_value="build-id-1"
-    ) as service:
+        "gbcli.commands.command_build.GBClient"
+    ) as gbclient:
+        service = gbclient.Build.return_value.build_start
+        service.return_value = "build-id-1"
         result = _invoke(
             [
                 "start",
@@ -84,8 +86,10 @@ def test_start_passes_catalogue_flags_to_service(build_yaml):
 def test_start_without_catalogue_flags(build_yaml):
     """Without the flags the service gets empty mappings and no by-commit."""
     with _cli_patches(), mock.patch(
-        "gbcli.client.client.build_start", return_value="build-id-1"
-    ) as service:
+        "gbcli.commands.command_build.GBClient"
+    ) as gbclient:
+        service = gbclient.Build.return_value.build_start
+        service.return_value = "build-id-1"
         result = _invoke(
             ["start", "-f", str(build_yaml), "--skip-version-check"]
         )
@@ -151,8 +155,10 @@ def test_start_rejects_duplicate_namespace(build_yaml):
 def test_validate_passes_catalogue_flags_to_service(build_yaml):
     """--catalogue and --disambiguate-by-commit reach the validate service."""
     with _cli_patches(), mock.patch(
-        "gbcli.client.client.build_validate", return_value=("build-id-1", {})
-    ) as service:
+        "gbcli.commands.command_build.GBClient"
+    ) as gbclient:
+        service = gbclient.Build.return_value.build_validate
+        service.return_value = ("build-id-1", {})
         result = _invoke(
             [
                 "validate",

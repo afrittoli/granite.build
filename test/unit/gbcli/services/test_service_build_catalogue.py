@@ -33,8 +33,8 @@ def build_yaml(tmp_path):
 def _submit_build_start(build_yaml, tmp_path, catalogues=(), by_commit=False):
     """Run service build_start with the server contact mocked out.
 
-    Returns the (mock) submit_build call, whose ``build_archive`` kwarg holds
-    the archive the CLI would upload.
+    Returns the (mock) submit_build call; its 4th positional arg is the
+    ``build_archive`` the CLI would upload.
     """
     config = mock.MagicMock()
     config.capabilities.build_update = True
@@ -77,7 +77,7 @@ def _submit_build_start(build_yaml, tmp_path, catalogues=(), by_commit=False):
 
 def _archive_files(submit):
     """The {name: text} entries of the archive submit_build received."""
-    archive = submit.call_args.kwargs["build_archive"]
+    archive = submit.call_args.args[3]
     raw = base64.b64decode(archive)
     with zipfile.ZipFile(io.BytesIO(raw)) as zipf:
         return {
