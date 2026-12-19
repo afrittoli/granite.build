@@ -724,7 +724,9 @@ def test_anonymous_fetch_urls_use_no_token(monkeypatch):
         assert label == "anonymous" and url == "https://git.example.com/acme"
         assert not any(k.startswith("GIT_CONFIG_KEY") for k in env)
         assert "s3cr3t" not in repr(env)
-        assert env["GIT_CONFIG_GLOBAL"]  # no credential helper from user config
+        # No credential env at all; _run_git keeps every git call off the
+        # user's and the system's config, so no credential helper applies.
+        assert env == {}
 
 
 def test_git_override_is_fetched_anonymously_into_the_space_scope(

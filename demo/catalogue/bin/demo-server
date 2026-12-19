@@ -58,6 +58,8 @@ DEPLOYMENT="$SERVER_DIR/deployment.yaml"
 # internal git host over git+http (accepted because 127.0.0.1 is loopback),
 # where bin/seed-repos and bin/promote mirror the public repos (the community
 # repo exists only as a local bare mirror under .state, so it is not mirrored).
+# The plain-http approvals and mirrors are demo-only: loopback, no transport
+# authentication.
 # The development profile fetches the git+file bare mirrors under .state
 # directly: a file: mirror location is refused at configuration time.
 # The approval sources follow the same split: the production profile reads

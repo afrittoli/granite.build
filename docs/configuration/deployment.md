@@ -169,6 +169,12 @@ A catalogue can also be pinned as a wheel on a Python index or as an OCI artifac
   digest is refused. The registry is reached over `https://`, or plain `http://` on `localhost` and
   `127.0.0.1`. A `digest` field, when given, must equal the URI's.
 
+Plain-HTTP fetches — `pypi+http` pins, plain-`http` OCI registries, and `git+http` catalogue pins and
+mirror locations — are allowed only on loopback hosts (`localhost`, `127.0.0.1`, `::1`): plain HTTP
+carries no transport security, so it is trusted only where the network is the machine itself.
+`localhost` is trusted to resolve to a loopback address; in production, name `127.0.0.1` or `::1`
+explicitly so the allowlist cannot be satisfied by a host where `localhost` resolves elsewhere.
+
 `commit` stays required for both. Signers' and approvers' `catalogues:` lists and the `uri` of a
 `catalogue_record_sources` entry name the identity URI: the pin's URI without `==<version>` or
 `@<digest>`. The index or registry host, and every record source, approval source, redirect,

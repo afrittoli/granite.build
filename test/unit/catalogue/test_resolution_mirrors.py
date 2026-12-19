@@ -15,6 +15,7 @@ PyPI index and the in-process fake registry.  Nothing here touches the
 network.
 """
 
+import os
 import shutil
 
 import pytest
@@ -460,6 +461,16 @@ def test_fetch_urls_builds_http_attempts_for_loopback_only():
         _fetch_urls("git+http://mirror.example.com/acme/eval-steps.git")
 
 
+def test_fetch_urls_brackets_an_ipv6_loopback_host():
+    from gbserver.catalogue.store import _fetch_urls
+
+    # urlparse strips the brackets of an IPv6 host; the built URL needs
+    # them back to be a valid netloc.
+    attempts = _fetch_urls("git+http://[::1]:8080/r.git")
+    assert attempts
+    assert all(url == "http://[::1]:8080/r.git" for _, url, _ in attempts)
+
+
 # -- configuration ----------------------------------------------------------
 
 
@@ -591,6 +602,46 @@ def test_git_env_disables_redirects_and_keeps_other_config(tmp_path, monkeypatch
     assert env["GIT_CONFIG_VALUE_0"] == "Authorization: Basic x"
     assert env["GIT_CONFIG_KEY_1"] == "http.followRedirects"
     assert env["GIT_CONFIG_VALUE_1"] == "false"
+
+
+def test_git_env_never_reads_the_user_or_system_config(tmp_path, monkeypatch):
+    from gbserver.catalogue import store as store_module
+
+    calls = []
+
+    class Done:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def fake_run(argv, cwd, env, capture_output, timeout, check):
+        calls.append(env)
+        return Done()
+
+    monkeypatch.setattr(store_module.subprocess, "run", fake_run)
+    store_module._run_git(["fetch"], tmp_path, {})
+    # Every git call, anonymous or credentialed, runs without the server
+    # user's ~/.gitconfig or the system one, so a url.*.insteadOf there can
+    # never rewrite a loopback URL to a remote host.
+    assert calls[-1]["GIT_CONFIG_GLOBAL"] == os.devnull
+    assert calls[-1]["GIT_CONFIG_NOSYSTEM"] == "1"
+    # A credential's env entries still travel to git untouched.
+    credential = {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.https://mirror.example.com/.extraHeader",
+        "GIT_CONFIG_VALUE_0": "Authorization: Basic x",
+    }
+    store_module._run_git(["fetch"], tmp_path, credential)
+    assert calls[-1]["GIT_CONFIG_GLOBAL"] == os.devnull
+    assert calls[-1]["GIT_CONFIG_NOSYSTEM"] == "1"
+    # The credential's entry survives (followRedirects is appended after it,
+    # as the redirect test above checks).
+    assert (
+        calls[-1]["GIT_CONFIG_KEY_0"]
+        == "http.https://mirror.example.com/.extraHeader"
+    )
+    assert calls[-1]["GIT_CONFIG_VALUE_0"] == "Authorization: Basic x"
+    assert calls[-1]["GIT_CONFIG_COUNT"] == "2"
 
 
 def test_git_allows_http_only_for_a_loopback_url(tmp_path, monkeypatch):

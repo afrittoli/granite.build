@@ -92,6 +92,8 @@ ensure_server() { bash "$DEMO_BIN/demo-server" start; }
 
 # prod ARGS... -- the demo gbserver under the "production" profile
 # (development_server: false, approval required, catalogue mirrors).
+# The plain-http approvals and mirrors are demo-only: loopback, no transport
+# authentication.
 prod() { DEMO_SERVER_PROFILE=production bash "$DEMO_BIN/demo-server" "$@"; }
 
 # gb_prod ARGS... -- this checkout's CLI, talking to the production server.

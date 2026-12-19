@@ -65,7 +65,11 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 def is_loopback_host(host: str) -> bool:
-    """Whether ``host`` is loopback (``git+http`` is allowed only there)."""
+    """Whether ``host`` is loopback (``git+http`` is allowed only there).
+
+    ``localhost`` is trusted to resolve to a loopback address; production
+    should name ``127.0.0.1`` or ``::1`` instead.
+    """
     return (host or "").strip().lower() in _LOOPBACK_HOSTS
 
 #: The store scope of a public catalogue's trees: shared by every space.
@@ -123,10 +127,15 @@ def _allowed_protocols(args: List[str]) -> str:
 def _run_git(args: List[str], cwd: Path, env: Mapping[str, str]) -> bytes:
     full_env = {
         **os.environ,
-        # Never prompt, never read a user's config, only the transports we use.
+        # Never prompt, never read a user's or the system's git config (a
+        # url.*.insteadOf there could rewrite a loopback URL to a remote
+        # host), only the transports we use.  Credentials still work: they
+        # travel in the GIT_CONFIG_KEY_n/VALUE_n env entries, which git
+        # reads regardless of the config files being off.
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_ALLOW_PROTOCOL": _allowed_protocols(args),
         "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
         **env,
     }
     # An allowed host must not redirect git to a disallowed one: no
@@ -163,11 +172,6 @@ def _run_git(args: List[str], cwd: Path, env: Mapping[str, str]) -> bytes:
     return done.stdout
 
 
-#: The environment of an anonymous fetch: no user or global git config, so no
-#: credential helper can supply a token.
-_ANONYMOUS_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-
-
 def _fetch_urls(
     uri: str, credential: Optional[GitToken] = None, anonymous: bool = False
 ) -> List[Tuple]:
@@ -191,13 +195,18 @@ def _fetch_urls(
     if parsed.scheme == "git+file":
         return [("file", "file://" + path, {})]
     host = parsed.hostname or ""
-    netloc = host + (f":{parsed.port}" if parsed.port else "")
+    # urlparse strips the brackets of an IPv6 host; a URL netloc needs them.
+    bracketed = f"[{host}]" if ":" in host else host
+    netloc = bracketed + (f":{parsed.port}" if parsed.port else "")
     https_url = f"https://{netloc}{path}"
     attempts: List[Tuple] = []
     if anonymous:
         if parsed.scheme not in ("git+https", "git+ssh"):
             raise FetchError(f"unsupported catalogue uri scheme {parsed.scheme!r}")
-        return [("anonymous", https_url, dict(_ANONYMOUS_ENV))]
+        # Anonymous: no credential env at all.  _run_git keeps every fetch
+        # off the user's and the system's git config, so no credential
+        # helper or insteadOf rewrite applies here either.
+        return [("anonymous", https_url, {})]
 
     def remote_attempts(url: str) -> None:
         if credential is not None:
