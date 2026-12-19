@@ -268,7 +268,12 @@ class SpaceURI(URI):
         env_class = getattr(tl, "current_env_class_name", None)
         env_subtype = getattr(tl, "current_env_subtype", None)
         implements = f"{hit.step.name}@{hit.step.major}"
-        where = f"catalogue {hit.catalogue.entry.name!r}"
+        where = (
+            f"catalogue {hit.catalogue.entry.key"
+            f" or (hit.catalogue.record.catalogue"
+            f" if hit.catalogue.record is not None"
+            f" else hit.catalogue.entry.uri)!r}"
+        )
         image_ref = image_ref_for(hit.step.images)
         # (impl dir, its step-template.yaml when it has no step.yaml)
         candidates: List[Tuple[Path, Optional[Path]]] = [

@@ -406,9 +406,11 @@ def check_record_identity(entry: CatalogueEntry, record: Any) -> None:
     """Check that a verified release ``record`` is a release of ``entry``.
 
     The record's ``catalogue`` name must equal the entry's ``catalogue`` when
-    given, else the entry's ``name`` (a local key, not a source URI); the
-    record's ``source``, when the entry pins one, must equal it (a record
-    with no ``source``, schema v1, matches no entry that pins one).
+    given, else the entry's ``name`` when that is a local key (not a source
+    URI).  The record's ``source``, when the entry pins one, must equal it
+    (a record with no ``source``, schema v1, matches no entry that pins
+    one); an entry keyed by its source URI (``name`` a URI, no ``catalogue``)
+    is checked the same way, against its key.
 
     Called where the record has been verified, on every channel, whatever
     local key the entry is filed under; an entry with neither ``catalogue``
@@ -424,18 +426,20 @@ def check_record_identity(entry: CatalogueEntry, record: Any) -> None:
             the message says how to alias the catalogue when the entry is
             keyed by a local name.
     """
-    expected = entry.catalogue or entry.name
+    alias_source = not entry.catalogue and _is_uri(entry.name)
+    expected = entry.catalogue or ("" if alias_source else entry.name)
     name = entry.key or getattr(record, "catalogue", "")
+    source = getattr(record, "source", "")
     if expected and record.catalogue != expected:
         reason = f"record names catalogue {record.catalogue}, not {expected}"
         if not entry.catalogue and entry.name:
             reason += f"; to alias it, add catalogue: {record.catalogue}"
         raise CatalogueError(name, reason, entry.version, entry.commit)
-    source = getattr(record, "source", "")
-    if entry.source and source != entry.source:
+    pinned_source = entry.source or (entry.name if alias_source else "")
+    if pinned_source and source != pinned_source:
         raise CatalogueError(
             name,
-            f"record names source {source or 'no source'}, not {entry.source}",
+            f"record names source {source or 'no source'}, not {pinned_source}",
             entry.version,
             entry.commit,
         )

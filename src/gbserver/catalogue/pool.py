@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import yaml
+
 from gbcommon.catalogue.release import StepRecord
 from gbserver.catalogue.config import CatalogueEntry, check_catalogue_key
 from gbserver.catalogue.errors import CatalogueError
@@ -134,6 +136,19 @@ def _recorded_key(entry: CatalogueEntry) -> str:
     return entry.key or entry.uri
 
 
+def _tree_catalogue_name(root: Path) -> str:
+    """The ``name`` of a catalogue tree's ``catalogue.yaml``, or "".
+
+    A live ``file://`` working tree has no release record; its catalogue.yaml
+    names the catalogue it holds.
+    """
+    try:
+        data = yaml.safe_load((Path(root) / "catalogue.yaml").read_text("utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return ""
+    return str(data.get("name") or "") if isinstance(data, dict) else ""
+
+
 class CataloguePool:
     """The ordered ``catalogues:`` of one space, a build's step overrides and recipe.
 
@@ -152,6 +167,8 @@ class CataloguePool:
         resolver: CatalogueResolver,
         overrides: Optional[Dict[str, CatalogueEntry]] = None,
         recipe: Optional[Recipe] = None,
+        mappings: Optional[Dict[str, str]] = None,
+        by_commit: bool = False,
     ) -> None:
         """Create the pool; nothing is fetched until the first lookup.
 
@@ -163,11 +180,19 @@ class CataloguePool:
             recipe: The build's recipe, consulted after ``overrides`` for the
                 steps it pins.  Use :meth:`with_recipe`, which checks that the
                 space lists every uri the recipe pins.
+            mappings: The namespace mappings in force, ``{namespace: key or
+                source uri}``: the build's ``--catalogue`` flags over the
+                space's ``catalogue_mappings:``.
+            by_commit: Whether ``--disambiguate-by-commit`` was given: a
+                recipe-pinned step may then pick the candidate whose record
+                phase matches the recipe's commit.
         """
         self.entries = list(entries)
         self.resolver = resolver
         self.overrides: Dict[str, CatalogueEntry] = dict(overrides or {})
         self.recipe = recipe
+        self.mappings: Dict[str, str] = dict(mappings or {})
+        self.by_commit = bool(by_commit)
         # Space pins by their key (``name``, else ``catalogue``, else the
         # record's catalogue name once the record is loaded); override
         # entries by the entry itself, since two builds on one thread may
@@ -181,18 +206,34 @@ class CataloguePool:
         # from the space's and were already reported.
         self._recipe_used: Set[str] = set()
         self._recipe_warned: Set[str] = set()
+        # The namespaces a lookup resolved, and what each resolved to, for
+        # the build's record (see :meth:`resolved_mappings`).
+        self._resolved_namespaces: Dict[str, Dict[str, str]] = {}
 
     def _derive(
         self,
         overrides: Optional[Dict[str, CatalogueEntry]],
         recipe: Optional[Recipe],
+        mappings: Optional[Dict[str, str]] = None,
+        by_commit: Optional[bool] = None,
     ) -> "CataloguePool":
-        """A pool over the same pins and resolver that shares the opened catalogues."""
-        pool = CataloguePool(self.entries, self.resolver, overrides, recipe)
+        """A pool over the same pins and resolver that shares the opened catalogues.
+
+        ``mappings`` and ``by_commit`` default to this pool's.
+        """
+        pool = CataloguePool(
+            self.entries,
+            self.resolver,
+            overrides,
+            recipe,
+            self.mappings if mappings is None else mappings,
+            self.by_commit if by_commit is None else by_commit,
+        )
         pool._opened = self._opened
         pool._derived_keys = self._derived_keys
         pool._opened_overrides = self._opened_overrides
         pool._opened_recipe = self._opened_recipe
+        pool._resolved_namespaces = self._resolved_namespaces
         if recipe is self.recipe:
             pool._recipe_used = self._recipe_used
             pool._recipe_warned = self._recipe_warned
@@ -227,6 +268,41 @@ class CataloguePool:
         if self.recipe is None:
             return self
         return self._derive(self.overrides, None)
+
+    def with_mappings(
+        self, mappings: Dict[str, str], by_commit: bool = False
+    ) -> "CataloguePool":
+        """A pool over the same pins and resolver that resolves namespaces
+        per ``mappings``, with ``--disambiguate-by-commit`` when given.
+
+        The new pool shares this pool's opened catalogues, so a pin opened by
+        either is not opened again.
+        """
+        return self._derive(
+            self.overrides,
+            self.recipe,
+            mappings=dict(mappings or {}),
+            by_commit=by_commit,
+        )
+
+    def without_mappings(self) -> "CataloguePool":
+        """A pool over the same pins and resolver, without namespace mappings."""
+        if not self.mappings and not self.by_commit:
+            return self
+        return self._derive(
+            self.overrides, self.recipe, mappings={}, by_commit=False
+        )
+
+    def resolved_mappings(self) -> Dict[str, Dict[str, str]]:
+        """The namespaces this pool resolved, and what each resolved to.
+
+        Returns:
+            ``{namespace: {key, source, origin, target}}`` for every
+            namespace a lookup resolved, ``origin`` one of ``run-flag``,
+            ``space-default``, ``commit`` and ``unambiguous``.  Empty while
+            no namespace has been resolved.
+        """
+        return dict(self._resolved_namespaces)
 
     def resolved_commits(self) -> Dict[str, Dict[str, Dict[str, str]]]:
         """The commit each branch this pool followed resolved to.
@@ -291,6 +367,8 @@ class CataloguePool:
             self.resolver,
             {step: at_commit(e, overrides, step) for step, e in self.overrides.items()},
             self.recipe,
+            self.mappings,
+            self.by_commit,
         )
 
     def validate(self) -> None:
@@ -363,14 +441,19 @@ class CataloguePool:
     def _derived_key(self, entry: CatalogueEntry, opened: OpenCatalogue) -> str:
         """The key a keyless entry takes from its release record.
 
-        The record's ``catalogue`` name, refused when it is reserved or
-        another entry of the space already holds it.
+        The record's ``catalogue`` name — or, for a live ``file://`` working
+        tree with no record, the ``name`` of its ``catalogue.yaml`` — refused
+        when it is reserved or another entry of the space already holds it.
 
         Raises:
             CatalogueError: When the record names no catalogue, the reserved
                 ``gb``, or a key another entry took.
         """
-        name = opened.record.catalogue if opened.record is not None else ""
+        name = (
+            opened.record.catalogue
+            if opened.record is not None
+            else _tree_catalogue_name(opened.root)
+        )
         if not name:
             raise CatalogueError(
                 entry.uri,
@@ -460,7 +543,7 @@ class CataloguePool:
         majors = opened.majors(name)
         have = f"it has majors {majors}" if majors else "it has no such step"
         return CatalogueError(
-            entry.name,
+            entry.key or entry.uri,
             f"recipe {recipe.name} pins {name}@{major} to {pin.entry.name} "
             f"{pin.entry.version or pin.entry.uri}, which does not have it; {have}",
             entry.version,
@@ -586,11 +669,11 @@ class CataloguePool:
                 return CatalogueHit(opened, step)
             majors = opened.majors(name)
             if majors:
-                known_majors[entry.name] = majors
+                known_majors[entry.key or entry.uri] = majors
                 holder = holder or entry
         if holder is not None:
             raise CatalogueError(
-                holder.name,
+                holder.key or holder.uri,
                 f"step {name} has no major {major}; available: "
                 + ", ".join(f"{c}: {m}" for c, m in known_majors.items()),
                 holder.version,
