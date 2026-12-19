@@ -176,8 +176,10 @@ def install_recorded_commits(build_dir: Path) -> Dict[str, Any]:
     """Serve the branch commits an earlier run of this build recorded.
 
     Replaces the thread's catalogue pool with one that opens each recorded
-    branch pin and ``@<branch>`` override at its recorded commit.  Nothing
-    changes when the build directory holds no record (a first run).
+    branch pin and ``@<branch>`` override at its recorded commit, and re-runs
+    the record phase: unchanged entries reuse the records already read, while
+    a pin whose commit changed is verified again.  Nothing changes when the
+    build directory holds no record (a first run).
 
     Args:
         build_dir: The build's directory.

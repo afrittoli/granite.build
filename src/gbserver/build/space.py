@@ -319,10 +319,12 @@ class Space:
     def _set_catalogues(self: Self) -> None:
         """Pin the space's ``catalogues:`` for step resolution, if the server allows.
 
-        With ``catalogues_enabled`` off, the list is ignored with a warning.  The
-        catalogues are fetched and verified when a step first resolves from them
-        (build validation), not here, so a broken pin fails that build rather
-        than every use of the space.
+        With ``catalogues_enabled`` off, the list is ignored with a warning.
+        Every pin's release record is read and verified here, so a space with
+        an untrusted signature, a missing approval or a record naming another
+        commit fails to load.  Trees are not fetched: a missing or damaged
+        tree fails only a build that resolves a step from it (``gb build
+        validate`` opens the trees too).
         """
         listed = self.space_config.catalogues
         if not listed:
@@ -342,16 +344,16 @@ class Space:
         # Only the space's own secrets: a user's must never fetch a catalogue.
         # The space's name scopes the store of the trees its private
         # catalogues fetch, so no other space reads them.
-        SpaceURI.set_catalogues(
-            CataloguePool(
-                entries,
-                CatalogueResolver(
-                    settings,
-                    secrets=self.space_only_secrets,
-                    space_name=self.space_config.name,
-                ),
-            )
+        pool = CataloguePool(
+            entries,
+            CatalogueResolver(
+                settings,
+                secrets=self.space_only_secrets,
+                space_name=self.space_config.name,
+            ),
         )
+        pool.load_records()
+        SpaceURI.set_catalogues(pool)
 
     def unpack_dir(self: Self) -> Path:
         """This space's private dir for its unpacked db:// snapshots."""

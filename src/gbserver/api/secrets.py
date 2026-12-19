@@ -119,7 +119,7 @@ def _build_space_secret_manager(space: StoredSpace):
     from gbserver.spaces.local_secrets_isolation import load_space_config
     from gbserver.spacesecretmanager.spacesecretmanager import SpaceSecretManager
 
-    space_config = load_space_config(space.get_space_uri())
+    space_config = load_space_config(space.get_space_uri(), row=space)
 
     SpaceSecretManager.load_spacesecretmanagers()
     # space_name is space.yaml's name, not the registered name: standalone

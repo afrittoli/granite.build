@@ -34,7 +34,11 @@ from gbserver.catalogue.recipe import (
     parse_recipe,
     read_recipe,
 )
-from gbserver.catalogue.resolver import CatalogueResolver, OpenCatalogue
+from gbserver.catalogue.resolver import (
+    CatalogueRecord,
+    CatalogueResolver,
+    OpenCatalogue,
+)
 from gbserver.catalogue.settings import (
     catalogue_settings,
     override_catalogue_settings,
@@ -55,6 +59,7 @@ __all__ = [
     "CatalogueError",
     "CatalogueHit",
     "CataloguePool",
+    "CatalogueRecord",
     "CatalogueResolver",
     "CatalogueStore",
     "OpenCatalogue",
