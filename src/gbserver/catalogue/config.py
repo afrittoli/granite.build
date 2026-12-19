@@ -24,6 +24,18 @@ _REPOSITORY_SEGMENT_RE = re.compile(r"[a-z0-9]+([._-][a-z0-9]+)*")
 #: Hosts a ``pypi+http`` pin and a plain-HTTP OCI registry may be on.
 _LOCAL_HTTP_HOSTS = ("localhost", "127.0.0.1")
 
+#: The reserved name of the default catalogue (the space's own ``steps/``,
+#: ``base_uris`` and the builtins): no ``catalogues:`` entry may be keyed it,
+#: and no record may name it.
+DEFAULT_CATALOGUE = "gb"
+
+
+def _is_uri(value: str) -> bool:
+    """Whether a ``name`` or ``source`` is a URI (an alias may be one)."""
+    return "://" in value and not any(
+        c.isspace() or c == "\\" or ord(c) < 0x20 for c in value
+    )
+
 
 class CatalogueEntry(BaseModel):
     """One pinned catalogue of a space, or a development pin.
@@ -34,7 +46,10 @@ class CatalogueEntry(BaseModel):
     ``version`` (a ``--with-step`` override); neither is verified.
 
     Attributes:
-        name: The local name, used in messages and lineage.
+        name: The local key the entry is filed under: a local name, or the
+            entry's source URI (an alias by source).  Empty when the key is
+            the record's ``catalogue`` name (or, with ``catalogue`` empty
+            too, is taken from the record when it is loaded).
         uri: ``file:///abs/path`` (development server only), ``git+https://...``,
             ``git+ssh://...``, ``git+file:///abs/path/to/bare.git``,
             ``pypi+https://<host>[:port]/<simple path>/<package>==<version>``
@@ -52,24 +67,56 @@ class CatalogueEntry(BaseModel):
             already holds (must match it when given).  Unused otherwise.
         branch: A branch of a git catalogue to follow (development pin);
             empty for a release pin.
+        catalogue: The catalogue name the release record must have (the
+            record's ``catalogue``); written by ``gb catalogue add``.  Empty
+            for a development pin, or when the name is checked against
+            ``name`` instead.
+        source: The source repository the release record must name (the
+            record's ``source``, a canonical git URI); written by
+            ``gb catalogue add``.  Empty when the entry does not pin one.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    name: str
+    name: str = ""
     uri: str
     version: str = ""
     commit: str = ""
     credential: str = ""
     digest: str = ""
     branch: str = ""
+    catalogue: str = ""
+    source: str = ""
 
     @field_validator("name")
     @classmethod
     def _check_name(cls, value: str) -> str:
-        if not _NAME_RE.fullmatch(value):
+        if value and not _NAME_RE.fullmatch(value) and not _is_uri(value):
             raise ValueError(f"invalid catalogue name {value!r}")
         return value
+
+    @field_validator("catalogue")
+    @classmethod
+    def _check_catalogue(cls, value: str) -> str:
+        if value and not _NAME_RE.fullmatch(value):
+            raise ValueError(f"invalid catalogue name {value!r}")
+        return value
+
+    @field_validator("source")
+    @classmethod
+    def _check_source(cls, value: str) -> str:
+        if value and any(c.isspace() or c == "\\" or ord(c) < 0x20 for c in value):
+            raise ValueError(f"invalid catalogue source {value!r}")
+        return value
+
+    @property
+    def key(self) -> str:
+        """The local key the entry is filed under: ``name``, else ``catalogue``.
+
+        An entry with neither takes its key from its release record when the
+        record is loaded (the record's ``catalogue`` name).
+        """
+        return self.name or self.catalogue
 
     @field_validator("version")
     @classmethod
@@ -294,7 +341,9 @@ def check_bundle_pin(entry: CatalogueEntry) -> BundlePin:
     """
 
     def fail(reason: str) -> CatalogueError:
-        return CatalogueError(entry.name, reason, entry.version, entry.commit)
+        return CatalogueError(
+            entry.key or entry.uri, reason, entry.version, entry.commit
+        )
 
     try:
         pin = parse_bundle_uri(entry.uri)
@@ -312,13 +361,96 @@ def check_bundle_pin(entry: CatalogueEntry) -> BundlePin:
     return pin
 
 
+def check_catalogue_key(
+    key: str,
+    space_name: str = "",
+    version: Optional[str] = "",
+    commit: Optional[str] = "",
+    taken: bool = False,
+) -> None:
+    """Refuse a catalogue key that is reserved, or that another entry took.
+
+    Args:
+        key: The local key an entry is (or would be) filed under.
+        space_name: The name of the space whose catalogues are loaded, for
+            the message; empty when unknown.
+        version: The pinned version, for the message.
+        commit: The pinned commit, for the message.
+        taken: Whether another entry of the space already holds the key.
+
+    Raises:
+        CatalogueError: When ``key`` is :data:`DEFAULT_CATALOGUE` (reserved
+            for the default catalogue) or already taken; the message says how
+            to alias the new entry instead.
+    """
+    if key == DEFAULT_CATALOGUE:
+        raise CatalogueError(
+            key,
+            f"the catalogue name {DEFAULT_CATALOGUE!r} is reserved for the "
+            "default catalogue",
+            version,
+            commit,
+        )
+    if taken:
+        where = f"space {space_name}" if space_name else "this space"
+        raise CatalogueError(
+            key,
+            f"catalogue name {key} is taken in {where}; alias the new one "
+            "with name: <local> or name: <source uri>",
+            version,
+            commit,
+        )
+
+
+def check_record_identity(entry: CatalogueEntry, record: Any) -> None:
+    """Check that a verified release ``record`` is a release of ``entry``.
+
+    The record's ``catalogue`` name must equal the entry's ``catalogue`` when
+    given, else the entry's ``name`` (a local key, not a source URI); the
+    record's ``source``, when the entry pins one, must equal it (a record
+    with no ``source``, schema v1, matches no entry that pins one).
+
+    Called where the record has been verified, on every channel, whatever
+    local key the entry is filed under; an entry with neither ``catalogue``
+    nor ``name`` takes its key from the record instead of being checked.
+
+    Args:
+        entry: The pin.
+        record: The verified release record (``ReleaseRecord``-shaped: a
+            ``catalogue`` name and, from schema v2, a ``source``).
+
+    Raises:
+        CatalogueError: When the record names another catalogue or source;
+            the message says how to alias the catalogue when the entry is
+            keyed by a local name.
+    """
+    expected = entry.catalogue or entry.name
+    name = entry.key or getattr(record, "catalogue", "")
+    if expected and record.catalogue != expected:
+        reason = f"record names catalogue {record.catalogue}, not {expected}"
+        if not entry.catalogue and entry.name:
+            reason += f"; to alias it, add catalogue: {record.catalogue}"
+        raise CatalogueError(name, reason, entry.version, entry.commit)
+    source = getattr(record, "source", "")
+    if entry.source and source != entry.source:
+        raise CatalogueError(
+            name,
+            f"record names source {source or 'no source'}, not {entry.source}",
+            entry.version,
+            entry.commit,
+        )
+
+
 def parse_catalogue_entries(
     raw: Optional[List[Any]], development_server: Optional[bool] = None
 ) -> List[CatalogueEntry]:
     """Validate a space.yaml ``catalogues:`` list.
 
     A git catalogue must pin both ``version`` and ``commit``, or give only
-    ``branch``; names must be unique.
+    ``branch``; keys (``name``, else ``catalogue``) must be unique and none
+    may be the reserved ``gb``.  An entry with neither ``name`` nor
+    ``catalogue`` is allowed here: it takes its key from its release record
+    when the record is loaded, where the key is checked again.
 
     Args:
         raw: The list as loaded from YAML (None when absent).
@@ -330,12 +462,17 @@ def parse_catalogue_entries(
         The entries, in order.
 
     Raises:
-        CatalogueError: If an entry is malformed.
+        CatalogueError: If an entry is malformed, its key is reserved or
+            duplicate.
     """
     entries: List[CatalogueEntry] = []
     seen = set()
     for index, item in enumerate(raw or []):
-        label = item.get("name", f"#{index}") if isinstance(item, dict) else f"#{index}"
+        label = (
+            str(item.get("name") or item.get("catalogue") or f"#{index}")
+            if isinstance(item, dict)
+            else f"#{index}"
+        )
         try:
             entry = CatalogueEntry.model_validate(item)
         except ValueError as exc:
@@ -347,28 +484,33 @@ def parse_catalogue_entries(
         if entry.branch:
             if entry.scheme != "git":
                 raise CatalogueError(
-                    entry.name, "branch applies to git catalogues only"
+                    entry.key, "branch applies to git catalogues only"
                 )
             if entry.version or entry.commit:
                 raise CatalogueError(
-                    entry.name,
+                    entry.key,
                     "give either branch, or version and commit, not both",
                     entry.version,
                     entry.commit,
                 )
             if development_server is False:
                 raise CatalogueError(
-                    entry.name,
+                    entry.key,
                     f"branch pin {entry.branch!r} is accepted only by a "
                     "development server: a branch head is unreleased and unsigned",
                 )
         elif not entry.is_file and not (entry.version and entry.commit):
             raise CatalogueError(
-                entry.name,
+                entry.key,
                 "a git catalogue must pin both version and commit, or a branch",
             )
-        if entry.name in seen:
-            raise CatalogueError(entry.name, "duplicate catalogue name")
-        seen.add(entry.name)
+        if entry.key:
+            check_catalogue_key(
+                entry.key,
+                version=entry.version,
+                commit=entry.commit,
+                taken=entry.key in seen,
+            )
+            seen.add(entry.key)
         entries.append(entry)
     return entries

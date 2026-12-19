@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from gbcommon.catalogue.release import StepRecord
-from gbserver.catalogue.config import CatalogueEntry
+from gbserver.catalogue.config import CatalogueEntry, check_catalogue_key
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.recipe import Recipe, RecipePin
 from gbserver.catalogue.resolver import CatalogueResolver, OpenCatalogue
@@ -71,7 +71,12 @@ class CatalogueHit:
         entry = self.catalogue.entry
         unreleased = self.catalogue.unreleased
         record: Dict[str, Any] = {
-            "catalogue": entry.name,
+            "catalogue": entry.key
+            or (
+                self.catalogue.record.catalogue
+                if self.catalogue.record is not None
+                else entry.name
+            ),
             "uri": scrub_url_credentials(entry.uri),
             "access": "private" if entry.is_private else "public",
             "version": "" if unreleased else entry.version,
@@ -119,6 +124,16 @@ class CatalogueHit:
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 
 
+def _recorded_key(entry: CatalogueEntry) -> str:
+    """The key an entry's resolved branch commit is recorded under.
+
+    The entry's key, else its uri: an entry with no key of its own (its
+    record names the catalogue) cannot be keyed before it is opened, and the
+    uri plus branch already name the pin uniquely.
+    """
+    return entry.key or entry.uri
+
+
 class CataloguePool:
     """The ordered ``catalogues:`` of one space, a build's step overrides and recipe.
 
@@ -153,10 +168,13 @@ class CataloguePool:
         self.resolver = resolver
         self.overrides: Dict[str, CatalogueEntry] = dict(overrides or {})
         self.recipe = recipe
-        # Space pins by name; override entries by the entry itself, since
-        # two builds on one thread may override a step with different uris;
-        # recipe pins by the release they open.
+        # Space pins by their key (``name``, else ``catalogue``, else the
+        # record's catalogue name once the record is loaded); override
+        # entries by the entry itself, since two builds on one thread may
+        # override a step with different uris; recipe pins by the release
+        # they open.
         self._opened: Dict[str, OpenCatalogue] = {}
+        self._derived_keys: Dict[CatalogueEntry, str] = {}
         self._opened_overrides: Dict[CatalogueEntry, OpenCatalogue] = {}
         self._opened_recipe: Dict[CatalogueEntry, OpenCatalogue] = {}
         # The recipe steps a lookup served, and those whose release differs
@@ -172,6 +190,7 @@ class CataloguePool:
         """A pool over the same pins and resolver that shares the opened catalogues."""
         pool = CataloguePool(self.entries, self.resolver, overrides, recipe)
         pool._opened = self._opened
+        pool._derived_keys = self._derived_keys
         pool._opened_overrides = self._opened_overrides
         pool._opened_recipe = self._opened_recipe
         if recipe is self.recipe:
@@ -213,9 +232,10 @@ class CataloguePool:
         """The commit each branch this pool followed resolved to.
 
         Returns:
-            ``{"catalogues": {name: pin}, "overrides": {step: pin}}``, each pin
-            ``{uri, branch, commit}``, for the space's branch pins and the
-            ``@<branch>`` overrides opened so far.  Empty sections are left out.
+            ``{"catalogues": {key: pin}, "overrides": {step: pin}}``, each pin
+            ``{uri, branch, commit}``, for the space's branch pins (keyed by
+            the entry's key, else its uri) and the ``@<branch>`` overrides
+            opened so far.  Empty sections are left out.
         """
 
         def pin(opened: OpenCatalogue) -> Dict[str, str]:
@@ -224,8 +244,8 @@ class CataloguePool:
 
         result: Dict[str, Dict[str, Dict[str, str]]] = {}
         catalogues = {
-            name: pin(opened)
-            for name, opened in self._opened.items()
+            _recorded_key(opened.entry): pin(opened)
+            for opened in self._opened.values()
             if opened.entry.branch and opened.commit
         }
         overrides = {}
@@ -267,7 +287,7 @@ class CataloguePool:
         catalogues = recorded.get("catalogues") or {}
         overrides = recorded.get("overrides") or {}
         return CataloguePool(
-            [at_commit(e, catalogues, e.name) for e in self.entries],
+            [at_commit(e, catalogues, _recorded_key(e)) for e in self.entries],
             self.resolver,
             {step: at_commit(e, overrides, step) for step, e in self.overrides.items()},
             self.recipe,
@@ -313,14 +333,59 @@ class CataloguePool:
         return warnings
 
     def _open(self, entry: CatalogueEntry) -> OpenCatalogue:
-        cached = self._opened.get(entry.name)
+        key = entry.key or self._derived_keys.get(entry, "")
+        cached = self._opened.get(key) if key else None
         if cached is not None:
+            if cached.entry != entry:
+                # Two entries of one space filed under one key; the parse of
+                # the space's catalogues refuses this, a hand-built pool may
+                # not.
+                check_catalogue_key(
+                    key,
+                    self.resolver.space_name,
+                    entry.version,
+                    entry.commit,
+                    taken=True,
+                )
             return cached
         opened = self.resolver.open(entry)
         # A live catalogue is read again at every resolution.
-        if not opened.live:
-            self._opened[entry.name] = opened
+        if opened.live:
+            return opened
+        if not key:
+            # An entry with no key of its own takes it from its record,
+            # where it is checked like an entry's own key.
+            key = self._derived_key(entry, opened)
+            self._derived_keys[entry] = key
+        self._opened[key] = opened
         return opened
+
+    def _derived_key(self, entry: CatalogueEntry, opened: OpenCatalogue) -> str:
+        """The key a keyless entry takes from its release record.
+
+        The record's ``catalogue`` name, refused when it is reserved or
+        another entry of the space already holds it.
+
+        Raises:
+            CatalogueError: When the record names no catalogue, the reserved
+                ``gb``, or a key another entry took.
+        """
+        name = opened.record.catalogue if opened.record is not None else ""
+        if not name:
+            raise CatalogueError(
+                entry.uri,
+                "the catalogue record names no catalogue",
+                "",
+                opened.commit,
+            )
+        check_catalogue_key(
+            name,
+            self.resolver.space_name,
+            entry.version,
+            entry.commit or opened.commit,
+            taken=name in self._opened,
+        )
+        return name
 
     def _open_override(self, entry: CatalogueEntry) -> OpenCatalogue:
         cached = self._opened_overrides.get(entry)
@@ -422,7 +487,9 @@ class CataloguePool:
         if step is None:
             raise self._missing_step(recipe, pin, opened, name, pinned)
         self._recipe_used.add(name)
-        space_opened = self._opened.get(space_entry.name)
+        space_opened = self._opened.get(
+            space_entry.key or self._derived_keys.get(space_entry, "")
+        )
         space_commit = space_opened.commit if space_opened is not None else ""
         if (
             not space_entry.is_file

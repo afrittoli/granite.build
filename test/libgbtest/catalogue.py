@@ -87,12 +87,17 @@ class ReleasedCatalogue:
     signature: str
 
     def entry(self, name: str) -> dict:
-        """A space.yaml ``catalogues:`` entry pinning this release."""
+        """A space.yaml ``catalogues:`` entry pinning this release.
+
+        The entry carries the record's ``catalogue`` name: the release must
+        be a release of that catalogue whatever local ``name`` keys it.
+        """
         return {
             "name": name,
             "uri": self.uri,
             "version": self.version,
             "commit": self.commit,
+            "catalogue": catalogue_name(self),
         }
 
     def record_sources(self) -> list:
@@ -333,6 +338,7 @@ def pypi_entry(
         "version": released.version,
         "commit": released.commit,
         "digest": digest,
+        "catalogue": catalogue_name(released),
     }
 
 
@@ -402,6 +408,7 @@ def oci_entry(
         "uri": f"oci://{netloc}/{repository}@{digest}",
         "version": released.version,
         "commit": released.commit,
+        "catalogue": catalogue_name(released),
     }
 
 

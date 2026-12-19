@@ -45,7 +45,12 @@ from gbcommon.catalogue.signing import (
     verify_blob,
     verify_release,
 )
-from gbserver.catalogue.config import BundlePin, CatalogueEntry, check_bundle_pin
+from gbserver.catalogue.config import (
+    BundlePin,
+    CatalogueEntry,
+    check_bundle_pin,
+    check_record_identity,
+)
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.settings import catalogue_settings
 from gbserver.catalogue.store import (
@@ -873,15 +878,21 @@ class CatalogueResolver:
     ]:
         """Check one release record against the pin and the tree.
 
-        The signature (:func:`verify_release`), the record's version and
-        commit against the pin's, and the tree against the record
-        (:func:`verify_tree`).
+        The signature (:func:`verify_release`), the record's identity against
+        the entry's (``check_record_identity``: the catalogue it names and
+        its source), the record's version and commit against the pin's, and
+        the tree against the record (:func:`verify_tree`).
 
         Returns:
             The errors (empty when the record passed), the signer that
             verified it, the record (None when unreadable), and the exact
             record bytes with the public key that verified them (None when
             the signature did not verify).
+
+        Raises:
+            CatalogueError: When the record is a release of another
+                catalogue than the one the entry pins, whatever the entry's
+                local key: not a verification failure, but a mispinned space.
         """
         errors: List[str] = []
         signer: Optional[str] = None
@@ -896,6 +907,12 @@ class CatalogueResolver:
         except ReleaseError as exc:
             errors.append(f"unreadable release record: {exc}")
             return errors, signer, None, None
+        # Checked before the pin and the tree, but only once the signature
+        # verified: a record that verifies but names another catalogue or
+        # source is a mispinned space, refused under every policy, not a
+        # verification failure to serve under warn.
+        if signer is not None:
+            check_record_identity(entry, record)
         if record.version != entry.version:
             errors.append(
                 f"release record is for version {record.version}, not {entry.version}"
