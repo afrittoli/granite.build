@@ -315,7 +315,7 @@ def test_released_git_catalogue_resolves_through_space_uri(tmp_path):
 def test_entries_are_validated():
     with pytest.raises(CatalogueError, match="pin both version and commit"):
         parse_catalogue_entries([{"name": "a", "uri": "git+https://h/r"}])
-    with pytest.raises(CatalogueError, match="duplicate"):
+    with pytest.raises(CatalogueError, match="taken"):
         parse_catalogue_entries(
             [{"name": "a", "uri": "file:///x"}, {"name": "a", "uri": "file:///y"}]
         )

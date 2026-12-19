@@ -46,7 +46,12 @@ from gbcommon.catalogue.signing import (
     verify_release,
 )
 from gbcommon.catalogue.source import same_source
-from gbserver.catalogue.config import BundlePin, CatalogueEntry, check_bundle_pin
+from gbserver.catalogue.config import (
+    BundlePin,
+    CatalogueEntry,
+    check_bundle_pin,
+    check_record_identity,
+)
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.settings import catalogue_settings
 from gbserver.catalogue.store import (
@@ -181,10 +186,13 @@ class OpenCatalogue:
                     )
                 except ContentHashError as exc:
                     raise CatalogueError(
-                        self.entry.name, f"cannot hash step {name}@{major}: {exc}"
+                        self.entry.key or self.entry.uri,
+                        f"cannot hash step {name}@{major}: {exc}",
                     ) from exc
                 return StepRecord(name, major, step_dir, digest, tuple(images))
-        raise CatalogueError(self.entry.name, f"step {name}@{major} vanished")
+        raise CatalogueError(
+            self.entry.key or self.entry.uri, f"step {name}@{major} vanished"
+        )
 
 
 @dataclass(frozen=True)
@@ -402,7 +410,7 @@ class CatalogueResolver:
                 pem = Path(cfg.public_key_file).read_bytes()
             except OSError as exc:
                 raise CatalogueError(
-                    entry.name,
+                    entry.key or entry.uri,
                     f"cannot read the public key of {role} {cfg.name!r}: {exc}",
                     entry.version,
                     entry.commit,
@@ -438,7 +446,7 @@ class CatalogueResolver:
             if not self._space_name:
                 # Without a space name every space would share one scope.
                 raise CatalogueError(
-                    entry.name,
+                    entry.key or entry.uri,
                     "a private catalogue needs the space's name to scope its store",
                     entry.version,
                     entry.commit,
@@ -459,7 +467,7 @@ class CatalogueResolver:
         value = self._secrets.get(entry.credential, "")
         if not value:
             raise CatalogueError(
-                entry.name,
+                entry.key or entry.uri,
                 f"the space has no secret {entry.credential!r} for the "
                 "catalogue's 'credential'",
                 entry.version,
@@ -499,7 +507,10 @@ class CatalogueResolver:
         A release pin is verified from its configured record sources, without
         fetching the catalogue tree.  A live ``file://`` catalogue, a
         development pin (a branch or a bare commit) and policy ``off`` need the
-        tree itself, and fetch it here.
+        tree itself, and fetch it here.  The record's identity (catalogue name
+        and source) is checked against the entry even when the record itself
+        comes from the cache: the cache is keyed by uri, version and commit,
+        not by the names the entry claims.
 
         Args:
             entry: The pin.
@@ -517,17 +528,24 @@ class CatalogueResolver:
         if entry.is_file:
             return self._record_file(entry)
         if entry.scheme in ("pypi", "oci"):
-            return self._record_bundle(entry)
-        if scheme not in _GIT_SCHEMES:
-            raise CatalogueError(
-                entry.name,
-                f"unsupported catalogue uri {entry.uri!r}",
-                entry.version,
-                entry.commit,
-            )
-        if entry.is_development_pin or override:
-            return self._record_development_pin(entry, override)
-        return self._record_git(entry)
+            rec = self._record_bundle(entry)
+        else:
+            if scheme not in _GIT_SCHEMES:
+                raise CatalogueError(
+                    entry.key or entry.uri,
+                    f"unsupported catalogue uri {entry.uri!r}",
+                    entry.version,
+                    entry.commit,
+                )
+            if entry.is_development_pin or override:
+                return self._record_development_pin(entry, override)
+            rec = self._record_git(entry)
+        # A record read from the cache was verified, but against the pin it
+        # was cached under: its identity (catalogue name and source) must be
+        # re-checked against this entry, like a freshly verified one is.
+        if rec.record is not None and rec.signer not in (UNVERIFIED, UNRELEASED):
+            check_record_identity(entry, rec.record)
+        return rec
 
     def open_tree(
         self, rec: CatalogueRecord, override: bool = False
@@ -666,7 +684,7 @@ class CatalogueResolver:
 
         def fail(reason: str, commit: str = "") -> CatalogueError:
             what = f"branch {entry.branch!r}: " if entry.branch else ""
-            return CatalogueError(entry.name, what + reason, "", commit or entry.commit)
+            return CatalogueError(entry.key or entry.uri, what + reason, "", commit or entry.commit)
 
         if not self.settings.development_server:
             raise fail(
@@ -721,7 +739,7 @@ class CatalogueResolver:
     def _record_file(self, entry: CatalogueEntry) -> CatalogueRecord:
         if self.settings.catalogue_require_approval:
             raise CatalogueError(
-                entry.name,
+                entry.key or entry.uri,
                 "file:// catalogues cannot be used when this server requires "
                 "approvals",
                 entry.version,
@@ -729,7 +747,7 @@ class CatalogueResolver:
             )
         if not self.settings.development_server:
             raise CatalogueError(
-                entry.name,
+                entry.key or entry.uri,
                 "file:// catalogues are accepted only by a development server",
                 entry.version,
                 entry.commit,
@@ -739,13 +757,13 @@ class CatalogueResolver:
         root = Path(unquote(urlparse(entry.uri).path))
         if not root.is_absolute() or not (root / "catalogue.yaml").is_file():
             raise CatalogueError(
-                entry.name, f"no catalogue.yaml at {root}", entry.version, entry.commit
+                entry.key or entry.uri, f"no catalogue.yaml at {root}", entry.version, entry.commit
             )
         return CatalogueRecord(entry, None, UNRELEASED, root=root)
 
     def _record_git(self, entry: CatalogueEntry) -> CatalogueRecord:
         def fail(reason: str) -> CatalogueError:
-            return CatalogueError(entry.name, reason, entry.version, entry.commit)
+            return CatalogueError(entry.key or entry.uri, reason, entry.version, entry.commit)
 
         host = catalogue_host(entry.uri)
         allowed = {h.lower() for h in self.settings.catalogue_allowed_hosts}
@@ -789,6 +807,7 @@ class CatalogueResolver:
                 record = build_release_record(root, entry.commit)
             except ReleaseError as exc:
                 raise fail(f"cannot read the catalogue tree: {exc}") from exc
+            check_record_identity(entry, record)
             return CatalogueRecord(
                 entry,
                 record,
@@ -840,7 +859,7 @@ class CatalogueResolver:
             logger.warning(
                 "catalogue %s %s@%s fails verification, continuing under "
                 "policy warn: %s",
-                entry.name,
+                entry.key or entry.uri,
                 entry.version,
                 entry.commit,
                 "; ".join(errors),
@@ -870,7 +889,7 @@ class CatalogueResolver:
             commit=entry.commit,
             key=entry.commit,
             cache_uri=entry.uri,
-            source=getattr(record, "source", "") or "",
+            source=record.source if record is not None else "",
             check_tree=record is not None,
         )
 
@@ -1142,14 +1161,21 @@ class CatalogueResolver:
         version and commit against the pin's.  The record is parsed before
         its signature is checked, to read its source; nothing it says is
         trusted unless a signer scoped to that source verifies it.  A record
-        without a source (schema v1) fails.  The tree is checked in the tree
-        phase.
+        without a source (schema v1) fails.  The record's identity (catalogue
+        name and source) is checked against the entry via
+        ``check_record_identity`` after successful verification.  The tree is
+        checked in the tree phase.
 
         Returns:
             The errors (empty when the record passed), the signer that
             verified it, the record (None when unreadable), and the exact
             record bytes with the public key that verified them (None when
             the signature did not verify).
+
+        Raises:
+            CatalogueError: When the record is a release of another
+                catalogue than the one the entry pins, whatever the entry's
+                local key: not a verification failure, but a mispinned space.
         """
         errors: List[str] = []
         signer: Optional[str] = None
@@ -1170,6 +1196,11 @@ class CatalogueResolver:
                 verified = (blob, _verifying_key(blob, signature.strip(), scoped))
             except (SignatureError, ReleaseError) as exc:
                 errors.append(str(exc))
+        # Checked after the signature is verified: a record that verifies but
+        # names another catalogue or source is a mispinned space, refused under
+        # every policy, not a verification failure to serve under warn.
+        if signer is not None:
+            check_record_identity(entry, record)
         if record.version != entry.version:
             errors.append(
                 f"release record is for version {record.version}, not {entry.version}"
@@ -1260,7 +1291,7 @@ class CatalogueResolver:
         """
 
         def fail(reason: str) -> CatalogueError:
-            return CatalogueError(entry.name, reason, entry.version, entry.commit)
+            return CatalogueError(entry.key or entry.uri, reason, entry.version, entry.commit)
 
         pin = check_bundle_pin(entry)
         allowed = {h.lower() for h in self.settings.catalogue_allowed_hosts}
@@ -1383,7 +1414,7 @@ class CatalogueResolver:
                 logger.warning(
                     "catalogue %s %s (%s) fails verification, continuing under "
                     "policy warn: %s",
-                    entry.name,
+                    entry.key or entry.uri,
                     entry.version,
                     entry.uri,
                     "; ".join(errors),
@@ -1416,7 +1447,7 @@ class CatalogueResolver:
                 commit=entry.commit,
                 key=key,
                 cache_uri=uri,
-                source=getattr(record, "source", "") or "",
+                source=record.source if record is not None else "",
                 root=root,
                 check_tree=record is not None,
             )
@@ -1452,7 +1483,7 @@ class CatalogueResolver:
             return bundle, f"artifact {entry.uri}"
         except DistributionError as exc:
             raise CatalogueError(
-                entry.name, f"cannot fetch: {exc}", entry.version, entry.commit
+                entry.key or entry.uri, f"cannot fetch: {exc}", entry.version, entry.commit
             ) from exc
 
     @staticmethod
@@ -1490,11 +1521,12 @@ class CatalogueResolver:
                 record = build_release_record(root, entry.commit)
         except ReleaseError as exc:
             raise CatalogueError(
-                entry.name,
+                entry.key or entry.uri,
                 f"no usable release record: {exc}",
                 entry.version,
                 entry.commit,
             ) from exc
+        check_record_identity(entry, record)
         if record.version != entry.version:
             errors.append(
                 f"release record is for version {record.version}, not {entry.version}"
@@ -1508,7 +1540,7 @@ class CatalogueResolver:
             errors.append(package_error)
         if errors:
             raise CatalogueError(
-                entry.name, "; ".join(errors), entry.version, entry.commit
+                entry.key or entry.uri, "; ".join(errors), entry.version, entry.commit
             )
         return record
 

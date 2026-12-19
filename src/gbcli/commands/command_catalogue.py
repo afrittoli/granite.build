@@ -401,29 +401,45 @@ def _catalogues_block(entries: list[dict]) -> str:
     return "catalogues:\n" + yaml.safe_dump(entries, sort_keys=False)
 
 
-def _replace_catalogues(text: str, entries: list[dict]) -> str:
-    """Replace the top-level ``catalogues:`` block, leaving every other line.
+def _mappings_block(mappings: dict) -> str:
+    """Render the ``catalogue_mappings:`` block for ``mappings``.
 
-    The block runs from the ``catalogues:`` key to the next top-level key or
-    end of file.  When there is no such key, the block is appended.
+    An empty mapping renders as no block at all: the key is removed rather
+    than left holding ``{}``.
+    """
+    import yaml
+
+    if not mappings:
+        return ""
+    return "catalogue_mappings:\n" + yaml.safe_dump(mappings, sort_keys=True)
+
+
+def _replace_top_level(text: str, key: str, block: str) -> str:
+    """Replace the top-level ``key:`` block, leaving every other line.
+
+    The block runs from the ``key:`` line to the next top-level key or end of
+    file.  When there is no such key, ``block`` is appended (nothing changes
+    when ``block`` is empty).  An empty ``block`` removes an existing block.
 
     Args:
         text: The whole space.yaml.
-        entries: The new ``catalogues:`` list.
+        key: The top-level key whose block is replaced.
+        block: The rendered replacement block ("" removes the key).
 
     Returns:
         The edited text.
     """
-    block = _catalogues_block(entries)
     lines = text.splitlines(keepends=True)
-    if sum(1 for line in lines if _top_level_key(line) == "catalogues") > 1:
-        _fail("space.yaml has more than one top-level catalogues: key; keep one")
+    if sum(1 for line in lines if _top_level_key(line) == key) > 1:
+        _fail(f"space.yaml has more than one top-level {key}: key; keep one")
     start = None
     for index, line in enumerate(lines):
-        if _top_level_key(line) == "catalogues":
+        if _top_level_key(line) == key:
             start = index
             break
     if start is None:
+        if not block:
+            return text
         if text and not text.endswith(("\n", "\r")):
             text += "\n"
         return text + block
@@ -438,6 +454,11 @@ def _replace_catalogues(text: str, entries: list[dict]) -> str:
     ):
         end -= 1
     return "".join(lines[:start]) + block + "".join(lines[end:])
+
+
+def _replace_catalogues(text: str, entries: list[dict]) -> str:
+    """Replace the top-level ``catalogues:`` block, leaving every other line."""
+    return _replace_top_level(text, "catalogues", _catalogues_block(entries))
 
 
 def _validate_entries(entries: list[dict], path: Path) -> None:
@@ -457,8 +478,8 @@ def _validate_entries(entries: list[dict], path: Path) -> None:
         _fail(f"{path}: {exc}")
 
 
-def _checked_space_text(path: Path, old: str, new: str, entries: list[dict]) -> str:
-    """Return ``new`` if it loads back as ``old`` with only ``catalogues`` changed.
+def _checked_space_text(path: Path, old: str, new: str, key: str, value) -> str:
+    """Return ``new`` if it loads back as ``old`` with only ``key`` changed.
 
     Exits with a one-line error, writing nothing, when the edit would leave a
     file that does not parse, is not a mapping, or changes any other key.
@@ -472,10 +493,10 @@ def _checked_space_text(path: Path, old: str, new: str, entries: list[dict]) -> 
         _fail(f"{path}: the edit would not leave valid YAML ({exc}); nothing written")
     if not isinstance(before, dict) or not isinstance(after, dict):
         _fail(f"{path}: expected a YAML mapping; nothing written")
-    before = {k: v for k, v in before.items() if k != "catalogues"}
-    rest = {k: v for k, v in after.items() if k != "catalogues"}
-    if rest != before or (after.get("catalogues") or []) != entries:
-        _fail(f"{path}: the edit would change more than catalogues:; nothing written")
+    if {k: v for k, v in before.items() if k != key} != {
+        k: v for k, v in after.items() if k != key
+    } or (after.get(key) or None) != (value or None):
+        _fail(f"{path}: the edit would change more than {key}:; nothing written")
     return new
 
 
@@ -511,6 +532,28 @@ def _write_space(path: Path, text: str) -> None:
             except OSError:
                 pass
         _fail(f"cannot write {path}: {exc}")
+
+
+def _entry_key(entry: dict) -> str:
+    """The key a ``catalogues:`` entry is filed under: ``name``, else ``catalogue``."""
+    return str(entry.get("name") or entry.get("catalogue") or "")
+
+
+def _entry_index(entries: list[dict], key: str) -> int | None:
+    """The index of the first ``catalogues:`` entry keyed ``key``, if any."""
+    return next((i for i, entry in enumerate(entries) if _entry_key(entry) == key), None)
+
+
+def _is_source_uri(value: str) -> bool:
+    """Whether ``value`` is a source URI rather than a local catalogue key."""
+    return "://" in value and not any(
+        c.isspace() or c == "\\" or ord(c) < 0x20 for c in value
+    )
+
+
+def _valid_key(name: str) -> bool:
+    """Whether a NAME argument is a local name or a source URI (alias by source)."""
+    return bool(_NAME_RE.fullmatch(name)) or _is_source_uri(name)
 
 
 def _verification_suffix(signer: str | None) -> str:
@@ -1210,7 +1253,7 @@ def fetch(
 
 @cli.command()
 @click.argument("space_yaml", type=click.Path(dir_okay=False))
-@click.argument("name")
+@click.argument("name", required=False)
 @click.option(
     "--uri",
     required=True,
@@ -1253,15 +1296,32 @@ def fetch(
     help="Follow BRANCH of the catalogue, unreleased and unverified (a "
     "development pin, refused by production servers).",
 )
-def add(space_yaml, name, uri, records, version, trusts, credential, branch):
-    """Pin catalogue NAME in SPACE_YAML from its release records, or to a branch.
+@click.option(
+    "--as",
+    "as_name",
+    metavar="NAME|SOURCE",
+    help=(
+        "File the catalogue under this local key: a local NAME, or the "
+        "catalogue's source URI (an alias by source).  Defaults to NAME, "
+        "else the release record's catalogue name."
+    ),
+)
+def add(space_yaml, name, uri, records, version, trusts, credential, branch, as_name):
+    """Pin a catalogue in SPACE_YAML from its release records, or to a branch.
 
-    NAME may already be pinned to a branch: the new pin replaces it.
+    NAME is the catalogue name to pin; it defaults to the release record's
+    catalogue name and, when given, must match it.  The entry is filed under
+    NAME, ``--as`` (a local name, or the catalogue's source URI to alias it
+    by source), else the record's catalogue name.  The record's ``catalogue``
+    and ``source`` are written on the entry.  A key that is already pinned
+    may be re-added only while it is pinned to a branch: the new pin
+    replaces it.
     """
     from gbcommon.catalogue.overrides import is_valid_branch
 
-    if not _NAME_RE.fullmatch(name):
-        _fail(f"invalid catalogue name {name!r}")
+    for value in (name, as_name):
+        if value is not None and not _valid_key(value):
+            _fail(f"invalid catalogue name {value!r}")
     if credential and not _CREDENTIAL_RE.fullmatch(credential):
         _fail(
             f"--credential must be an env-var-like name ([A-Z_][A-Z0-9_]*), "
@@ -1276,22 +1336,27 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch):
             _fail(f"invalid branch name {branch!r}")
         if _uri_channel(uri) != "git":
             _fail("--branch applies to git catalogues only")
+        key = as_name or name
+        if key is None:
+            _fail("a branch pin needs NAME or --as")
+        if not _NAME_RE.fullmatch(key):
+            _fail("a branch pin's key must be a local catalogue name")
+        if as_name is not None and name is not None and as_name != name:
+            _fail("give the branch pin's key once: NAME or --as, not both")
     elif not records and _uri_channel(uri) == "git":
         _fail("--records is required unless --branch is given")
     path = Path(space_yaml)
     text, entries = _read_space(path)
-    index = next(
-        (i for i, entry in enumerate(entries) if entry.get("name") == name), None
-    )
-    if index is not None and not entries[index].get("branch"):
-        _fail(
-            f"catalogue {name!r} is already pinned in {path}; "
-            f"use 'gb catalogue update' to move it"
-        )
     record = signer = None
     digest = ""
     if branch is not None:
-        entry = {"name": name, "uri": uri, "branch": branch}
+        index = _entry_index(entries, key)
+        if index is not None and not entries[index].get("branch"):
+            _fail(
+                f"catalogue name {key!r} is already pinned in {path}; "
+                f"use 'gb catalogue update' to move it"
+            )
+        entry = {"name": key, "uri": uri, "branch": branch}
     else:
         channel = _uri_channel(uri)
         if channel == "pypi":
@@ -1303,12 +1368,47 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch):
         else:
             selected = _select_version(records, version)
             record, signer = _fetch_release(records, selected, trusts)
-        entry = {
-            "name": name,
-            "uri": uri,
-            "version": record.version,
-            "commit": record.commit,
-        }
+        catalogue = record.catalogue
+        if catalogue == "gb":
+            _fail("the catalogue name 'gb' is reserved for the default catalogue")
+        if as_name is not None:
+            if name is not None and name != catalogue:
+                _fail(
+                    f"the release names catalogue {catalogue}, not {name}; "
+                    f"use --as {name} to alias it"
+                )
+            key = as_name
+        else:
+            # NAME is the local key too: a name other than the record's
+            # catalogue aliases the catalogue under that local key.
+            key = name or catalogue
+        if key == "gb":
+            _fail("the catalogue name 'gb' is reserved for the default catalogue")
+        record_source = record.source
+        if _is_source_uri(key):
+            if not record_source:
+                _fail(
+                    "the release record names no source: it cannot be aliased "
+                    "by source"
+                )
+            if key != record_source:
+                _fail(
+                    f"the release names source {record_source}, not {key}; "
+                    "alias it by its source uri or use a local --as name"
+                )
+        index = _entry_index(entries, key)
+        if index is not None and not entries[index].get("branch"):
+            _fail(
+                f"catalogue name {key!r} is already pinned in {path}; use "
+                f"'gb catalogue update' to move it, or alias the new one by "
+                "passing a different NAME (a local name or its source uri)"
+            )
+        entry = {"uri": uri, "version": record.version, "commit": record.commit}
+        if key != catalogue:
+            entry["name"] = key
+        entry["catalogue"] = catalogue
+        if record_source:
+            entry["source"] = record_source
         if digest:
             entry["digest"] = digest
     dropped = ""
@@ -1331,7 +1431,11 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch):
     _write_space(
         path,
         _checked_space_text(
-            path, text, _replace_catalogues(text, new_entries), new_entries
+            path,
+            text,
+            _replace_catalogues(text, new_entries),
+            "catalogues",
+            new_entries,
         ),
     )
     access = f"; credential {entry['credential']}" if entry.get("credential") else ""
@@ -1341,13 +1445,14 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch):
             "(give --credential to keep it)"
         )
     if record is None:
+        label = f"{name} " if name is not None else ""
         click.echo(
-            f"added {name} branch {branch} (development pin: unreleased, "
+            f"added {label}branch {branch} (development pin: unreleased, "
             f"unverified, refused by production servers){access}"
         )
         return
     click.echo(
-        f"added {name} {record.version} ({record.commit}) "
+        f"added {key} {record.version} ({record.commit}) "
         f"{_verification_suffix(signer)}{access}"
     )
     for step in record.steps:
@@ -1384,13 +1489,14 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch):
     help="A trusted signer as NAME=PUBLIC_PEM; repeat for more than one.",
 )
 def update(space_yaml, name, records, version, digest, trusts):
-    """Move catalogue NAME's pin in SPACE_YAML to another release."""
+    """Move the catalogue pinned under NAME in SPACE_YAML to another release.
+
+    The entry keeps its key, its ``catalogue`` and its ``source``: a release
+    that names another catalogue or source is refused.
+    """
     path = Path(space_yaml)
     text, entries = _read_space(path)
-    index = next(
-        (index for index, entry in enumerate(entries) if entry.get("name") == name),
-        None,
-    )
+    index = _entry_index(entries, name)
     if index is None:
         _fail(
             f"catalogue {name!r} is not pinned in {path}; "
@@ -1430,6 +1536,29 @@ def update(space_yaml, name, records, version, digest, trusts):
             _fail("--records is required for a git catalogue")
         selected = _select_version(records, version)
         record, signer = _fetch_release(records, selected, trusts)
+    # The key stays: the new release must be a release of the same catalogue
+    # (and, when the entry pins one, the same source).  An entry keyed by its
+    # source URI has no catalogue field: its key is checked as the source.
+    old_name = str(old_entry.get("name") or "")
+    alias_source = not old_entry.get("catalogue") and _is_source_uri(old_name)
+    expected = str(
+        old_entry.get("catalogue") or ("" if alias_source else old_name) or ""
+    )
+    record_source = record.source
+    if record.catalogue == "gb":
+        _fail("the catalogue name 'gb' is reserved for the default catalogue")
+    if expected and record.catalogue != expected:
+        _fail(
+            f"the new release names catalogue {record.catalogue}, not "
+            f"{expected}; catalogue {name!r} keeps its key: pin the other "
+            "one under a new NAME with 'gb catalogue add'"
+        )
+    old_source = str(old_entry.get("source") or (old_name if alias_source else "") or "")
+    if old_source and record_source != old_source:
+        _fail(
+            f"the new release names source {record_source or 'no source'}, "
+            f"not {old_source}"
+        )
     if (
         old_version == record.version
         and old_commit == record.commit
@@ -1449,6 +1578,8 @@ def update(space_yaml, name, records, version, digest, trusts):
     new_entry["uri"] = new_uri
     new_entry["version"] = record.version
     new_entry["commit"] = record.commit
+    if not old_source and record_source:
+        new_entry["source"] = record_source
     if new_digest:
         new_entry["digest"] = new_digest
     elif channel == "oci":
@@ -1459,7 +1590,11 @@ def update(space_yaml, name, records, version, digest, trusts):
     _write_space(
         path,
         _checked_space_text(
-            path, text, _replace_catalogues(text, new_entries), new_entries
+            path,
+            text,
+            _replace_catalogues(text, new_entries),
+            "catalogues",
+            new_entries,
         ),
     )
     click.echo(

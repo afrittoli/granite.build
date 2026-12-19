@@ -98,6 +98,8 @@ def test_add_pypi_pin_writes_digest(tmp_path, released):
         "version": released.version,
         "commit": released.commit,
         "digest": digest,
+        "catalogue": catalogue_name(released),
+        "source": released.source,
     }
     parse_catalogue_entries(_entries(space))
 
@@ -146,7 +148,10 @@ def test_add_git_pin_still_needs_records(tmp_path, released):
 def test_add_and_update_oci_pin(tmp_path, registry):
     first = release_catalogue(tmp_path, key_stem="acme-ci")
     second = release_catalogue(
-        tmp_path, version="1.1.0", key=(first.private_key, first.public_key)
+        tmp_path,
+        version="1.1.0",
+        key=(first.private_key, first.public_key),
+        record_source=first.source,
     )
     digest1 = publish_release_oci(first, REGISTRY, REPOSITORY, tmp_path)
     digest2 = publish_release_oci(
@@ -163,6 +168,8 @@ def test_add_and_update_oci_pin(tmp_path, registry):
             "uri": uri,
             "version": first.version,
             "commit": first.commit,
+            "catalogue": catalogue_name(first),
+            "source": first.source,
         }
     ]
     result = _invoke(["update", space, "acme", "--digest", digest2, "--trust", trust])

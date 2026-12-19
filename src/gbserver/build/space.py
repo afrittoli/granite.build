@@ -15,11 +15,13 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Self, Union
 from urllib.parse import urlparse
 
+from gbcommon.catalogue.mappings import CatalogueMappingError, parse_catalogue_flag
 from gbcommon.types.constants import get_gb_home_dir
 from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
 from gbserver.asset.assetstore import Assetstore
 from gbserver.catalogue import (
+    CatalogueError,
     CataloguePool,
     CatalogueResolver,
     catalogue_settings,
@@ -324,23 +326,50 @@ class Space:
         an untrusted signature, a missing approval or a record naming another
         commit fails to load.  Trees are not fetched: a missing or damaged
         tree fails only a build that resolves a step from it (``gb build
-        validate`` opens the trees too).
+        validate`` opens the trees too).  The space's ``catalogue_mappings:``
+        (saved by ``gb catalogue map``) become the pool's default namespace
+        mappings, which a build's ``--catalogue`` flags layer over.
         """
         listed = self.space_config.catalogues
-        if not listed:
+        mappings = self.space_config.catalogue_mappings
+        if not listed and not mappings:
             return
         settings = catalogue_settings()
         if not settings.catalogues_enabled:
-            logger.warning(
-                "space %s lists catalogues but catalogues_enabled is off: ignoring them",
-                self.space_config.name,
-            )
+            if listed:
+                logger.warning(
+                    "space %s lists catalogues but catalogues_enabled is off: ignoring them",
+                    self.space_config.name,
+                )
+            if mappings:
+                logger.warning(
+                    "space %s maps catalogue namespaces but catalogues_enabled "
+                    "is off: ignoring them",
+                    self.space_config.name,
+                )
             return
         # A branch pin is refused here, at space load, unless this is a
         # development server.
-        entries = parse_catalogue_entries(
-            listed, development_server=settings.development_server
+        entries = (
+            parse_catalogue_entries(
+                listed,
+                development_server=settings.development_server,
+                space_name=self.space_config.name,
+            )
+            if listed
+            else []
         )
+        # A saved mapping is checked like a --catalogue flag: the namespace
+        # must be mappable and its target a local key or a source uri.
+        space_mappings = dict(mappings or {})
+        for namespace, target in space_mappings.items():
+            try:
+                parse_catalogue_flag(f"{namespace}={target}")
+            except CatalogueMappingError as exc:
+                raise CatalogueError(
+                    "catalogue-mappings",
+                    f"space {self.space_config.name}: {exc}",
+                ) from exc
         # Only the space's own secrets: a user's must never fetch a catalogue.
         # The space's name scopes the store of the trees its private
         # catalogues fetch, so no other space reads them.
@@ -351,6 +380,7 @@ class Space:
                 secrets=self.space_only_secrets,
                 space_name=self.space_config.name,
             ),
+            mappings=space_mappings,
         )
         pool.load_records()
         SpaceURI.set_catalogues(pool)

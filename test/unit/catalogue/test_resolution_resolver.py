@@ -630,6 +630,19 @@ def test_file_catalogue_without_catalogue_yaml(tmp_path):
         CatalogueResolver(_settings(tmp_path, development_server=True)).open(entry)
 
 
+def test_live_catalogue_vanished_step_raises_catalogue_error(tmp_path):
+    root = tmp_path / "cat"
+    shutil.copytree(_file_entry(), root)
+    entry = CatalogueEntry(name="dev", uri=f"file://{root}")
+    opened = CatalogueResolver(
+        _settings(tmp_path, development_server=True)
+    ).open(entry)
+    # A step that is not in the tree is a CatalogueError naming the entry,
+    # not a NameError from the missing local.
+    with pytest.raises(CatalogueError, match="vanished"):
+        opened._live_step("no/such-step", 99)
+
+
 # -- settings ---------------------------------------------------------------
 
 

@@ -16,6 +16,11 @@ lists, for that build only.
 
 from gbserver.catalogue.config import CatalogueEntry, parse_catalogue_entries
 from gbserver.catalogue.errors import CatalogueError
+from gbserver.catalogue.mappings import (
+    RESOLVED_MAPPINGS_FILE,
+    install_catalogue_mappings,
+    record_resolved_mappings,
+)
 from gbserver.catalogue.overrides import (
     RESOLVED_COMMITS_FILE,
     archive_step_overrides,
@@ -48,13 +53,16 @@ from gbserver.catalogue.store import SHARED_SCOPE, CatalogueStore, space_scope
 __all__ = [
     "RECIPE_FILE",
     "RESOLVED_COMMITS_FILE",
+    "RESOLVED_MAPPINGS_FILE",
     "Recipe",
     "RecipePin",
     "install_recipe",
     "parse_recipe",
     "read_recipe",
+    "install_catalogue_mappings",
     "install_recorded_commits",
     "record_resolved_commits",
+    "record_resolved_mappings",
     "CatalogueEntry",
     "CatalogueError",
     "CatalogueHit",

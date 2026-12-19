@@ -63,6 +63,15 @@ def _lineage(opened):
     return hit.lineage()
 
 
+def _recipe_pin(released, name, simple_url, digest) -> dict:
+    """A recipe.yaml ``catalogues:`` pin: no space-entry identity fields."""
+    return {
+        key: value
+        for key, value in pypi_entry(released, name, simple_url, digest).items()
+        if key != "catalogue"
+    }
+
+
 def test_wheel_pin_verifies_and_is_served(tmp_path, released, wheels):
     _wheel, digest = publish_release_pypi(released, wheels)
     with PyPIServer(wheels) as index:
@@ -338,7 +347,7 @@ def test_recipe_pins_another_version_of_the_space_package(tmp_path, wheels):
         space_entry = CatalogueEntry(
             **pypi_entry(second, "acme", index.simple_url, digest2)
         )
-        recipe_pin = pypi_entry(first, "acme", index.simple_url, digest1)
+        recipe_pin = _recipe_pin(first, "acme", index.simple_url, digest1)
         recipe = parse_recipe(
             {
                 "name": "eval-smoke",
@@ -369,7 +378,7 @@ def test_recipe_pin_with_a_wrong_digest_is_not_served_from_the_pool(tmp_path, wh
         space_entry = CatalogueEntry(
             **pypi_entry(second, "acme", index.simple_url, digest2)
         )
-        good = pypi_entry(first, "acme", index.simple_url, digest1)
+        good = _recipe_pin(first, "acme", index.simple_url, digest1)
         bad = {**good, "digest": "sha256:" + "0" * 64}
 
         def recipe(name, pin):
@@ -393,7 +402,7 @@ def test_recipe_dot_segments_cannot_name_another_package(tmp_path, wheels):
 
     acme = release_catalogue(tmp_path, key_stem="acme-ci")
     with PyPIServer(wheels) as index:
-        pin = pypi_entry(acme, "core", index.simple_url, "sha256:" + "1" * 64)
+        pin = _recipe_pin(acme, "core", index.simple_url, "sha256:" + "1" * 64)
         base = index.simple_url.rstrip("/")
         pin["uri"] = (
             f"pypi+{base}/gb-catalogue-core==1.0.0/../gb-catalogue-acme-eval==1.0.0"
