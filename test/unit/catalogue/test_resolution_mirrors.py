@@ -19,8 +19,10 @@ import shutil
 
 import pytest
 from libgbtest.catalogue import (
+    approve_release,
     catalogue_name,
     git,
+    new_keypair,
     publish_release_oci,
     publish_release_pypi,
     release_catalogue,
@@ -310,6 +312,65 @@ def test_cross_scheme_bundle_naming_another_commit_is_refused(tmp_path):
     )
 
 
+# -- policy off ---------------------------------------------------------------
+
+
+def test_policy_off_refuses_a_cross_scheme_mirror(tmp_path):
+    released = release_catalogue(tmp_path)
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    publish_release_pypi(released, wheels)
+    with PyPIServer(wheels) as index:
+        location = f"pypi+{index.simple_url}/gb-catalogue-{catalogue_name(released)}"
+        settings = _settings(
+            tmp_path,
+            mirrors=[_mirror_of(released, [location])],
+            catalogue_policy="off",
+            catalogue_allowed_hosts=["localhost", "127.0.0.1"],
+        )
+        with pytest.raises(CatalogueError) as err:
+            CatalogueResolver(settings).open(_entry(released))
+    assert (
+        "cross-scheme mirror "
+        f"{location} needs a verified release record; "
+        "it is not used under catalogue policy off" in err.value.reason
+    )
+    assert not CatalogueStore(tmp_path / "store").has_tree(
+        released.uri, released.commit
+    )
+
+
+def test_policy_off_uses_a_git_location_after_a_refused_cross_scheme_one(
+    tmp_path, monkeypatch
+):
+    released = release_catalogue(tmp_path)
+    mirror_bare = _clone(released, tmp_path)
+    seen = _redirect_fetches(monkeypatch, {MIRROR: mirror_bare})
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    publish_release_pypi(released, wheels)
+    with PyPIServer(wheels) as index:
+        pypi_location = (
+            f"pypi+{index.simple_url}/gb-catalogue-{catalogue_name(released)}"
+        )
+        settings = _settings(
+            tmp_path,
+            mirrors=[_mirror_of(released, [pypi_location, MIRROR])],
+            catalogue_policy="off",
+            catalogue_allowed_hosts=[
+                "localhost",
+                "127.0.0.1",
+                "mirror.example.com",
+            ],
+        )
+        opened = CatalogueResolver(settings).open(_entry(released))
+    # The cross-scheme location was refused under policy off; the git
+    # location after it served the tree, fetched by commit as usual.
+    assert opened.verification == "off" and opened.location == MIRROR
+    assert (opened.root / "catalogue.yaml").is_file()
+    assert MIRROR in seen and released.uri not in seen
+
+
 # -- configuration ----------------------------------------------------------
 
 
@@ -418,15 +479,17 @@ def test_git_env_disables_redirects_and_keeps_other_config(tmp_path, monkeypatch
 
 
 def test_air_gapped_no_outbound_calls(tmp_path, monkeypatch):
-    """An air-gapped server resolves a pin via internal mirrors with zero outbound calls.
+    """An air-gapped server resolves a pin via an internal mirror only.
 
-    The pin's own URI is an outside host (upstream.example.com).  The server's
-    catalogue_allowed_hosts only lists localhost.  A catalogue_mirrors entry
-    points the upstream repo to an internal mirror (git+https://internal.example.com/...).
-    Record and approval sources are also internal (git+file).  The test patches
-    _request, _run_git and requests.Session.request so that any call to a host
-    outside the allowed list fails the test.  The resolver must fetch only from
-    the internal mirror and never touch the pin's URI or any other outside host.
+    The pin's own uri is an outside host (upstream.example.com) that
+    catalogue_allowed_hosts does not list; a catalogue_mirrors entry points
+    it at an internal mirror instead, whose https location the test routes
+    to a local bare repo the way the other tests do (_redirect_fetches).
+    The record and approval sources are internal too (git+file).  The test
+    patches distribution._request, store._run_git and requests.Session.request
+    so that any call to a host other than localhost fails it: the mirror's
+    https url must be redirected to the local repo before it ever reaches
+    git, and the pin's own uri must never be fetched at all.
     """
     import requests
     from gbcommon.catalogue import distribution as dist_module
@@ -434,13 +497,15 @@ def test_air_gapped_no_outbound_calls(tmp_path, monkeypatch):
 
     # Release a catalogue so we have a signed record and keys.
     released = release_catalogue(tmp_path)
-    # The pin's URI is an outside host; the mirror is the only allowed location.
+    # The security team's key: an approval needs a second key.
+    security_key, security = new_keypair(tmp_path, "security")
+    # The pin's uri is an outside host; the mirror is the only location.
     pin_uri = "git+https://upstream.example.com/acme/eval-steps"
-    # Internal mirror location (host internal.example.com is NOT in allowed_hosts,
-    # so the test must verify the server doesn't even try it when the tree is
-    # already in the store.  Here we use a file:// mirror so the fetch is local.)
+    # An internal mirror location, routed to a local bare repo: its https
+    # url must never reach git itself.
+    mirror_location = "git+https://git.internal.example/acme/eval-steps"
     mirror_bare = _clone(released, tmp_path)
-    mirror_location = f"git+file://{mirror_bare}"
+    seen = _redirect_fetches(monkeypatch, {mirror_location: mirror_bare})
 
     # Track all hosts any patched function is asked to reach.
     reached_hosts: list[str] = []
@@ -504,13 +569,14 @@ def test_air_gapped_no_outbound_calls(tmp_path, monkeypatch):
 
     monkeypatch.setattr(requests.Session, "request", tracking_session_request)
 
-    # Settings: only localhost allowed; mirror points upstream to internal file mirror.
-    # Record source and approval source are also file:// (internal).
+    # Only localhost and the internal mirror's host are allowed; the pin's
+    # own host is not, and is never needed.  The record and approval sources
+    # are internal (git+file, so localhost).
     settings = _settings(
         tmp_path,
         released,
-        mirrors=[_mirror_of(released, [mirror_location])],
-        catalogue_allowed_hosts=["localhost"],
+        mirrors=[{"source": pin_uri, "locations": [mirror_location]}],
+        catalogue_allowed_hosts=["localhost", "git.internal.example"],
         catalogue_require_approval=True,
         catalogue_record_sources=[
             {
@@ -522,32 +588,29 @@ def test_air_gapped_no_outbound_calls(tmp_path, monkeypatch):
             }
         ],
         catalogue_approvers=[
-            CatalogueSignerConfig(
-                name="org-security", public_key_file=str(released.public_key)
-            )
+            CatalogueSignerConfig(name="org-security", public_key_file=str(security))
         ],
     )
 
-    # Approve the release in the internal records repo (same as records_uri).
-    from libgbtest.catalogue import approve_release
-
+    # Approve the release in the internal records repo (same as records_uri),
+    # with the security team's own key: an approval needs a second key.
     approve_release(
-        released, released.private_key, released.records, path="approvals"
+        released, security_key, released.records, path="approvals"
     )
 
-    # The pin uses the OUTSIDE URI (upstream.example.com), but the mirror
-    # configuration redirects it to the internal file mirror.
+    # The pin uses the OUTSIDE URI (upstream.example.com); the mirror entry
+    # is keyed by that uri, so the tree comes from the internal mirror.
     entry = CatalogueEntry(
         name="acme-eval",
         uri=pin_uri,  # outside host!
         version=released.version,
         commit=released.commit,
-        catalogue="acme-eval",
+        catalogue=catalogue_name(released),
     )
 
     opened = CatalogueResolver(settings).open(entry)
 
-    # The catalogue should open successfully, served from the mirror.
+    # The catalogue opened successfully, served from the mirror.
     assert opened.signer == "acme-ci" and not opened.errors
     assert opened.verification == "verified"
     assert opened.approval == "approved"
@@ -555,9 +618,15 @@ def test_air_gapped_no_outbound_calls(tmp_path, monkeypatch):
     # The location reported is the mirror location.
     assert opened.location == mirror_location
 
-    # No outside host was reached.
-    outside = [h for h in reached_hosts if "upstream.example.com" in h or "internal.example.com" in h]
+    # The tree was asked for at the mirror's location only, never at the
+    # pin's own uri.
+    assert mirror_location in seen and pin_uri not in seen
+    # No call reached an outside host: the mirror's https url was redirected
+    # to the local repo, so even git.internal.example was never contacted.
+    outside = [
+        h
+        for h in reached_hosts
+        if h.endswith(":upstream.example.com")
+        or h.endswith(":git.internal.example")
+    ]
     assert not outside, f"air-gap violated: reached {outside}"
-    # The pin's own URI was never used for fetch.
-    pin_host = "upstream.example.com"
-    assert not any(pin_host in h for h in reached_hosts), f"pin host reached: {reached_hosts}"
