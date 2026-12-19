@@ -17,7 +17,13 @@ from pathlib import Path
 import pytest
 import yaml
 from click.testing import CliRunner
-from libgbtest.catalogue import REPO_ROOT, git, new_keypair, release_catalogue
+from libgbtest.catalogue import (
+    REPO_ROOT,
+    catalogue_name,
+    git,
+    new_keypair,
+    release_catalogue,
+)
 
 from gbcli.commands.command_catalogue import cli
 
@@ -107,6 +113,8 @@ def test_add_picks_highest_version(tmp_path: Path) -> None:
         "uri": high.uri,
         "version": "1.2.0",
         "commit": high.commit,
+        "catalogue": catalogue_name(high),
+        "source": high.source,
     }
     assert "1.2.0" in result.output
     assert high.commit in result.output
@@ -159,6 +167,51 @@ def test_add_refuses_duplicate(tmp_path: Path) -> None:
 
     assert second.exit_code == 1
     assert "update" in second.stderr
+    assert space.read_bytes() == before
+
+
+@pytest.mark.parametrize("key_args", [["gb"], ["--as", "gb"]])
+def test_add_refuses_the_reserved_gb_key(tmp_path: Path, key_args: list[str]) -> None:
+    """The key 'gb' is reserved for the default catalogue, by NAME or --as."""
+    released = release_catalogue(tmp_path, version="1.0.0")
+    records = _records_repo(tmp_path, [released])
+    space = _space(tmp_path)
+    before = space.read_bytes()
+
+    result = _invoke(
+        ["add", str(space), *key_args, "--uri", released.uri, "--records", records]
+    )
+
+    assert result.exit_code == 1
+    assert "reserved" in result.stderr
+    assert space.read_bytes() == before
+
+
+def test_add_refuses_a_key_taken_by_another_entry(tmp_path: Path) -> None:
+    """A --as key already filed in the space is refused, pointing at update."""
+    released = release_catalogue(tmp_path, version="1.0.0")
+    records = _records_repo(tmp_path, [released])
+    space = _space(tmp_path)
+    first = _invoke(_add_args(space, released.uri, records))
+    assert first.exit_code == 0, first.output
+    before = space.read_bytes()
+
+    result = _invoke(
+        [
+            "add",
+            str(space),
+            "--uri",
+            released.uri,
+            "--records",
+            records,
+            "--as",
+            "acme",
+        ]
+    )
+
+    assert result.exit_code == 1
+    assert "already pinned" in result.stderr
+    assert "update" in result.stderr
     assert space.read_bytes() == before
 
 
@@ -219,10 +272,62 @@ def test_update_is_a_noop_when_already_at_the_version(tmp_path: Path) -> None:
     assert space.read_bytes() == before
 
 
+def test_update_refuses_a_changed_catalogue(tmp_path: Path) -> None:
+    """update keeps the entry's catalogue: a release of another one is refused."""
+    old = release_catalogue(tmp_path, version="1.0.0", key_stem="old")
+    other_source = _source_copy(tmp_path, "other-source")
+    catalogue_yaml = other_source / "catalogue.yaml"
+    catalogue_yaml.write_text(
+        catalogue_yaml.read_text(encoding="utf-8").replace(
+            "name: acme-eval", "name: other-eval"
+        ),
+        encoding="utf-8",
+    )
+    new = release_catalogue(
+        tmp_path,
+        source=other_source,
+        version="1.1.0",
+        key_stem="new",
+        record_source=old.source,
+    )
+    records = _records_repo(tmp_path, [old, new])
+    space = _space(tmp_path)
+    added = _invoke(_add_args(space, old.uri, records, "--version", "1.0.0"))
+    assert added.exit_code == 0, added.output
+    before = space.read_bytes()
+
+    result = _invoke(_update_args(space, records))
+
+    assert result.exit_code == 1
+    assert "names catalogue other-eval" in result.stderr
+    assert "not acme-eval" in result.stderr
+    assert space.read_bytes() == before
+
+
+def test_update_refuses_a_changed_source(tmp_path: Path) -> None:
+    """update keeps the entry's source: a release from elsewhere is refused."""
+    old = release_catalogue(tmp_path, version="1.0.0", key_stem="old")
+    new = release_catalogue(tmp_path, version="1.1.0", key_stem="new")
+    records = _records_repo(tmp_path, [old, new])
+    space = _space(tmp_path)
+    added = _invoke(_add_args(space, old.uri, records, "--version", "1.0.0"))
+    assert added.exit_code == 0, added.output
+    before = space.read_bytes()
+
+    result = _invoke(_update_args(space, records))
+
+    assert result.exit_code == 1
+    assert "names source" in result.stderr
+    assert old.source in result.stderr
+    assert space.read_bytes() == before
+
+
 def test_comments_outside_catalogues_survive_add_and_update(tmp_path: Path) -> None:
     """Comments on other keys are byte-for-byte unchanged by both commands."""
     old = release_catalogue(tmp_path, version="1.0.0", key_stem="old")
-    new = release_catalogue(tmp_path, version="1.1.0", key_stem="new")
+    new = release_catalogue(
+        tmp_path, version="1.1.0", key_stem="new", record_source=old.source
+    )
     records = _records_repo(tmp_path, [old, new])
     text = (
         "# top comment\n"
@@ -286,7 +391,9 @@ def test_add_with_trusted_key_verifies(tmp_path: Path) -> None:
 def test_comment_above_the_key_after_catalogues_survives_update(tmp_path: Path) -> None:
     """The lines after the catalogues block, comments included, are unchanged."""
     old = release_catalogue(tmp_path, version="1.0.0", key_stem="old")
-    new = release_catalogue(tmp_path, version="1.1.0", key_stem="new")
+    new = release_catalogue(
+        tmp_path, version="1.1.0", key_stem="new", record_source=old.source
+    )
     records = _records_repo(tmp_path, [old, new])
     space = _space(tmp_path, "name: test\n")
     added = _invoke(_add_args(space, old.uri, records, "--version", "1.0.0"))
@@ -301,7 +408,9 @@ def test_comment_above_the_key_after_catalogues_survives_update(tmp_path: Path) 
 
 def _pinned_space(tmp_path: Path, extra: str):
     old = release_catalogue(tmp_path, version="1.0.0", key_stem="old")
-    new = release_catalogue(tmp_path, version="1.1.0", key_stem="new")
+    new = release_catalogue(
+        tmp_path, version="1.1.0", key_stem="new", record_source=old.source
+    )
     records = _records_repo(tmp_path, [old, new])
     space = _space(tmp_path, "name: test\n")
     added = _invoke(_add_args(space, old.uri, records, "--version", "1.0.0"))

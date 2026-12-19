@@ -562,7 +562,9 @@ def test_cli_update_on_a_branch_pin_says_to_use_add_version(tmp_path):
         ]
     )
     assert result.exit_code == 0, result.stderr
-    assert yaml.safe_load(space.read_text())["catalogues"] == [released.entry("acme")]
+    assert yaml.safe_load(space.read_text())["catalogues"] == [
+        {**released.entry("acme"), "source": released.source}
+    ]
 
 
 def test_cli_add_refuses_a_name_pinned_to_a_release(tmp_path):
