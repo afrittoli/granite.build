@@ -73,6 +73,15 @@ DEPLOYMENT="$SERVER_DIR/deployment.yaml"
 # The pin's own host is never fetched - a mirrored pin is served from its
 # catalogue_mirrors locations only - and it is loopback like the internal host
 # (both 127.0.0.1), so it stays in catalogue_allowed_hosts.
+#
+# Scenario 06 also pins the same catalogue through the internal PyPI and OCI
+# mirrors (steps d and e).  A pypi or oci pin's identity uri is its uri without
+# the ==version or @digest, so the signers' and approvers' catalogues list the
+# mirror URIs in that form.  The wheel carries its own signed release record
+# and the OCI artifact serves record and approval from its referrers (both
+# pushed by bin/promote), so no record sources are configured for them; but a
+# pypi pin has no referrers, so its identity uri lists the approval sources
+# the git entries use (the internal approvals repo).
 write_deployment() {
   local out=${1:-$DEPLOYMENT}
   mkdir -p "$SERVER_DIR"
@@ -82,12 +91,22 @@ write_deployment() {
   local allowed_hosts="[localhost]"
   local approvals="git+file://$git/security/approvals.git"
   local mirrors=""
-  local public_scopes=""
+  local prod_scopes=""
   local public_records=""
   if [[ "$SERVER_PROFILE" == "production" ]]; then
     allowed_hosts="[localhost, 127.0.0.1]"
     approvals="git+http://$internal/security/approvals.git"
-    public_scopes="      - $public_acme"
+    # The identity uris of the internal PyPI package and OCI repository
+    # scenario 06 pins in steps d and e: the pin's uri without its ==version
+    # or @digest, the form signers, approvers and record sources match.
+    local public_pypi="pypi+$INTERNAL_PYPI_URL/simple/gb-catalogue-acme-eval"
+    local public_oci="oci://${INTERNAL_OCI_URL#*://}/mirrors/acme-eval-steps"
+    prod_scopes=$(cat <<EOF
+      - $public_acme
+      - $public_pypi
+      - $public_oci
+EOF
+)
     mirrors=$(cat <<EOF
 catalogue_mirrors:
   - source: $PUBLIC_GIT_URL/acme/eval-steps
@@ -107,6 +126,11 @@ EOF
       - kind: git
         uri: $approvals
         path: approvals
+  - uri: $public_pypi
+    approval_sources:
+      - kind: git
+        uri: $approvals
+        path: approvals
 EOF
 )
   fi
@@ -122,7 +146,7 @@ catalogue_trusted_signers:
     public_key_file: $STATE_DIR/keys/acme-ci.pub
     catalogues:
       - git+file://$git/acme/eval-steps.git
-$public_scopes
+$prod_scopes
       - git+file://$git/community/eval-steps.git
     sources:
       - $PUBLIC_GIT_URL/acme/eval-steps
@@ -131,7 +155,7 @@ $public_scopes
     public_key_file: $STATE_DIR/keys/org-security.pub
     catalogues:
       - git+file://$git/acme/eval-steps.git
-$public_scopes
+$prod_scopes
       - git+file://$git/community/eval-steps.git
       - git+file://$git/granite/core.git
     sources:
@@ -147,7 +171,7 @@ catalogue_approvers:
     public_key_file: $STATE_DIR/keys/org-security.pub
     catalogues:
       - git+file://$git/acme/eval-steps.git
-$public_scopes
+$prod_scopes
       - git+file://$git/community/eval-steps.git
       - git+file://$git/granite/core.git
     sources:
