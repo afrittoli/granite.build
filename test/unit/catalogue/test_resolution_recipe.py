@@ -144,6 +144,22 @@ def test_lineage_of_recipe_and_space_pins(tmp_path, releases):
     assert "recipe" not in latency and "space_version" not in latency
 
 
+def test_lineage_of_a_recipe_pin_when_the_space_follows_a_branch(tmp_path, releases):
+    space = releases["1.1.0"]
+    settings = _settings(tmp_path, space, development_server=True)
+    pool = CataloguePool(
+        [CatalogueEntry(name="acme", uri=space.uri, branch="main")],
+        CatalogueResolver(settings, space_name="cat-space"),
+    ).with_recipe(parse_recipe(_recipe(releases["1.0.0"], [TOY_ACCURACY])))
+    lineage = pool.lookup(TOY_ACCURACY).lineage()
+    assert lineage["pinned_by"] == "recipe"
+    assert lineage["version"] == "1.0.0"
+    assert lineage["commit"] == releases["1.0.0"].commit
+    assert lineage["space_branch"] == "main"
+    assert "space_version" not in lineage
+    assert "space_commit" not in lineage
+
+
 def test_recipe_pinning_the_space_release_records_no_space_version(tmp_path, releases):
     recipe = parse_recipe(_recipe(releases["1.1.0"], [TOY_ACCURACY]))
     pool = _space_pool(tmp_path, releases).with_recipe(recipe)

@@ -63,7 +63,8 @@ class CatalogueHit:
             ``--with-step`` override adds ``override: true``.  Any other step
             records ``pinned_by`` (``space`` or ``recipe``); a recipe pin adds
             ``recipe`` and, when the space pins another release of the same
-            uri, ``space_version`` and ``space_commit``.
+            uri, ``space_version`` and ``space_commit``, or ``space_branch``
+            when the space follows a branch of that uri.
         """
         entry = self.catalogue.entry
         unreleased = self.catalogue.unreleased
@@ -94,10 +95,18 @@ class CatalogueHit:
             record["recipe"] = dict(self.recipe)
             space = self.space_entry
             if space is not None and (
-                space.version != entry.version or space.commit != entry.commit
+                space.branch
+                or space.version != entry.version
+                or space.commit != entry.commit
             ):
-                record["space_version"] = space.version
-                record["space_commit"] = space.commit or self.space_commit
+                if space.branch:
+                    record["space_branch"] = space.branch
+                else:
+                    if space.version:
+                        record["space_version"] = space.version
+                    space_commit = space.commit or self.space_commit
+                    if space_commit:
+                        record["space_commit"] = space_commit
         if self.catalogue.errors:
             record["verification_errors"] = list(self.catalogue.errors)
         return record

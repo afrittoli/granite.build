@@ -184,8 +184,8 @@ A build may carry a `recipe.yaml` (see
   not use.
 - Lineage records `pinned_by: space` or `pinned_by: recipe` for each catalogue step. A recipe pin
   adds `recipe: {name, source, uri, commit, path}` (`source: local` for a `recipe.yaml` sent in
-  the build archive) and, when the space pins another release, `space_version` and
-  `space_commit`.
+  the build archive) and, when the space pins another release of the same URI, `space_version`
+  and `space_commit`; when the space follows a branch of that URI, `space_branch` instead.
 - Recipes are not signed.
 
 ## Development catalogue pins
