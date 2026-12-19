@@ -27,10 +27,12 @@ from gbcommon.catalogue.mappings import (
     CatalogueMappingError,
     load_catalogue_mappings,
 )
+from gbcommon.catalogue.source import canonical_source, same_source
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.pool import CataloguePool
 from gbserver.catalogue.resolver import CatalogueResolver
 from gbserver.catalogue.settings import catalogue_settings
+from gbserver.catalogue.pool import catalogue_key
 from gbserver.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -62,6 +64,132 @@ def read_catalogue_mappings(build_dir: Path) -> Tuple[Dict[str, str], bool]:
     except CatalogueMappingError as exc:
         raise CatalogueError("catalogue-mappings", str(exc)) from exc
     return mappings, by_commit
+
+
+def _merge_mappings(
+    run_mappings: Dict[str, str], space_mappings: Dict[str, str]
+) -> Dict[str, str]:
+    """Merge run and space mappings: run takes precedence over space."""
+    merged = dict(space_mappings or {})
+    merged.update(run_mappings or {})
+    return merged
+
+
+def _resolve_mapping_target(
+    pool: CataloguePool, namespace: str, target: str
+) -> Tuple[Dict[str, str], str]:
+    """Resolve a mapping target to a specific candidate entry.
+
+    Returns:
+        Tuple of (candidate_entry_key, candidate_source_uri) for the matched candidate.
+
+    Raises:
+        CatalogueError: If target matches no candidate or matches multiple candidates.
+    """
+    # Find all candidates whose record names this namespace
+    candidates = []
+    for entry in pool.entries:
+        if pool._namespace_of(entry) == namespace:
+            candidates.append(entry)
+
+    if not candidates:
+        raise CatalogueError(
+            namespace,
+            f"space {pool.resolver.space_name or '(unnamed)'} has no catalogue {namespace!r}",
+            "",
+            "",
+        )
+
+    # Match target against candidates
+    matched = []
+    target_is_uri = "://" in target and not any(
+        c.isspace() or c == "\\" or ord(c) < 0x20 for c in target
+    )
+
+    for entry in candidates:
+        if target_is_uri:
+            # Match by source URI
+            try:
+                entry_source = canonical_source(entry.uri)
+                if same_source(entry_source, target):
+                    matched.append(entry)
+            except ValueError:
+                pass
+        else:
+            # Match by local key
+            if catalogue_key(entry) == target:
+                matched.append(entry)
+
+    if not matched:
+        candidate_names = ", ".join(c.key or c.uri for c in candidates)
+        raise CatalogueError(
+            namespace,
+            f"mapping {namespace}={target!r}: no catalogue named {namespace!r} with that "
+            f"key or source in space {pool.resolver.space_name or '(unnamed)'} "
+            f"({candidate_names})",
+            "",
+            "",
+        )
+
+    if len(matched) > 1:
+        matched_names = ", ".join(c.key or c.uri for c in matched)
+        raise CatalogueError(
+            namespace,
+            f"mapping {namespace}={target!r} matches multiple catalogues "
+            f"in space {pool.resolver.space_name or '(unnamed)'} ({matched_names})",
+            "",
+            "",
+        )
+
+    entry = matched[0]
+    return catalogue_key(entry), canonical_source(entry.uri)
+
+
+def install_catalogue_mappings(
+    pool: CataloguePool,
+    run_mappings: Dict[str, str],
+    space_mappings: Dict[str, str],
+    by_commit: bool = False,
+) -> CataloguePool:
+    """Return a pool that resolves namespaces through the given mappings.
+
+    Run mappings (from the build's ``--catalogue`` flags) take precedence over
+    space catalogue_mappings. A target that matches no candidate of that
+    namespace is an error naming the namespace, the target and the candidates.
+    A namespace with several candidates and no mapping keeps the part-1 refusal.
+
+    Args:
+        pool: The catalogue pool to add mappings to.
+        run_mappings: Mappings from ``--catalogue`` flags, ``{namespace: target}``.
+        space_mappings: Space default mappings from ``catalogue_mappings:``.
+        by_commit: Whether ``--disambiguate-by-commit`` was given.
+
+    Returns:
+        A new pool with the merged mappings in force.
+
+    Raises:
+        CatalogueError: If a mapping target matches no candidate or matches
+            multiple candidates.
+    """
+    merged = _merge_mappings(run_mappings, space_mappings)
+
+    # Validate each mapping target against the pool's candidates
+    for namespace, target in merged.items():
+        _resolve_mapping_target(pool, namespace, target)
+
+    # Return a new pool with the merged mappings
+    return pool.without_mappings().with_mappings(merged, by_commit)
+
+
+def record_resolved_mappings(pool: CataloguePool) -> Dict[str, Dict[str, str]]:
+    """Return the namespaces this pool resolved and what each resolved to.
+
+    Returns:
+        ``{namespace: {target, origin}}`` for every namespace a lookup resolved,
+        ``origin`` one of ``run-flag``, ``space-default``, ``commit`` and
+        ``unambiguous``. Empty while no namespace has been resolved.
+    """
+    return pool.resolved_mappings()
 
 
 def install_catalogue_mappings(build_dir: Path) -> Dict[str, str]:
