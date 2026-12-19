@@ -187,8 +187,8 @@ def test_a_private_pin_is_never_mirrored(tmp_path, monkeypatch):
     # The mirror location would be dead if it were used.
     seen = _redirect_fetches(monkeypatch, {MIRROR: tmp_path / "missing.git"})
     settings = _settings(tmp_path, released, mirrors=[_mirror_of(released, [MIRROR])])
-    resolver = CatalogueResolver(settings, {"sec": "token"}, space_name="sp")
-    opened = resolver.open(_entry(released, credential="sec"))
+    resolver = CatalogueResolver(settings, {"ACME_TOKEN": "token"}, space_name="sp")
+    opened = resolver.open(_entry(released, credential="ACME_TOKEN"))
     assert opened.signer == "acme-ci" and not opened.errors
     # Fetched from the pin's own uri with its own credential, and stored
     # under the space's own scope, not the shared one.
