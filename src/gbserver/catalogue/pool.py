@@ -5,13 +5,14 @@
 """The catalogues a space pins, searched in order."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 
 from gbcommon.catalogue.release import StepRecord
+from gbcommon.catalogue.source import canonical_source, same_source
 from gbserver.catalogue.config import CatalogueEntry, check_catalogue_key
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.recipe import Recipe, RecipePin
@@ -558,6 +559,139 @@ class CataloguePool:
             root = self._open(entry).root
         return _tree_catalogue_name(root)
 
+    def _mapping_matches(self, entry: CatalogueEntry, target: str) -> bool:
+        """Whether a mapping ``target`` names ``entry``.
+
+        A target names an entry by its local key, or by its source: the
+        entry's own ``source`` pin, the release record's signed ``source``,
+        or the canonical source of its uri, all compared with
+        :func:`gbcommon.catalogue.source.same_source`.
+        """
+        if catalogue_key(entry) == target:
+            return True
+        sources = [entry.source, self._record(entry).source]
+        try:
+            sources.append(canonical_source(entry.uri))
+        except ValueError:
+            pass
+        return any(source and same_source(source, target) for source in sources)
+
+    def _recipe_commit_pin(
+        self, candidates: List[CatalogueEntry]
+    ) -> Optional[RecipePin]:
+        """The recipe pin, with a commit, of one of ``candidates``, or None.
+
+        Only consulted under ``--disambiguate-by-commit``: the pin must name
+        a commit and pin a uri one of the candidates resolves.
+        """
+        if not self.by_commit or self.recipe is None:
+            return None
+        for pin in self.recipe.pins:
+            if not pin.entry.commit:
+                continue
+            if any(
+                entry.identity_uri == pin.entry.identity_uri
+                for entry in candidates
+            ):
+                return pin
+        return None
+
+    def _record_namespace(
+        self,
+        namespace: str,
+        entry: CatalogueEntry,
+        target: str,
+        origin: str,
+    ) -> None:
+        """Record what a qualified reference to ``namespace`` resolved to.
+
+        Args:
+            namespace: The namespace a lookup qualified a step with.
+            entry: The candidate it resolved from.
+            target: The mapping target, or the entry's key when no mapping
+                picked it.
+            origin: ``run-flag``, ``space-default``, ``commit`` or
+                ``unambiguous``.
+        """
+        try:
+            source = canonical_source(entry.uri)
+        except ValueError:
+            source = entry.source or ""
+        self._resolved_namespaces[namespace] = {
+            "key": catalogue_key(entry),
+            "source": source,
+            "origin": origin,
+            "target": target,
+        }
+
+    def _pick_namespace_candidate(
+        self, namespace: str, candidates: List[CatalogueEntry]
+    ) -> Tuple[CatalogueEntry, Optional[RecipePin]]:
+        """The candidate a qualified reference to ``namespace`` resolves from.
+
+        A mapping in force (a build's ``--catalogue`` flag over the space's
+        ``catalogue_mappings:``) picks the candidate its target names; with
+        no mapping, ``--disambiguate-by-commit`` picks, for a recipe-pinned
+        catalogue with a commit, the candidate whose commit equals the
+        recipe pin's.  With neither, several candidates keep the part-1
+        refusal.
+
+        Returns:
+            The entry, and the recipe pin whose commit picked it (else None).
+
+        Raises:
+            CatalogueError: When a mapping's target names no candidate, or
+                several candidates remain with no mapping to disambiguate
+                them.
+        """
+        target = self.mappings.get(namespace)
+        if target is not None:
+            matched = [
+                entry for entry in candidates if self._mapping_matches(entry, target)
+            ]
+            if not matched:
+                names = ", ".join(entry.key or entry.uri for entry in candidates)
+                raise CatalogueError(
+                    namespace,
+                    f"mapping {namespace}={target!r}: no catalogue named "
+                    f"{namespace!r} with that key or source in space "
+                    f"{self.resolver.space_name or '(unnamed)'} ({names})",
+                    "",
+                    "",
+                )
+            entry = matched[0]
+            origin = (
+                "space-default"
+                if self.space_mappings.get(namespace) == target
+                else "run-flag"
+            )
+            self._record_namespace(namespace, entry, target, origin)
+            return entry, None
+        if len(candidates) == 1:
+            entry = candidates[0]
+            self._record_namespace(
+                namespace, entry, catalogue_key(entry), "unambiguous"
+            )
+            return entry, None
+        pin = self._recipe_commit_pin(candidates)
+        if pin is not None:
+            for entry in candidates:
+                if entry.commit == pin.entry.commit:
+                    self._record_namespace(
+                        namespace, entry, catalogue_key(entry), "commit"
+                    )
+                    return entry, pin
+        names = ", ".join(entry.key or entry.uri for entry in candidates)
+        raise CatalogueError(
+            namespace,
+            f"namespace {namespace!r} has aliases in space "
+            f"{self.resolver.space_name or '(unnamed)'} ({names}); "
+            f"give --catalogue {namespace}=<name or source> or save a default "
+            "with gb catalogue map",
+            "",
+            "",
+        )
+
     def _derived_key(self, entry: CatalogueEntry, opened: OpenCatalogue) -> str:
         """The key a keyless entry takes from its release record.
 
@@ -847,8 +981,13 @@ class CataloguePool:
                 lacks it.  When ``namespace`` is given and no entry's record
                 names that namespace, a ``CatalogueError`` is raised naming
                 the namespace.  When more than one entry's record names the
-                namespace, a ``CatalogueError`` is raised saying a mapping is
-                required.
+                namespace, the mapping in force (a build's ``--catalogue``
+                flag over the space's ``catalogue_mappings:``) picks one, or,
+                under ``--disambiguate-by-commit``, the recipe pin's commit;
+                with neither, a ``CatalogueError`` is raised saying a mapping
+                is required.  A mapping whose target names no candidate of
+                the namespace is an error naming the namespace, the target
+                and the candidates.
         """
         # Handle the default catalogue namespace "gb" - it never searches
         # the space's pinned catalogues, only the space's own steps/,
@@ -869,20 +1008,15 @@ class CataloguePool:
                     "",
                     "",
                 )
-            if len(candidates) > 1:
-                # Multiple entries have records naming the same namespace -
-                # a mapping is required to disambiguate.
-                names = ", ".join(e.key or e.uri for e in candidates)
-                raise CatalogueError(
-                    namespace,
-                    f"namespace {namespace!r} has aliases in space {self.resolver.space_name or '(unnamed)'} "
-                    f"({names}); give --catalogue {namespace}=<name or source> or save a default with gb catalogue map",
-                    "",
-                    "",
-                )
-            # Exactly one candidate - search only that entry.
-            entry = candidates[0]
+            # A mapping in force, a recipe pin's commit or the single
+            # candidate picks the entry; several candidates with neither
+            # keep the part-1 refusal (inside _pick_namespace_candidate).
+            entry, pin = self._pick_namespace_candidate(namespace, candidates)
             opened = self._open(entry)
+            if pin is not None and not opened.commit:
+                # A live file:// tree records no commit of its own; the
+                # recipe's pin names the commit the disambiguation followed.
+                opened = replace(opened, commit=pin.entry.commit)
             step = opened.find_step(name, major)
             if step is not None:
                 return CatalogueHit(opened, step)

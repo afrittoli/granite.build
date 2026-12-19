@@ -177,17 +177,22 @@ def install_catalogue_mappings(
     for namespace, target in merged.items():
         _resolve_mapping_target(pool, namespace, target)
 
-    # Return a new pool with the merged mappings
-    return pool.without_mappings().with_mappings(merged, by_commit)
+    # Return a new pool with the merged mappings.  The space's own defaults
+    # are set on it so a resolved mapping can name its origin (run flag or
+    # space default); with_mappings never mutates the pool it derives from.
+    mapped = pool.without_mappings().with_mappings(merged, by_commit)
+    mapped.space_mappings = dict(space_mappings or {})
+    return mapped
 
 
 def record_resolved_mappings(pool: CataloguePool) -> Dict[str, Dict[str, str]]:
     """Return the namespaces this pool resolved and what each resolved to.
 
     Returns:
-        ``{namespace: {target, origin}}`` for every namespace a lookup resolved,
-        ``origin`` one of ``run-flag``, ``space-default``, ``commit`` and
-        ``unambiguous``. Empty while no namespace has been resolved.
+        ``{namespace: {key, source, origin, target}}`` for every namespace a
+        lookup resolved, ``origin`` one of ``run-flag``, ``space-default``,
+        ``commit`` and ``unambiguous``. Empty while no namespace has been
+        resolved.
     """
     return pool.resolved_mappings()
 
