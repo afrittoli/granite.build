@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Dict, List
 
 import pytest
+import yaml
 
 from gbcommon.catalogue.mappings import (
     CATALOGUE_MAPPINGS_FILE,
@@ -24,9 +25,11 @@ from gbserver.catalogue import (
     parse_catalogue_entries,
 )
 from gbserver.catalogue.mappings import (
+    RESOLVED_MAPPINGS_FILE,
     install_build_mappings,
     install_catalogue_mappings,
     record_resolved_mappings,
+    write_resolved_mappings,
 )
 from gbserver.types.deployment import GBServerDeploymentSettings
 
@@ -54,8 +57,6 @@ def _make_catalogue(
                 "inputs": {},
                 "outputs": {},
             }
-            import yaml
-
             if multi:
                 (step_dir / "definitions").mkdir(exist_ok=True)
                 (step_dir / "definitions" / f"v{major}.yaml").write_text(yaml.safe_dump(definition))
@@ -294,16 +295,14 @@ def test_record_resolved_mappings_returns_correct_origin(tmp_path):
     mapped_pool.lookup("s", namespace="other-cat")
 
     resolved = record_resolved_mappings(mapped_pool)
-    assert "acme-eval" in resolved
-    assert resolved["acme-eval"]["origin"] == "run-flag"
-    assert resolved["acme-eval"]["target"] == "acme"
-    assert "other-cat" in resolved
-    assert resolved["other-cat"]["origin"] == "space-default"
-    assert resolved["other-cat"]["target"] == "other"
+    assert resolved == {
+        "acme-eval": {"target": "acme", "origin": "run-flag"},
+        "other-cat": {"target": "other", "origin": "space-default"},
+    }
 
 
-def test_record_resolved_mappings_unambiguous_origin(tmp_path):
-    """A namespace with one candidate and no aliases gets 'unambiguous' origin."""
+def test_record_resolved_mappings_single_candidate_uses_no_mapping(tmp_path):
+    """A namespace with one candidate and no mapping records nothing."""
     acme = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
     run_mappings = {}
     space_mappings = {}
@@ -313,9 +312,7 @@ def test_record_resolved_mappings_unambiguous_origin(tmp_path):
 
     mapped_pool.lookup("s", namespace="acme-eval")
 
-    resolved = record_resolved_mappings(mapped_pool)
-    assert "acme-eval" in resolved
-    assert resolved["acme-eval"]["origin"] == "unambiguous"
+    assert record_resolved_mappings(mapped_pool) == {}
 
 
 def test_record_resolved_mappings_commit_origin(tmp_path):
@@ -351,8 +348,7 @@ def test_record_resolved_mappings_commit_origin(tmp_path):
     mapped_pool.lookup("s", namespace="acme-eval")
 
     resolved = record_resolved_mappings(mapped_pool)
-    assert "acme-eval" in resolved
-    assert resolved["acme-eval"]["origin"] == "commit"
+    assert resolved == {"acme-eval": {"target": "acme1", "origin": "commit"}}
 
 
 def test_run_mapping_for_unused_namespace_warns(tmp_path):
@@ -537,3 +533,119 @@ def test_install_build_mappings_unknown_target_raises(tmp_path):
             install_build_mappings(build_dir)
     finally:
         SpaceURI.set_catalogues(None)
+
+
+# --- gb-resolved-mappings.yaml (NS-4 part 5) ---
+
+
+def test_write_resolved_mappings_records_target_and_origin(tmp_path):
+    """gb-resolved-mappings.yaml holds {namespace: {target, origin}}."""
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    other1 = _make_catalogue(tmp_path / "other1", "other-cat", {"s": {1: {"bash": ["Bash"]}}})
+    other2 = _make_catalogue(tmp_path / "other2", "other-cat", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool_with_aliases(tmp_path, acme1, acme2, other1, other2)
+    mapped = install_catalogue_mappings(
+        pool,
+        {"acme-eval": "acme2"},
+        {"acme-eval": "acme1", "other-cat": "other1"},
+    )
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+
+    SpaceURI.set_catalogues(mapped)
+    try:
+        mapped.lookup("s", namespace="acme-eval")
+        mapped.lookup("s", namespace="other-cat")
+        assert write_resolved_mappings(build_dir)
+    finally:
+        SpaceURI.set_catalogues(None)
+
+    assert yaml.safe_load((build_dir / RESOLVED_MAPPINGS_FILE).read_text()) == {
+        "acme-eval": {"target": "acme2", "origin": "run-flag"},
+        "other-cat": {"target": "other1", "origin": "space-default"},
+    }
+
+
+def test_write_resolved_mappings_without_a_mapping_writes_nothing(tmp_path):
+    """A namespace resolved without a mapping leaves no record."""
+    acme = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool(tmp_path, {"name": "acme", "uri": f"file://{acme}"})
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+
+    SpaceURI.set_catalogues(pool)
+    try:
+        pool.lookup("s", namespace="acme-eval")
+        assert not write_resolved_mappings(build_dir)
+    finally:
+        SpaceURI.set_catalogues(None)
+
+    assert not (build_dir / RESOLVED_MAPPINGS_FILE).exists()
+
+
+def test_build_runner_records_resolved_mappings(tmp_path):
+    """The build runner writes the mappings file into the build directory."""
+    from types import SimpleNamespace
+
+    from gbserver.buildrunner.buildrunner import BuildRunner
+    from gbserver.storage.stored_build import StoredBuild
+
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool_with_aliases(tmp_path, acme1, acme2)
+    mapped = install_catalogue_mappings(pool, {"acme-eval": "acme2"}, {})
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    (build_dir / "build.yaml").write_text("name: b\n")
+    stored = StoredBuild.create(
+        name="b",
+        space_name="s",
+        source_uri="",
+        username="u",
+        build_yaml_path=build_dir / "build.yaml",
+    )
+    updates = []
+
+    def update_fields(uuid, fields, **kwargs):
+        updates.append(fields)
+        return stored.model_copy(update=fields)
+
+    runner = SimpleNamespace(
+        stored_build=stored,
+        storage=SimpleNamespace(
+            build_storage=SimpleNamespace(update_fields=update_fields)
+        ),
+    )
+
+    SpaceURI.set_catalogues(mapped)
+    try:
+        mapped.lookup("s", namespace="acme-eval")
+        BuildRunner._BuildRunner__record_resolved_mappings(runner, build_dir)
+    finally:
+        SpaceURI.set_catalogues(None)
+
+    assert len(updates) == 1
+    assert yaml.safe_load((build_dir / RESOLVED_MAPPINGS_FILE).read_text()) == {
+        "acme-eval": {"target": "acme2", "origin": "run-flag"}
+    }
+
+
+def test_write_resolved_mappings_keeps_the_first_record(tmp_path):
+    """A restart does not overwrite the first run's record."""
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool_with_aliases(tmp_path, acme1, acme2)
+    mapped = install_catalogue_mappings(pool, {"acme-eval": "acme2"}, {})
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    (build_dir / RESOLVED_MAPPINGS_FILE).write_text("first: record\n")
+
+    SpaceURI.set_catalogues(mapped)
+    try:
+        mapped.lookup("s", namespace="acme-eval")
+        assert not write_resolved_mappings(build_dir)
+    finally:
+        SpaceURI.set_catalogues(None)
+
+    assert (build_dir / RESOLVED_MAPPINGS_FILE).read_text() == "first: record\n"

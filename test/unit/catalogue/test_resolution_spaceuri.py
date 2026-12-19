@@ -264,7 +264,24 @@ def test_lineage_is_recorded_for_the_resolved_step(tmp_path):
     assert lineage["catalogue"] == "acme" and lineage["step"] == "s"
     assert lineage["major"] == 1 and lineage["signer"] == "unreleased"
     assert lineage["content_hash"].startswith("sha256:")
+    assert lineage["namespace"] == "acme"
+    assert lineage["local_name"] == "acme"
+    assert lineage["source"] == ""
+    assert "mapping" not in lineage
     assert SpaceURI.catalogue_lineage("space://steps/other") is None
+
+
+def test_unqualified_catalogue_step_lineage_names_its_catalogue(tmp_path):
+    cat = _make_catalogue(
+        tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}}
+    )
+    hit = _pool(tmp_path, cat).lookup("s")
+    assert hit is not None
+    lineage = hit.lineage()
+    assert lineage["namespace"] == "acme-eval"
+    assert lineage["local_name"] == "acme"
+    assert lineage["source"] == ""
+    assert "mapping" not in lineage
 
 
 def test_broken_catalogue_fails_resolution_with_its_name(tmp_path):
@@ -314,6 +331,9 @@ def test_released_git_catalogue_resolves_through_space_uri(tmp_path):
         "channel": "git",
         "digest": "",
         "pinned_by": "space",
+        "namespace": "acme-eval",
+        "local_name": "acme-eval",
+        "source": released.source,
     }
 
 

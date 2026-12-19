@@ -37,9 +37,9 @@ from gbserver.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-#: The file in the stored build archive that holds the namespaces the build's
-#: references resolved to on its first run, each
-#: ``{key, source, origin, target}``.
+#: The file in the stored build archive that holds the namespaces a mapping
+#: chose the catalogue of on the build's first run, each
+#: ``{target, origin}``.
 RESOLVED_MAPPINGS_FILE = "gb-resolved-mappings.yaml"
 
 
@@ -186,15 +186,18 @@ def install_catalogue_mappings(
 
 
 def record_resolved_mappings(pool: CataloguePool) -> Dict[str, Dict[str, str]]:
-    """Return the namespaces this pool resolved and what each resolved to.
+    """Return the namespaces a mapping chose the catalogue of.
 
     Returns:
-        ``{namespace: {key, source, origin, target}}`` for every namespace a
-        lookup resolved, ``origin`` one of ``run-flag``, ``space-default``,
-        ``commit`` and ``unambiguous``. Empty while no namespace has been
-        resolved.
+        ``{namespace: {target, origin}}`` for every namespace a mapping
+        (``run-flag``, ``space-default``) or ``--disambiguate-by-commit``
+        (``commit``) chose the catalogue of.  Empty while no mapping was
+        used.
     """
-    return pool.resolved_mappings()
+    return {
+        namespace: {"target": resolved["target"], "origin": resolved["origin"]}
+        for namespace, resolved in pool.resolved_mappings().items()
+    }
 
 
 def install_build_mappings(build_dir: Path) -> Dict[str, str]:
@@ -247,7 +250,7 @@ def write_resolved_mappings(build_dir: Path) -> bool:
 
     Called after the build was created, when its steps have resolved.  Does
     nothing when the build directory already holds a record (a restart keeps
-    the first run's) or no namespace was resolved.
+    the first run's) or no mapping was used.
 
     Args:
         build_dir: The build's directory, as extracted from its archive.
@@ -262,7 +265,7 @@ def write_resolved_mappings(build_dir: Path) -> bool:
     if path.exists():
         return False
     pool = SpaceURI.current_catalogues()
-    resolved = pool.resolved_mappings() if pool is not None else {}
+    resolved = record_resolved_mappings(pool) if pool is not None else {}
     if not resolved:
         return False
     path.write_text(yaml.safe_dump(resolved, sort_keys=True), encoding="utf-8")

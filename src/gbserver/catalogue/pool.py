@@ -57,16 +57,31 @@ class CatalogueHit:
     space_commit: str = ""
     #: The namespace used to qualify the step reference, if any.
     namespace: Optional[str] = None
-    #: The mapping target that resolved the namespace, if a mapping was used.
+    #: The mapping target that chose the catalogue, if a mapping was used.
     mapping_target: Optional[str] = None
-    #: The origin of the mapping (``run-flag``, ``space-default``,
-    #: ``commit``, ``unambiguous``), if a namespace was qualified.
+    #: The origin of the mapping (``run-flag``, ``space-default`` or
+    #: ``commit``) that chose the catalogue, if one did.
     mapping_origin: Optional[str] = None
 
     @property
     def step_dir(self) -> Path:
         """The step's directory in the catalogue tree."""
         return self.catalogue.root / self.step.dir
+
+    @property
+    def catalogue_namespace(self) -> str:
+        """The namespace this step's catalogue is known by in the space.
+
+        The namespace a qualified reference used, when there was one, else
+        the release record's ``catalogue`` name, or, for a live ``file://``
+        working tree or a development pin, the ``name`` of its
+        ``catalogue.yaml``.
+        """
+        if self.namespace is not None:
+            return self.namespace
+        if self.catalogue.record is not None:
+            return self.catalogue.record.catalogue
+        return _tree_catalogue_name(self.catalogue.root)
 
     def lineage(self) -> Dict[str, Any]:
         """What build lineage records about this step's origin.
@@ -88,10 +103,13 @@ class CatalogueHit:
             records ``pinned_by`` (``space`` or ``recipe``); a recipe pin adds
             ``recipe`` and, when the space pins another release of the same
             uri, ``space_version`` and ``space_commit``, or ``space_branch``
-            when the space follows a branch of that uri.  When a namespace
-            was qualified, adds ``namespace``, ``local_name`` (the entry key),
-            ``source`` (the record's source), and ``mapping`` (with
-            ``target`` and ``origin``).
+            when the space follows a branch of that uri.  Every catalogue
+            step adds ``namespace`` (the catalogue's name in the space),
+            ``local_name`` (the entry key) and ``source`` (the record's
+            source, or the entry's for an unreleased catalogue); when a
+            mapping (``run-flag``, ``space-default``) or
+            ``--disambiguate-by-commit`` (``commit``) chose the catalogue,
+            adds ``mapping`` with ``target`` and ``origin``.
         """
         entry = self.catalogue.entry
         unreleased = self.catalogue.unreleased
@@ -141,16 +159,19 @@ class CatalogueHit:
                     space_commit = space.commit or self.space_commit
                     if space_commit:
                         record["space_commit"] = space_commit
-        # Namespace and mapping info (when a qualified reference was resolved)
-        if self.namespace is not None:
-            record["namespace"] = self.namespace
-            record["local_name"] = catalogue_key(entry)
-            record["source"] = self.catalogue.record_source if not unreleased else entry.source or ""
-            if self.mapping_target is not None and self.mapping_origin is not None:
-                record["mapping"] = {
-                    "target": self.mapping_target,
-                    "origin": self.mapping_origin,
-                }
+        # Every catalogue step records the namespace it was served under,
+        # its local name and its source.
+        record["namespace"] = self.catalogue_namespace
+        record["local_name"] = catalogue_key(entry)
+        record["source"] = (
+            self.catalogue.record.source if not unreleased else entry.source or ""
+        )
+        # A mapping (or the commit disambiguation) that chose the catalogue.
+        if self.mapping_target is not None and self.mapping_origin is not None:
+            record["mapping"] = {
+                "target": self.mapping_target,
+                "origin": self.mapping_origin,
+            }
         if self.catalogue.errors:
             record["verification_errors"] = list(self.catalogue.errors)
         return record
@@ -348,9 +369,9 @@ class CataloguePool:
 
         Returns:
             ``{namespace: {key, source, origin, target}}`` for every
-            namespace a lookup resolved, ``origin`` one of ``run-flag``,
-            ``space-default``, ``commit`` and ``unambiguous``.  Empty while
-            no namespace has been resolved.
+            namespace a mapping (``run-flag``, ``space-default``) or
+            ``--disambiguate-by-commit`` (``commit``) chose the catalogue
+            of.  Empty while no mapping was used.
         """
         return dict(self._resolved_namespaces)
 
@@ -628,10 +649,9 @@ class CataloguePool:
         Args:
             namespace: The namespace a lookup qualified a step with.
             entry: The candidate it resolved from.
-            target: The mapping target, or the entry's key when no mapping
-                picked it.
-            origin: ``run-flag``, ``space-default``, ``commit`` or
-                ``unambiguous``.
+            target: The mapping target, or the entry's key when the commit
+                disambiguation picked it.
+            origin: ``run-flag``, ``space-default`` or ``commit``.
         """
         try:
             source = canonical_source(entry.uri)
@@ -646,7 +666,7 @@ class CataloguePool:
 
     def _pick_namespace_candidate(
         self, namespace: str, candidates: List[CatalogueEntry]
-    ) -> Tuple[CatalogueEntry, Optional[RecipePin]]:
+    ) -> Tuple[CatalogueEntry, Optional[RecipePin], Optional[str], Optional[str]]:
         """The candidate a qualified reference to ``namespace`` resolves from.
 
         A mapping in force (a build's ``--catalogue`` flag over the space's
@@ -657,7 +677,9 @@ class CataloguePool:
         refusal.
 
         Returns:
-            The entry, and the recipe pin whose commit picked it (else None).
+            The entry, the recipe pin whose commit picked it (else None),
+            and the mapping ``target`` and ``origin`` when a mapping or the
+            commit disambiguation chose the entry (else None, None).
 
         Raises:
             CatalogueError: When a mapping's target names no candidate, or
@@ -686,13 +708,11 @@ class CataloguePool:
                 else "run-flag"
             )
             self._record_namespace(namespace, entry, target, origin)
-            return entry, None
+            return entry, None, target, origin
         if len(candidates) == 1:
-            entry = candidates[0]
-            self._record_namespace(
-                namespace, entry, catalogue_key(entry), "unambiguous"
-            )
-            return entry, None
+            # No mapping chose it: nothing to record, and no mapping in
+            # the step's lineage.
+            return candidates[0], None, None, None
         pin = self._recipe_commit_pin(candidates)
         if pin is not None:
             for entry in candidates:
@@ -700,7 +720,7 @@ class CataloguePool:
                     self._record_namespace(
                         namespace, entry, catalogue_key(entry), "commit"
                     )
-                    return entry, pin
+                    return entry, pin, catalogue_key(entry), "commit"
         names = ", ".join(entry.key or entry.uri for entry in candidates)
         raise CatalogueError(
             namespace,
@@ -1031,7 +1051,9 @@ class CataloguePool:
             # A mapping in force, a recipe pin's commit or the single
             # candidate picks the entry; several candidates with neither
             # keep the part-1 refusal (inside _pick_namespace_candidate).
-            entry, pin = self._pick_namespace_candidate(namespace, candidates)
+            entry, pin, mapping_target, mapping_origin = (
+                self._pick_namespace_candidate(namespace, candidates)
+            )
             opened = self._open(entry)
             if pin is not None and not opened.commit:
                 # A live file:// tree records no commit of its own; the
@@ -1039,13 +1061,12 @@ class CataloguePool:
                 opened = replace(opened, commit=pin.entry.commit)
             step = opened.find_step(name, major)
             if step is not None:
-                resolved = self._resolved_namespaces.get(namespace, {})
                 return CatalogueHit(
                     opened,
                     step,
                     namespace=namespace,
-                    mapping_target=resolved.get("target"),
-                    mapping_origin=resolved.get("origin"),
+                    mapping_target=mapping_target,
+                    mapping_origin=mapping_origin,
                 )
             majors = opened.majors(name)
             if majors:
