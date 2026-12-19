@@ -9,6 +9,9 @@
 # branch commit and the signer unreleased; the override is marked
 # override: true. A production server refuses both: a space with a branch pin
 # fails to load, and a build carrying --with-step is refused at validation.
+# The space then pins the same catalogue under a second local name: a qualified
+# reference needs a mapping to choose between the two entries, which --catalogue
+# supplies for one build and gb catalogue map saves as the space's default.
 #
 # Needs the demo mirrors; scenario 3 has run at least once so branch main has
 # the runnable toy content.
@@ -21,7 +24,8 @@ ensure_server
 sync_mirror "$ORG" "$REPO"
 branch_commit=$(git -C "$GIT_MIRRORS/$ORG/$REPO.git" rev-parse main)
 
-# clear_catalogues PATH -- empty the catalogues: list of a space.yaml.
+# clear_catalogues PATH -- empty the catalogues: list and catalogue_mappings: of
+# a space.yaml.
 clear_catalogues() {
   gb_python - "$1" <<'PY'
 import sys
@@ -31,6 +35,7 @@ path = sys.argv[1]
 with open(path, encoding="utf-8") as handle:
     space = yaml.safe_load(handle) or {}
 space["catalogues"] = []
+space.pop("catalogue_mappings", None)
 with open(path, "w", encoding="utf-8") as handle:
     handle.write(yaml.safe_dump(space, sort_keys=False))
 PY
@@ -48,7 +53,7 @@ show_pin
 check "the space follows branch main" \
   gb_python -c 'import sys, yaml; s = yaml.safe_load(open(sys.argv[1])); e = s["catalogues"][0]; sys.exit(0 if e.get("branch") == "main" and not e.get("version") else 1)' "$space"
 
-say "The build names the step as usual, with a major version: eval/toy-accuracy@1."
+say "The build names the catalogue and the step, with a major version: acme-eval:eval/toy-accuracy@1."
 build=$(build_file dev-branch '{limit: 20, threshold: 0.7}')
 show "cat dev-branch.yaml"
 sed "s|$STATE_DIR|.state|g" "$build"
@@ -85,8 +90,8 @@ git -C "$GIT_MIRRORS/$ORG/$REPO.git" show "$branch_commit:eval/toy-accuracy/bash
   | diff - "$score" || true
 check "the local tree records the edit" grep -q 'local_edit' "$score"
 
-say "One build points the step at the working tree with --with-step. The space's pin is unchanged, and the override travels in the build archive."
-build_override=$(build_file dev-override '{limit: 5}')
+say "One build points the step at the working tree with --with-step. The override serves the unqualified name, so this build names the step without a catalogue. The space's pin is unchanged, and the override travels in the build archive."
+build_override=$(build_file dev-override '{limit: 5}' 'space://steps/eval/toy-accuracy@1')
 show "gb build start -f $(basename "$build_override") --with-step eval/toy-accuracy=file://$tree"
 out=$(gb build start -f "$build_override" --with-step "eval/toy-accuracy=file://$tree" 2>&1) \
   || { printf '%s\n' "$out" | shorten | tail -20 >&2; fail "the override build was not submitted"; }
@@ -105,6 +110,33 @@ step_catalogue_json "$id_override"
 check "lineage marks the step an override" test "$(lineage_field "$id_override" override)" = True
 check "lineage says the signer is unreleased" test "$(lineage_field "$id_override" signer)" = unreleased
 check "lineage names no commit for a working tree" test -z "$(lineage_field "$id_override" commit)"
+
+say "The same catalogue may be pinned under two local names. The space now lists acme-eval twice: once keyed acme-eval, once keyed acme-eval-dev."
+show "gb catalogue add space.yaml acme-eval-dev --uri $(catalogue_uri "$ORG" "$REPO") --branch main"
+gb catalogue add "$space" acme-eval-dev --uri "$(catalogue_uri "$ORG" "$REPO")" --branch main
+show_pin
+check "two entries name the catalogue acme-eval" \
+  gb_python -c 'import sys, yaml; s = yaml.safe_load(open(sys.argv[1])); names = {e["name"] for e in s["catalogues"]}; sys.exit(0 if len(s["catalogues"]) == 2 and names == {"acme-eval", "acme-eval-dev"} else 1)' "$space"
+
+say "A qualified step names the catalogue, not the local key. With two entries named acme-eval, the server cannot choose one and refuses the build."
+expect_fail "a namespace with aliases needs a mapping" \
+  "namespace 'acme-eval' has aliases" \
+  gb build validate -f "$build"
+
+say "The build maps the namespace for itself: --catalogue acme-eval=acme-eval-dev picks the entry keyed acme-eval-dev."
+expect_ok "the per-build mapping lets the build validate" \
+  gb build validate -f "$build" --catalogue acme-eval=acme-eval-dev
+
+say "gb catalogue map saves that choice as the space's default in catalogue_mappings:."
+show "gb catalogue map space.yaml acme-eval acme-eval-dev"
+gb catalogue map "$space" acme-eval acme-eval-dev
+show_mappings
+expect_ok "the saved default lets the build validate without a flag" \
+  gb build validate -f "$build"
+
+say "The scenario removes the saved default again, so the next scenario starts without one."
+gb catalogue unmap "$space" acme-eval
+show_mappings
 
 say "A production server runs the same catalogue settings with development_server: false."
 prod() { DEMO_SERVER_PROFILE=production bash "$DEMO_BIN/demo-server" "$@"; }

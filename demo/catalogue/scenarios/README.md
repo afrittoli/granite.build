@@ -56,8 +56,12 @@ and no job runs.
 
 **2. Development pins** (`02-dev-pins.sh`). On a development server, the space
 pins `acme-eval` to branch `main` with `gb catalogue add --branch main`: a
-build runs `eval/toy-accuracy@1` from the branch head, and its lineage records
-the branch, the served commit, an empty version and `signer: unreleased`. A
+build runs `acme-eval:eval/toy-accuracy@1` from the branch head, and its lineage
+records the branch, the served commit, an empty version and
+`signer: unreleased`. The space then pins the same catalogue under a second
+local name, `acme-eval-dev`: the qualified reference is refused until
+`--catalogue acme-eval=acme-eval-dev` picks one of the two entries, and
+`gb catalogue map` saves that choice as the space's default. A
 second run overrides the step with a local working tree (`gb build start
 --with-step eval/toy-accuracy=file:///...`) whose edit shows in `results.json`
 and in lineage as `override: true`. A production server
@@ -66,8 +70,8 @@ at validation, and a space pinned to the branch when it loads the space.
 
 **4. Pin and run** (`04-pin-and-run.sh`). The space pins the latest release
 by version and commit (written into `space.yaml`; `gb catalogue add` comes
-with a later task). A build runs `eval/toy-accuracy@1`; the script shows the
-config values in the step's `results.json` and the step's catalogue lineage:
+with a later task). A build runs `acme-eval:eval/toy-accuracy@1`; the script
+shows the config values in the step's `results.json` and the step's catalogue lineage:
 catalogue, version, commit, step major, content hash, signer, verification and
 access. The CLI does not print step metadata yet, so the lineage is read from
 the REST API (`/api/v1/builds/<id>/status2`).

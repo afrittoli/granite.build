@@ -248,6 +248,84 @@ A build may carry a `recipe.yaml` (see
   and `space_commit`; when the space follows a branch of that URI, `space_branch` instead.
 - Recipes are not signed.
 
+## Step namespaces
+
+A `space://steps/<step>` reference is unqualified and resolves from the **default catalogue** only:
+the space's own `steps/` directory, its `base_uris`, and the builtins. The default catalogue's
+namespace is `gb`. Pinning a catalogue in a space does not change what an unqualified reference
+means, so a catalogue never shadows a step the space already provides.
+
+A step from a pinned catalogue is named in the qualified form, with the catalogue's namespace and
+the step's major version:
+
+```
+space://steps/<namespace>:<step>@<major>
+```
+
+```yaml
+steps:
+  - step_uri: space://steps/acme-eval:eval/toy-accuracy@1
+```
+
+The namespace is the `catalogue` name in the catalogue's release record. For a development pin,
+which has no release record, it is the `name` in the catalogue tree's `catalogue.yaml`. The
+`@<major>` part is optional; without it the highest major is used. The reserved namespace `gb`
+names the default catalogue, so `space://steps/gb:<step>@<major>` resolves exactly as the
+unqualified reference does. A qualified reference never falls back to the default catalogue: a
+step the named catalogue does not have fails the build.
+
+### Aliases and mappings
+
+A space may list several catalogues that name the same namespace. Each entry still has its own
+local key (`name:` in `space.yaml`), so the entries are distinct, but a qualified reference to the
+namespace has more than one candidate. It is refused until a mapping chooses one; the error names
+the namespace and the candidate keys.
+
+A mapping is `<namespace>=<target>`, where the target is a local entry key or the source URI of one
+of the space's catalogues. A mapping only chooses among the catalogues the space already pins; it
+never adds one, so production servers accept it as well as development servers.
+
+- `gb build start --catalogue NS=TARGET` and `gb build validate --catalogue NS=TARGET` (both
+  repeatable) map the namespace for that build only. A run mapping takes precedence over a saved
+  default.
+- `gb catalogue map space.yaml NS TARGET` saves a default in the space's `catalogue_mappings:`;
+  `gb catalogue unmap space.yaml NS` removes it. The default applies to every build in the space
+  that does not map the namespace itself.
+- `--disambiguate-by-commit` is off by default. When it is given, a recipe-pinned step may pick the
+  candidate whose commit equals the recipe's pinned commit, instead of requiring a mapping. With no
+  recipe commit to match, the reference is refused as it is without the flag.
+- The namespace `gb` is reserved and cannot be mapped.
+
+```yaml
+# space.yaml: two entries name acme-eval; the saved mapping picks the second
+catalogues:
+  - name: acme-eval
+    uri: git+https://github.com/acme/eval-steps
+    version: 1.2.0
+    commit: 0123456789abcdef0123456789abcdef01234567
+  - name: acme-eval-canary
+    catalogue: acme-eval
+    uri: git+https://github.com/acme/eval-steps-canary
+    version: 2.0.0
+    commit: fedcba9876543210fedcba9876543210fedcba98
+catalogue_mappings:
+  acme-eval: acme-eval-canary
+```
+
+### Archive files
+
+The CLI writes a build's mappings to `gb-catalogue-mappings.yaml` in the build archive, next to
+`build.yaml`, whether they came from `--catalogue` flags or only from `--disambiguate-by-commit`.
+The server applies them when the build is created, so a restart resolves the same namespaces the
+same way.
+
+After the build's steps resolve on its first run, the server writes `gb-resolved-mappings.yaml` to
+the stored build archive. It records each namespace a mapping or `--disambiguate-by-commit`
+resolved, as `{target, origin}`, where the origin is `run-flag`, `space-default` or `commit`. A
+namespace resolved without a mapping is not recorded, and a restart keeps the first run's file. The
+step lineage records the same information: `namespace` (the catalogue's name), `local_name` (the
+entry key) and, when a mapping chose the catalogue, `mapping` with `target` and `origin`.
+
 ## Development catalogue pins
 
 A server with `development_server: true` also accepts pins that serve steps nobody released. Use

@@ -4,7 +4,8 @@
 # Scenario 4: pin a release in a space and run a build from it.
 #
 # The space pins the latest acme/eval-steps release by version and commit. The
-# build names the step as space://steps/eval/toy-accuracy@1, as any build does.
+# build names the step in the qualified form
+# space://steps/acme-eval:eval/toy-accuracy@1, with the catalogue's record name.
 # The server fetches the pinned commit, verifies the signed record, validates
 # the config against the step's contract and runs the step. The build's lineage
 # records which release ran and who signed it.
@@ -25,7 +26,7 @@ say "The space pins acme-eval $version at its released commit. (gb catalogue add
 pin acme-eval "$ORG" "$REPO" "$version" "$commit"
 show_pin
 
-say "The build names the step as it always has, with a major version: eval/toy-accuracy@1."
+say "The build names the catalogue and the step, with a major version: acme-eval:eval/toy-accuracy@1."
 build=$(build_file pin-and-run '{limit: 20, threshold: 0.7}')
 show "cat pin-and-run.yaml"
 sed "s|$STATE_DIR|.state|g" "$build"
