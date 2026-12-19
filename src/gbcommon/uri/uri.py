@@ -100,14 +100,17 @@ class URI(ABC):
         )
         package_dir = os.path.dirname(__file__)
 
+        # Helper modules in this package that are not URI handlers.
+        skipped = {
+            "__init__.py",
+            "utils.py",
+            "repo_identity.py",
+            os.path.basename(__file__),
+        }
+
         def populate() -> None:
             for filename in os.listdir(package_dir):
-                if (
-                    filename.endswith(".py")
-                    and filename != "__init__.py"
-                    and filename != "utils.py"
-                    and filename != os.path.basename(__file__)
-                ):
+                if filename.endswith(".py") and filename not in skipped:
                     urihandler_modulename = filename[:-3]
                     urihandler_name = urihandler_modulename.capitalize() + "URI"
                     try:

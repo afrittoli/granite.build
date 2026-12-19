@@ -42,18 +42,24 @@ deploymentSettings:
 # Development server: accept unsigned file:// catalogues, read live.
 developmentServer: false
 
-# Catalogues (docs/configuration/deployment.md). enabled, storeDir, allowedHosts
-# and policy are passed as GBSERVER_CATALOGUE_* env to every gbserver component;
-# trustedSigners and recordSources are YAML-only settings the chart does not pass
-# yet: with no trusted signers, git catalogues work only with policy off. A
-# `deploymentSettings` entry or a component's own `env` wins on a clash.
+# Catalogues (docs/configuration/deployment.md). enabled, storeDir, allowedHosts,
+# policy and requireApproval are passed as GBSERVER_CATALOGUE_* env to every
+# gbserver component; trustedSigners, recordSources and approvers are YAML-only
+# settings the chart renders into a gbserver-deployment-config.yaml key of the
+# configmap and delivers via GBSERVER_DEPLOYMENT_CONFIG (so they need
+# configmaps.enable: true). With no trusted signers, git catalogues work only
+# with policy off. A `deploymentSettings` entry or a component's own `env` wins
+# on a clash.
 catalogues:
   enabled: false          # resolve the catalogues: of a space.yaml; false ignores them
   storeDir: ""            # where fetched catalogue commits are kept; empty: <data dir>/catalogues
   allowedHosts: []        # hosts catalogues and record sources may be fetched from; empty refuses every git catalogue
   policy: fail            # fail: an unverified catalogue fails the build; warn: log and continue; off: verify nothing
-  trustedSigners: []      # YAML only: signers whose release signatures are trusted
-  recordSources: []       # YAML only: where each catalogue's release records are published
+  requireApproval: false  # serve a released catalogue only with a verified approval (needs approvers and a policy other than off)
+  trustedSigners: []      # YAML only: {name, public_key_file, catalogues} - signers whose release signatures are trusted
+  recordSources: []       # YAML only: {uri, sources, approval_sources} - where each catalogue's release records are published
+  approvers: []           # YAML only: {name, public_key_file, catalogues} - approvers whose approval signatures are trusted
+  signerKeysSecret: ""    # existing Secret with the signers'/approvers' PEM public keys, mounted read-only at /etc/gbserver/catalogue-keys; point public_key_file there
 
 configmaps:
   enable: false

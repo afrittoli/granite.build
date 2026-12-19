@@ -16,9 +16,15 @@ import click
 import pytest
 import yaml
 from click.testing import CliRunner
+from libgbtest.catalogue import release_catalogue
 
 import gbserver.commands.command_space_snapshot as cmd
+from gbserver.catalogue import override_catalogue_settings
 from gbserver.storage.stored_space import StoredSpace
+from gbserver.types.deployment import (
+    CatalogueSignerConfig,
+    GBServerDeploymentSettings,
+)
 
 SPACE_YAML = """\
 name: x
@@ -633,6 +639,78 @@ def test_rewrite_refuses_yaml_anchors_and_aliases(text):
     entries = cmd._base_uris(text)
     with pytest.raises(click.ClickException, match="anchors or aliases"):
         cmd._rewrite_base_uris(text, entries, [DB] * len(entries))
+
+
+def _catalogue_space(root: Path, released, broken: bool = False) -> Path:
+    """A space repo listing ``released`` in its catalogues:."""
+    entry = released.entry("acme")
+    if broken:
+        entry["commit"] = "0" * 40
+    space = root / "space-catalogue"
+    _repo(
+        space,
+        {
+            "space.yaml": (
+                "name: cat-space\n"
+                "secret_manager:\n  type: env\n  config: {}\n"
+                "catalogues:\n"
+                f"  - name: {entry['name']}\n"
+                f"    uri: {entry['uri']}\n"
+                f"    version: {entry['version']}\n"
+                f"    commit: {entry['commit']}\n"
+            )
+        },
+        "git@github.example.com:org/gbspace-x.git",
+        "gbspace-config",
+    )
+    return space
+
+
+def _catalogue_settings(tmp_path: Path, released) -> GBServerDeploymentSettings:
+    return GBServerDeploymentSettings(
+        catalogues_enabled=True,
+        catalogue_store_dir=str(tmp_path / "store"),
+        catalogue_allowed_hosts=["localhost"],
+        catalogue_trusted_signers=[
+            CatalogueSignerConfig(name="ci", public_key_file=str(released.public_key))
+        ],
+        catalogue_record_sources=[released.record_sources()],
+    )
+
+
+def _run_catalogue_space(env, tmp_path: Path, released, broken: bool = False):
+    space = _catalogue_space(tmp_path, released, broken=broken)
+    with override_catalogue_settings(_catalogue_settings(tmp_path, released)):
+        return CliRunner().invoke(
+            cmd.cli,
+            [
+                "--space-name",
+                "x",
+                "--space-repo",
+                str(space),
+                "--space-ref",
+                "gbspace-config",
+                "--create",
+            ],
+        )
+
+
+def test_catalogue_pin_is_verified_and_stored(env, tmp_path):
+    released = release_catalogue(tmp_path)
+    result = _run_catalogue_space(env, tmp_path, released)
+    assert result.exit_code == 0, result.output
+    assert "x" in env.storage.rows
+    # The record was fetched; the tree was not.
+    assert list((tmp_path / "store").glob("*/*/*.meta/*.record.json"))
+    assert not list((tmp_path / "store").glob("*/*/*.meta/*.tree.json"))
+
+
+def test_broken_catalogue_pin_refuses_storage(env, tmp_path):
+    released = release_catalogue(tmp_path)
+    result = _run_catalogue_space(env, tmp_path, released, broken=True)
+    assert result.exit_code != 0, result.output
+    assert "refusing to store a space whose catalogues do not load" in result.output
+    assert env.storage.rows == {}
 
 
 def test_git_command_is_killed_at_git_timeout(monkeypatch):

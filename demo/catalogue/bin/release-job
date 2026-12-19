@@ -103,8 +103,11 @@ main() {
   release_dir="$TMP_DIR/release"
   mkdir -p "$release_dir"
   log "signing release record for $name $version (commit $head) with ${key#"$DEMO_DIR/"}"
+  # The record names the repo it was cut from, the public origin without the
+  # token; servers scope their trust in the signing key to that source.
   gb_cli catalogue release "$work" \
     --commit "$head" \
+    --source "$PUBLIC_GIT_URL/$org/$repo" \
     --key "$key" \
     --out "$release_dir"
 

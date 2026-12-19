@@ -7,6 +7,7 @@
 {{- if .Values.secrets.mainSecretName }}
 {{- $mainSecretName = .Values.secrets.mainSecretName }}
 {{- end }}
+{{- $configmapName := printf "llmbuild-configmap-%s" .Release.Name }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -47,7 +48,13 @@ spec:
         {{- $_ := set $env "GBSERVER_CATALOGUE_ALLOWED_HOSTS" (join "," .) }}
         {{- end }}
         {{- $_ := set $env "GBSERVER_CATALOGUE_POLICY" (toString (default "fail" $catalogues.policy)) }}
+        {{- $_ := set $env "GBSERVER_CATALOGUE_REQUIRE_APPROVAL" (toString (default false $catalogues.requireApproval)) }}
         {{- $_ := set $env "GBSERVER_DEVELOPMENT_SERVER" (toString (default false .Values.developmentServer)) }}
+        {{- /* The YAML-only catalogue settings ride in a configmap file named by GBSERVER_DEPLOYMENT_CONFIG. */}}
+        {{- $catalogueConfigYaml := include "gbserver.catalogueConfigYaml" . }}
+        {{- if $catalogueConfigYaml }}
+        {{- $_ := set $env "GBSERVER_DEPLOYMENT_CONFIG" "/app/config/gbserver-deployment-config.yaml" }}
+        {{- end }}
         {{- range $key, $value := .Values.deploymentSettings }}
         {{- if and (not (kindIs "invalid" $value)) (ne (toString $value) "") }}{{- $_ := set $env $key $value }}{{- end }}
         {{- end }}
@@ -80,6 +87,16 @@ spec:
             type: RuntimeDefault
           runAsNonRoot: true
         volumeMounts:
+        {{- if $catalogueConfigYaml }}
+        - mountPath: /app/config
+          name: configmap-volume
+          readOnly: true
+        {{- end }}
+        {{- if $catalogues.signerKeysSecret }}
+        - mountPath: /etc/gbserver/catalogue-keys
+          name: catalogue-keys-volume
+          readOnly: true
+        {{- end }}
         - mountPath: /opt/app-root/src/.ssh/id_ed25519
           name: secret-volume
           readOnly: true
@@ -109,6 +126,20 @@ spec:
       securityContext: {}
       terminationGracePeriodSeconds: 60
       volumes:
+      {{- if $catalogueConfigYaml }}
+      - name: configmap-volume
+        configMap:
+          name: '{{ $configmapName }}'
+          defaultMode: 420
+          items:
+          - key: gbserver-deployment-config.yaml
+            path: gbserver-deployment-config.yaml
+      {{- end }}
+      {{- if $catalogues.signerKeysSecret }}
+      - name: catalogue-keys-volume
+        secret:
+          secretName: '{{ $catalogues.signerKeysSecret }}'
+      {{- end }}
       - name: secret-volume
         secret:
           secretName: '{{ $mainSecretName }}'

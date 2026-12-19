@@ -242,7 +242,7 @@ class TestBuildRunnerCatalogueToyAccuracyApproved(TestBuildRunnerCatalogueToyAcc
     def _verify_build_results(self, build_ids, test_spec, tested_class, test_cancel):
         """Check the build, then that the stored verification has the approval."""
         super()._verify_build_results(build_ids, test_spec, tested_class, test_cancel)
-        results = sorted((self._work / "store").glob("*/*/*.meta/*.result.json"))
+        results = sorted((self._work / "store").glob("*/*/*.meta/*.record.json"))
         assert results, "no stored verification result"
         stored = json.loads(results[0].read_text())
         assert stored["approval"] == "approved", stored

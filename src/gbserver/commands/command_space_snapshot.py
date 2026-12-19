@@ -316,6 +316,86 @@ def _read_space_yaml(space_zip: bytes) -> str:
             ) from e
 
 
+def _check_space_catalogues(
+    space_yaml: str, space_name: str, row: StoredSpace
+) -> None:
+    """Read every catalogue pin's release record; refuse to store on failure.
+
+    Mirrors what the server does when it loads the space from the snapshot:
+    parse ``catalogues:`` and ``catalogue_mappings:``, then run the record
+    phase with the server's settings and the space's own secrets.  Trees are
+    not fetched, so a deleted tree is caught by ``gb build validate``, not by
+    storing the space.
+
+    Args:
+        space_yaml: The space.yaml text that will be stored.
+        space_name: The gb_spaces row's name.
+        row: The row as it will be stored (its snapshot holds the new yaml).
+
+    Raises:
+        click.ClickException: If the yaml is malformed, a pin cannot be
+            parsed, or any pin's record cannot be read or verified.
+    """
+    try:
+        data = yaml.safe_load(space_yaml) or {}
+    except yaml.YAMLError as e:
+        raise click.ClickException(f"{SPACE_YAML} does not parse: {e}") from e
+    if not isinstance(data, dict):
+        raise click.ClickException(f"{SPACE_YAML} must be a mapping")
+    mappings = data.get("catalogue_mappings")
+    if mappings is not None and not isinstance(mappings, dict):
+        raise click.ClickException("catalogue_mappings: must be a mapping")
+    for namespace, target in (mappings or {}).items():
+        if not isinstance(namespace, str) or not isinstance(target, str):
+            raise click.ClickException(
+                "catalogue_mappings: namespace and target must be strings"
+            )
+    listed = data.get("catalogues")
+    if not listed:
+        return
+    # Local imports: the catalogue engine and the secret-manager facade pull
+    # in the API stack, which snapshotting otherwise does not need.
+    from gbserver.catalogue import (
+        CatalogueError,
+        CataloguePool,
+        CatalogueResolver,
+        parse_catalogue_entries,
+    )
+    from gbserver.catalogue.settings import catalogue_settings
+
+    settings = catalogue_settings()
+    if not settings.catalogues_enabled:
+        # The server load ignores the list too.
+        return
+    try:
+        entries = parse_catalogue_entries(
+            listed, development_server=settings.development_server
+        )
+    except CatalogueError as e:
+        raise click.ClickException(
+            f"refusing to store a space whose catalogues do not load: {e}"
+        ) from e
+    try:
+        from gbserver.api.secrets import _build_space_secret_manager
+
+        manager = _build_space_secret_manager(row)
+        secrets = manager.get_secrets() or {}
+    except Exception as e:  # noqa: BLE001 - any failure means we cannot verify
+        raise click.ClickException(
+            f"cannot read the space's secrets to verify its catalogues: {e}"
+        ) from e
+    name = str(data.get("name") or space_name)
+    try:
+        CataloguePool(
+            entries,
+            CatalogueResolver(settings, secrets=secrets, space_name=name),
+        ).load_records()
+    except CatalogueError as e:
+        raise click.ClickException(
+            f"refusing to store a space whose catalogues do not load: {e}"
+        ) from e
+
+
 def _replace_space_yaml(space_zip: bytes, text: str) -> bytes:
     """Return the zip with space.yaml's content replaced (all else unchanged)."""
     out = io.BytesIO()
@@ -723,6 +803,13 @@ def cli(
     )
     if switch:
         updated.space_uri = make_db_uri(space_name)
+
+    # The server's space load reads every catalogue pin's record; do it here
+    # too, so a space that would fail to load is refused before it is stored.
+    # The new snapshot is read through a db:// copy of the row, whether or not
+    # the space is switched to db://.
+    check_row = updated.model_copy(update={"space_uri": make_db_uri(space_name)})
+    _check_space_catalogues(space_yaml, space_name, check_row)
 
     # Same guard create-spaces applies: no two spaces may share local secrets.
     if is_db_uri(updated.space_uri):

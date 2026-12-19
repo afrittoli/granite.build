@@ -46,7 +46,7 @@ from gbserver.catalogue.errors import CatalogueError
 RECIPE_FILE = "recipe.yaml"
 
 _RECIPE_KEYS = frozenset({"name", "description", "catalogues"})
-_PIN_KEYS = frozenset({"name", "uri", "version", "commit", "digest", "steps"})
+_PIN_KEYS = frozenset({"name", "uri", "version", "commit", "digest", "steps", "catalogue", "source"})
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 _STEP_RE = re.compile(r"([a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)*)@([0-9]+)")
 
@@ -141,6 +141,10 @@ def _parse_pin(
         fields.update(version=str(version), commit=str(commit))
     if item.get("digest"):
         fields["digest"] = str(item["digest"])
+    if item.get("catalogue"):
+        fields["catalogue"] = str(item["catalogue"])
+    if item.get("source"):
+        fields["source"] = str(item["source"])
     try:
         entry = CatalogueEntry.model_validate(fields)
     except ValueError as exc:

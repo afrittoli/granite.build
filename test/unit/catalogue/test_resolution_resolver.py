@@ -108,6 +108,17 @@ def test_git_catalogue_is_fetched_verified_and_stored(tmp_path):
     assert step.content_hash.startswith("sha256:")
 
 
+def test_result_cache_files_are_named_record_and_tree(tmp_path):
+    released = release_catalogue(tmp_path)
+    _open(tmp_path, released)
+    meta = CatalogueStore(tmp_path / "store").meta_dir(
+        released.uri, released.commit
+    )
+    assert (meta / f"{released.version}.record.json").is_file()
+    assert (meta / f"{released.version}.tree.json").is_file()
+    assert not (meta / f"{released.version}.result.json").exists()
+
+
 def test_second_resolution_uses_the_store_without_network(tmp_path):
     released = release_catalogue(tmp_path)
     _open(tmp_path, released)
@@ -128,14 +139,18 @@ def test_fetch_is_by_commit_and_shallow(tmp_path):
     assert not (opened.root / "extra.txt").exists()
 
 
-def test_unfetchable_commit_names_catalogue_version_commit(tmp_path):
+def test_wrong_commit_fails_before_any_tree_is_fetched(tmp_path):
+    """The record phase checks the commit; the tree phase never runs."""
     released = release_catalogue(tmp_path)
     entry = _entry(released, commit="0" * 40)
     with pytest.raises(CatalogueError) as err:
         _open(tmp_path, released, entry)
     message = str(err.value)
     assert "'acme'" in message and released.version in message and "0" * 40 in message
-    assert "cannot fetch" in message
+    assert "names commit" in message
+    store = CatalogueStore(tmp_path / "store")
+    assert not store.has_tree(released.uri, released.commit)
+    assert not store.has_tree(released.uri, "0" * 40)
 
 
 def test_unreachable_remote_fails(tmp_path):
@@ -253,7 +268,7 @@ def test_failure_is_kept_and_refused_without_refetch(tmp_path):
     with pytest.raises(CatalogueError):
         _open(tmp_path, released)
     store = CatalogueStore(tmp_path / "store")
-    result = store.read_result(released.uri, released.commit, released.version)
+    result = store.read_record(released.uri, released.commit, released.version)
     assert result and result["errors"]
     shutil.rmtree(released.bare)
     with pytest.raises(CatalogueError, match="no trusted signer"):
