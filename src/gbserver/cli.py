@@ -115,6 +115,25 @@ def _require_shared_settings() -> None:
             logger.warning("Shared mode: %s is unset; using %r.", name, value)
 
 
+def _warn_unscoped_signers() -> None:
+    """Warn about catalogue signers and approvers trusted for any source."""
+    subcommand = click.get_current_context().invoked_subcommand
+    if subcommand not in _SERVER_COMPONENTS and subcommand != "standalone":
+        return
+    from gbserver.types import constants
+    from gbserver.types.deployment import unscoped_signers
+
+    settings = constants.DEPLOYMENT_SETTINGS
+    if not settings.catalogues_enabled:
+        return
+    for name in unscoped_signers(settings):
+        logger.warning(
+            "Catalogue %s has no sources and no catalogues: its key is trusted "
+            "for releases of any catalogue from any source.",
+            name,
+        )
+
+
 @click.command(cls=GraniteBuildServerCLI, context_settings=CONTEXT_SETTINGS)
 @click.option(
     "--log-level",
@@ -177,6 +196,7 @@ def gbserver(
     _require_explicit_mode()  # before any standalone setup
     check_and_init_for_standalone()
     _require_shared_settings()
+    _warn_unscoped_signers()
 
     if gb_admin_table_prefix is not None:
         logger.warning(

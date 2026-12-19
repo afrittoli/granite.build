@@ -24,8 +24,9 @@ from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from gbcommon.catalogue.source import canonical_source, is_relative_local_source
 from gbcommon.utils.env import parse_boolean
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,37 @@ class CatalogueSignerConfig(BaseModel):
     catalogues: List[str] = []
     """Catalogue identity URIs this signer may sign (a pin's ``uri`` without a
     PyPI ``==version`` or an OCI ``@digest``); empty means any catalogue."""
+
+    sources: List[str] = []
+    """Git URIs of the repos this signer may sign releases of, compared with a
+    release record's signed ``source`` after canonicalising both (so
+    ``git+https://host/o/r.git`` and ``https://host/o/r`` match); empty means
+    any source."""
+
+    @field_validator("sources")
+    @classmethod
+    def _validate_sources(cls, values: List[str]) -> List[str]:
+        """Every scope must be a usable source URI.
+
+        A scope that cannot be canonicalised would silently match nothing, and
+        a relative local path would resolve against the server's working
+        directory, so both are refused at configuration time.
+        """
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("source must be a non-empty git URI")
+            canonical_source(value)
+            if is_relative_local_source(value):
+                raise ValueError(
+                    f"source {value!r} is a relative local path; "
+                    "a file source must be absolute"
+                )
+        return values
+
+    @property
+    def unscoped(self) -> bool:
+        """Whether the signer may sign any catalogue from any source."""
+        return not self.sources and not self.catalogues
 
 
 class OciRecordSource(BaseModel):
@@ -233,7 +265,10 @@ class GBServerDeploymentSettings(BaseModel):
 
     catalogue_trusted_signers: List[CatalogueSignerConfig] = []
     """Signers whose release signatures verify (YAML only).  A signer with a
-    non-empty ``catalogues`` list is used only for pins whose identity URI is in it."""
+    non-empty ``catalogues`` list is used only for pins whose identity URI is in
+    it; one with a non-empty ``sources`` list only for release records whose
+    signed ``source`` is in it.  A record without a source (schema v1) is
+    refused under ``fail``."""
 
     catalogue_record_sources: List[CatalogueRecordSourcesConfig] = []
     """Where each catalogue's release records are published (YAML only),
@@ -251,7 +286,8 @@ class GBServerDeploymentSettings(BaseModel):
 
     catalogue_approvers: List[CatalogueSignerConfig] = []
     """Approvers whose approval signatures verify (YAML only), the shape of
-    ``catalogue_trusted_signers``; ``catalogues`` limits one to those URIs."""
+    ``catalogue_trusted_signers``; ``catalogues`` limits one to those URIs,
+    ``sources`` to releases whose signed ``source`` is one of those repos."""
 
     development_server: bool = False
     """A development server accepts ``file://`` catalogues (unsigned, read live),
@@ -513,6 +549,22 @@ def defaulted_shared_settings(settings: GBServerDeploymentSettings) -> Dict[str,
         for f in EXPECTED_WHEN_SHARED
         if f not in settings.model_fields_set
     }
+
+
+def unscoped_signers(settings: GBServerDeploymentSettings) -> List[str]:
+    """Names of signers and approvers with neither ``sources`` nor ``catalogues``.
+
+    Such a signer's key is trusted for any catalogue from any source.
+    """
+    return [
+        f"{role} {cfg.name}"
+        for role, configs in (
+            ("signer", settings.catalogue_trusted_signers),
+            ("approver", settings.catalogue_approvers),
+        )
+        for cfg in configs
+        if cfg.unscoped
+    ]
 
 
 def missing_shared_settings(settings: GBServerDeploymentSettings) -> List[str]:

@@ -27,7 +27,7 @@ from gbcommon.catalogue.distribution import (
     push_oci,
     push_referrer,
 )
-from gbcommon.catalogue.release import build_release_record
+from gbcommon.catalogue.release import ReleaseRecord, build_release_record
 from gbcommon.catalogue.signing import generate_keypair, sign_blob
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -72,6 +72,8 @@ class ReleasedCatalogue:
         pristine: The tree the record was built from (for packaging tests).
         record_json: The canonical JSON bytes that were signed.
         signature: The base64 signature over ``record_json``.
+        source: The canonical source the record names (empty for a v1
+            record).
     """
 
     bare: Path
@@ -85,6 +87,7 @@ class ReleasedCatalogue:
     pristine: Path
     record_json: bytes
     signature: str
+    source: str = ""
 
     def entry(self, name: str) -> dict:
         """A space.yaml ``catalogues:`` entry pinning this release."""
@@ -141,6 +144,7 @@ def release_catalogue(
     tamper: Optional[Callable[[Path], None]] = None,
     sign: bool = True,
     key: Optional[tuple[Path, Path]] = None,
+    record_source: Optional[str] = None,
 ) -> ReleasedCatalogue:
     """Release a catalogue: commit the tree, record it, sign, publish both.
 
@@ -158,6 +162,9 @@ def release_catalogue(
             from, so the record does not match the commit it names.
         sign: Write a signature (else an empty one).
         key: An existing ``(private, public)`` pair to sign with.
+        record_source: The ``--source`` of the release; None names the bare
+            repo (``git+file://<bare>``, stored canonical), empty writes a
+            v1 record without a source.
 
     Returns:
         The released catalogue.
@@ -175,10 +182,13 @@ def release_catalogue(
     git(work, "add", "-A")
     git(work, "commit", "-q", "-m", "release commit")
     commit = git(work, "rev-parse", "HEAD")
-    record = build_release_record(pristine, commit).to_canonical_json()
+    bare = tmp / f"{label}.git"
+    if record_source is None:
+        record_source = f"git+file://{bare}"
+    built = build_release_record(pristine, commit, source=record_source)
+    record = built.to_canonical_json()
     private, public = key or new_keypair(tmp, key_stem)
     signature = sign_blob(record, private.read_bytes()) if sign else ""
-    bare = tmp / f"{label}.git"
     git(tmp, "clone", "-q", "--bare", str(work), str(bare))
     records_work = tmp / f"{label}-records-src"
     records_work.mkdir()
@@ -201,6 +211,7 @@ def release_catalogue(
         pristine=pristine,
         record_json=record,
         signature=signature,
+        source=built.source,
     )
 
 
@@ -438,6 +449,7 @@ def release_catalogue_versions(
     key_stem: str = "test",
     edit: Optional[Callable[[Path, str], None]] = None,
     keys: Optional[dict] = None,
+    record_source: Optional[str] = None,
 ) -> "dict[str, ReleasedCatalogue]":
     """Release several versions of one catalogue into one bare repo.
 
@@ -455,6 +467,8 @@ def release_catalogue_versions(
             committed, to change that version's tree.
         keys: Version to the ``(private, public)`` pair that signs it; other
             versions are signed with the default key.
+        record_source: The ``--source`` of every release; None names the
+            bare repo, empty writes v1 records.
 
     Returns:
         Version to its release; all share ``bare``, ``uri``, ``records``.
@@ -469,6 +483,9 @@ def release_catalogue_versions(
     records_work = tmp / f"{label}-records-src"
     records_work.mkdir()
     git(records_work, "init", "-q", "-b", "main")
+    bare = tmp / f"{label}.git"
+    if record_source is None:
+        record_source = f"git+file://{bare}"
     built = []
     for version in versions:
         _set_version(work / "catalogue.yaml", version)
@@ -482,7 +499,8 @@ def release_catalogue_versions(
         commit = git(work, "rev-parse", "HEAD")
         pristine = tmp / f"{label}-{version}-pristine"
         shutil.copytree(work, pristine, ignore=shutil.ignore_patterns(".git"))
-        record = build_release_record(pristine, commit).to_canonical_json()
+        release_record = build_release_record(pristine, commit, source=record_source)
+        record = release_record.to_canonical_json()
         private, public = keys.get(version) or default_key
         signature = sign_blob(record, private.read_bytes())
         (records_work / f"{version}.json").write_bytes(record)
@@ -490,7 +508,6 @@ def release_catalogue_versions(
         built.append((version, commit, private, public, pristine, record, signature))
     git(records_work, "add", "-A")
     git(records_work, "commit", "-q", "-m", "release records")
-    bare = tmp / f"{label}.git"
     git(tmp, "clone", "-q", "--bare", str(work), str(bare))
     records = tmp / f"{label}-records.git"
     git(tmp, "clone", "-q", "--bare", str(records_work), str(records))
@@ -507,6 +524,7 @@ def release_catalogue_versions(
             pristine=pristine,
             record_json=record,
             signature=signature,
+            source=ReleaseRecord.from_json(record).source,
         )
         for version, commit, private, public, pristine, record, signature in built
     }

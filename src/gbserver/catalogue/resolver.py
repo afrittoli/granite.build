@@ -45,6 +45,7 @@ from gbcommon.catalogue.signing import (
     verify_blob,
     verify_release,
 )
+from gbcommon.catalogue.source import same_source
 from gbserver.catalogue.config import BundlePin, CatalogueEntry, check_bundle_pin
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.settings import catalogue_settings
@@ -238,10 +239,43 @@ class CatalogueRecord:
     check_tree: bool = field(default=False)
 
 
+@dataclass(frozen=True)
+class _ScopedSigner(TrustedSigner):
+    """A trusted signer or approver and the release sources it may sign.
+
+    Attributes:
+        sources: The configured source URIs; empty means any source.
+    """
+
+    sources: Tuple[str, ...] = ()
+
+
+def _signers_for_source(
+    signers: List[TrustedSigner], source: str
+) -> List[TrustedSigner]:
+    """The signers whose ``sources`` include ``source`` (or are empty)."""
+    return [
+        signer
+        for signer in signers
+        if not getattr(signer, "sources", ())
+        or any(same_source(scope, source) for scope in signer.sources)
+    ]
+
+
+def _no_source_error() -> str:
+    """The error of a release record that names no source (A7)."""
+    return (
+        "release record names no source (schema gb-release-record/v1); "
+        "re-release it with gb catalogue release --source"
+    )
+
+
 def _signers_fingerprint(signers: List[TrustedSigner]) -> str:
     digest = hashlib.sha256()
     for signer in signers:
         digest.update(signer.name.encode() + b"\0" + signer.public_key_pem + b"\0")
+        for source in getattr(signer, "sources", ()):
+            digest.update(b"source\0" + source.encode() + b"\0")
     return digest.hexdigest()
 
 
@@ -373,7 +407,11 @@ class CatalogueResolver:
                     entry.version,
                     entry.commit,
                 ) from exc
-            signers.append(TrustedSigner(name=cfg.name, public_key_pem=pem))
+            signers.append(
+                _ScopedSigner(
+                    name=cfg.name, public_key_pem=pem, sources=tuple(cfg.sources)
+                )
+            )
         return signers
 
     def _record_sources(self, entry: CatalogueEntry) -> List[RecordSource]:
@@ -871,15 +909,21 @@ class CatalogueResolver:
         record = ReleaseRecord.from_json(blob)
         failures: List[str] = []
         found = False
-        candidates: List[Tuple[str, _ApprovalFetch]] = [first] if first else []
-        for source in sources:
-            candidates.append(
-                (
-                    _describe_source(source),
-                    lambda source=source: self._fetch_approvals(source, record),
+        # Only approvers scoped to the release's signed source may approve it.
+        approvers = _signers_for_source(approvers, record.source)
+        candidates: List[Tuple[str, _ApprovalFetch]] = []
+        if approvers:
+            candidates = [first] if first else []
+            for source in sources:
+                candidates.append(
+                    (
+                        _describe_source(source),
+                        lambda source=source: self._fetch_approvals(source, record),
+                    )
                 )
-            )
-        if not candidates:
+        if not approvers:
+            failures.append(f"no trusted approver for source {record.source}")
+        elif not candidates:
             failures.append(
                 f"no approval source is configured for {entry.identity_uri}"
             )
@@ -1093,8 +1137,13 @@ class CatalogueResolver:
     ]:
         """Check one release record against the pin.
 
-        The signature (:func:`verify_release`) and the record's version and
-        commit against the pin's.  The tree is checked in the tree phase.
+        The signature (:func:`verify_release`) by the signers whose
+        ``sources`` include the record's signed ``source``, and the record's
+        version and commit against the pin's.  The record is parsed before
+        its signature is checked, to read its source; nothing it says is
+        trusted unless a signer scoped to that source verifies it.  A record
+        without a source (schema v1) fails.  The tree is checked in the tree
+        phase.
 
         Returns:
             The errors (empty when the record passed), the signer that
@@ -1106,15 +1155,21 @@ class CatalogueResolver:
         signer: Optional[str] = None
         verified: Optional[Tuple[bytes, bytes]] = None
         try:
-            signer = verify_release(blob, signature.strip(), signers)
-            verified = (blob, _verifying_key(blob, signature.strip(), signers))
-        except (SignatureError, ReleaseError) as exc:
-            errors.append(str(exc))
-        try:
             record = ReleaseRecord.from_json(blob)
         except ReleaseError as exc:
             errors.append(f"unreadable release record: {exc}")
-            return errors, signer, None, None
+            return errors, None, None, None
+        scoped = _signers_for_source(signers, record.source) if record.source else []
+        if not record.source:
+            errors.append(_no_source_error())
+        elif not scoped:
+            errors.append(f"no trusted signer for source {record.source}")
+        else:
+            try:
+                signer = verify_release(blob, signature.strip(), scoped)
+                verified = (blob, _verifying_key(blob, signature.strip(), scoped))
+            except (SignatureError, ReleaseError) as exc:
+                errors.append(str(exc))
         if record.version != entry.version:
             errors.append(
                 f"release record is for version {record.version}, not {entry.version}"

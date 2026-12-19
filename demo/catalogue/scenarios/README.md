@@ -75,7 +75,7 @@ the REST API (`/api/v1/builds/<id>/status2`).
 **5. What is refused** (`05-refused.sh`). Four pins that the server refuses
 at validation, each with its reason: a commit that is not the one the release
 record names; a release of `community/eval-steps` signed with the mallory key
-where the server trusts only `acme-ci` for that catalogue; a catalogue on a
+where the server trusts only `acme-ci` for that catalogue and its source; a catalogue on a
 host that is not on the allowlist; a private catalogue whose `credential`
 secret the space does not have. The good pin is restored at the end and
 validates.

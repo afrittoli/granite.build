@@ -41,8 +41,9 @@ git clone -q --mirror "$GIT_MIRRORS/$ORG/$REPO.git" "$community/eval-steps.git"
 git init -q --bare -b main "$community/eval-steps-releases.git"
 mkdir -p "$SCRATCH/mallory"
 git -C "$WORK/$ORG/$REPO" archive --format=tar --prefix=tree/ "$commit" | tar -x -C "$SCRATCH/mallory"
-show "gb catalogue release tree --commit ${commit:0:12}... --key mallory.key --out out"
+show "gb catalogue release tree --commit ${commit:0:12}... --source $PUBLIC_GIT_URL/community/eval-steps --key mallory.key --out out"
 gb catalogue release "$SCRATCH/mallory/tree" --commit "$commit" \
+  --source "$PUBLIC_GIT_URL/community/eval-steps" \
   --key "$STATE_DIR/keys/mallory.key" --out "$SCRATCH/mallory/out" >/dev/null 2>&1 \
   || fail "mallory's release could not be written"
 git clone -q "$community/eval-steps-releases.git" "$SCRATCH/mallory/records" 2>/dev/null
