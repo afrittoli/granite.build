@@ -28,11 +28,13 @@ case "$SERVER_PROFILE" in
     SERVER_PORT=${DEMO_SERVER_PORT:-8091}
     SERVER_DIR="$STATE_DIR/server"
     DEVELOPMENT_SERVER=true
+    CATALOGUE_REQUIRE_APPROVAL=false
     ;;
   production)
     SERVER_PORT=${DEMO_SERVER_PORT_PRODUCTION:-8092}
     SERVER_DIR="$STATE_DIR/server-production"
     DEVELOPMENT_SERVER=false
+    CATALOGUE_REQUIRE_APPROVAL=true
     ;;
   *)
     die "unknown DEMO_SERVER_PROFILE: $SERVER_PROFILE (development or production)"
@@ -61,6 +63,7 @@ catalogue_store_dir: $SERVER_DIR/store
 catalogue_allowed_hosts: [localhost]
 catalogue_policy: fail
 development_server: $DEVELOPMENT_SERVER
+catalogue_require_approval: $CATALOGUE_REQUIRE_APPROVAL
 catalogue_trusted_signers:
   - name: acme-ci
     public_key_file: $STATE_DIR/keys/acme-ci.pub
@@ -70,23 +73,48 @@ catalogue_trusted_signers:
     sources:
       - $PUBLIC_GIT_URL/acme/eval-steps
       - $PUBLIC_GIT_URL/community/eval-steps
-  - name: granite-ci
-    public_key_file: $STATE_DIR/keys/granite-ci.pub
-    catalogues: [git+file://$git/granite/core.git]
-    sources: [$PUBLIC_GIT_URL/granite/core]
+  - name: org-security
+    public_key_file: $STATE_DIR/keys/org-security.pub
+    catalogues:
+      - git+file://$git/acme/eval-steps.git
+      - git+file://$git/community/eval-steps.git
+      - git+file://$git/granite/core.git
+    sources:
+      - $PUBLIC_GIT_URL/acme/eval-steps
+      - $PUBLIC_GIT_URL/community/eval-steps
+      - $PUBLIC_GIT_URL/granite/core
 catalogue_record_sources:
   - uri: git+file://$git/acme/eval-steps.git
     sources:
       - kind: git
         uri: git+file://$git/acme/eval-steps-releases.git
+    approval_sources:
+      - kind: git
+        uri: git+file://$git/security/approvals.git
   - uri: git+file://$git/granite/core.git
     sources:
       - kind: git
         uri: git+file://$git/granite/core-releases.git
+    approval_sources:
+      - kind: git
+        uri: git+file://$git/security/approvals.git
   - uri: git+file://$git/community/eval-steps.git
     sources:
       - kind: git
         uri: git+file://$git/community/eval-steps-releases.git
+    approval_sources:
+      - kind: git
+        uri: git+file://$git/security/approvals.git
+catalogue_mirrors:
+  - source: $PUBLIC_GIT_URL/acme/eval-steps
+    locations:
+      - git+file://$git/acme/eval-steps.git
+  - source: $PUBLIC_GIT_URL/community/eval-steps
+    locations:
+      - git+file://$git/community/eval-steps.git
+  - source: $PUBLIC_GIT_URL/granite/core
+    locations:
+      - git+file://$git/granite/core.git
 EOF
 }
 

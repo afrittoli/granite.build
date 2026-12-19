@@ -670,7 +670,7 @@ class CatalogueResolver:
                             )
             except DistributionError as exc:
                 raise FetchError(f"cannot fetch: {exc}") from exc
-            self._check_mirror_bundle(entry, pin, bundle, record)
+            self._check_mirror_bundle(entry, pin, bundle, location, record)
             store.install_tree(entry.uri, commit, bundle.tree, scope)
         finally:
             shutil.rmtree(work, ignore_errors=True)
@@ -680,26 +680,28 @@ class CatalogueResolver:
         entry: CatalogueEntry,
         pin: BundlePin,
         bundle: ReleaseBundle,
+        location: str,
         record: Optional[ReleaseRecord] = None,
     ) -> None:
         """Check that a cross-scheme mirror's bundle is the pinned release.
 
-        Under policy ``off`` the record's signatures are not checked, but its
-        version, commit and package (and the tree, later) still are.  Under
-        any other policy the record the bundle carries must verify with the
-        pin's signers, and must name the pin's version and commit, and the
-        tree must match it.  A bundle that carries no record of its own is
-        checked against ``record``, the one the record phase verified.
+        Under policy ``off`` a cross-scheme mirror is not used at all: a git
+        fetch by commit keeps the object-hash guarantee, a bundle fetched by
+        version does not.  Under any other policy the record the bundle
+        carries must verify with the pin's signers, and must name the pin's
+        version and commit, and the tree must match it.  A bundle that
+        carries no record of its own is checked against ``record``, the one
+        the record phase verified.
 
         Raises:
-            FetchError: If the bundle is not the pin's release.
+            FetchError: If the bundle is not the pin's release, or if a
+                cross-scheme mirror is offered under policy ``off``.
         """
         if self.settings.catalogue_policy == "off":
-            try:
-                self._bundle_record_off(entry, pin, bundle.tree, bundle.record_json)
-            except CatalogueError as exc:
-                raise FetchError(exc.reason) from exc
-            return
+            raise FetchError(
+                f"cross-scheme mirror {location} needs a verified release "
+                "record; it is not used under catalogue policy off"
+            )
         if bundle.record_json:
             signers = self._signers(entry)
             if not signers:

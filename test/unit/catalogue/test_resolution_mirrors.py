@@ -412,3 +412,152 @@ def test_git_env_disables_redirects_and_keeps_other_config(tmp_path, monkeypatch
     assert env["GIT_CONFIG_VALUE_0"] == "Authorization: Basic x"
     assert env["GIT_CONFIG_KEY_1"] == "http.followRedirects"
     assert env["GIT_CONFIG_VALUE_1"] == "false"
+
+
+# -- air-gapped ----------------------------------------------------------------
+
+
+def test_air_gapped_no_outbound_calls(tmp_path, monkeypatch):
+    """An air-gapped server resolves a pin via internal mirrors with zero outbound calls.
+
+    The pin's own URI is an outside host (upstream.example.com).  The server's
+    catalogue_allowed_hosts only lists localhost.  A catalogue_mirrors entry
+    points the upstream repo to an internal mirror (git+https://internal.example.com/...).
+    Record and approval sources are also internal (git+file).  The test patches
+    _request, _run_git and requests.Session.request so that any call to a host
+    outside the allowed list fails the test.  The resolver must fetch only from
+    the internal mirror and never touch the pin's URI or any other outside host.
+    """
+    import requests
+    from gbcommon.catalogue import distribution as dist_module
+    from gbserver.catalogue import store as store_module
+
+    # Release a catalogue so we have a signed record and keys.
+    released = release_catalogue(tmp_path)
+    # The pin's URI is an outside host; the mirror is the only allowed location.
+    pin_uri = "git+https://upstream.example.com/acme/eval-steps"
+    # Internal mirror location (host internal.example.com is NOT in allowed_hosts,
+    # so the test must verify the server doesn't even try it when the tree is
+    # already in the store.  Here we use a file:// mirror so the fetch is local.)
+    mirror_bare = _clone(released, tmp_path)
+    mirror_location = f"git+file://{mirror_bare}"
+
+    # Track all hosts any patched function is asked to reach.
+    reached_hosts: list[str] = []
+
+    # 1. Patch distribution._request (used by PyPI/OCI fetches).
+    real_request = dist_module._request
+
+    def tracking_request(*args, **kwargs):
+        url = args[1] if len(args) > 1 else kwargs.get("url", "")
+        from urllib.parse import urlparse
+
+        host = (urlparse(url).hostname or "").lower()
+        if host:
+            reached_hosts.append(f"_request:{host}")
+        # Only allow localhost; anything else fails.
+        if host not in ("localhost", "127.0.0.1"):
+            raise dist_module.DistributionError(
+                f"air-gap violation: _request to {host} not allowed"
+            )
+        return real_request(*args, **kwargs)
+
+    monkeypatch.setattr(dist_module, "_request", tracking_request)
+
+    # 2. Patch store._run_git (used by git fetches).
+    real_run_git = store_module._run_git
+
+    def tracking_run_git(argv, cwd, env):
+        # The URL is in argv for fetch/ls-remote.
+        url = ""
+        for arg in argv:
+            if arg.startswith(("http://", "https://", "ssh://", "file://")):
+                url = arg
+                break
+        from urllib.parse import urlparse
+
+        host = (urlparse(url).hostname or "").lower()
+        if host:
+            reached_hosts.append(f"_run_git:{host}")
+        if host not in ("localhost", "127.0.0.1", ""):
+            raise store_module.FetchError(
+                f"air-gap violation: _run_git to {host} not allowed"
+            )
+        return real_run_git(argv, cwd, env)
+
+    monkeypatch.setattr(store_module, "_run_git", tracking_run_git)
+
+    # 3. Patch requests.Session.request (defense in depth).
+    real_session_request = requests.Session.request
+
+    def tracking_session_request(self, method, url, *args, **kwargs):
+        from urllib.parse import urlparse
+
+        host = (urlparse(url).hostname or "").lower()
+        if host:
+            reached_hosts.append(f"Session.request:{host}")
+        if host not in ("localhost", "127.0.0.1"):
+            raise requests.RequestException(
+                f"air-gap violation: Session.request to {host} not allowed"
+            )
+        return real_session_request(self, method, url, *args, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "request", tracking_session_request)
+
+    # Settings: only localhost allowed; mirror points upstream to internal file mirror.
+    # Record source and approval source are also file:// (internal).
+    settings = _settings(
+        tmp_path,
+        released,
+        mirrors=[_mirror_of(released, [mirror_location])],
+        catalogue_allowed_hosts=["localhost"],
+        catalogue_require_approval=True,
+        catalogue_record_sources=[
+            {
+                "uri": pin_uri,
+                "sources": [{"kind": "git", "uri": released.records_uri, "path": ""}],
+                "approval_sources": [
+                    {"kind": "git", "uri": released.records_uri, "path": "approvals"}
+                ],
+            }
+        ],
+        catalogue_approvers=[
+            CatalogueSignerConfig(
+                name="org-security", public_key_file=str(released.public_key)
+            )
+        ],
+    )
+
+    # Approve the release in the internal records repo (same as records_uri).
+    from libgbtest.catalogue import approve_release
+
+    approve_release(
+        released, released.private_key, released.records, path="approvals"
+    )
+
+    # The pin uses the OUTSIDE URI (upstream.example.com), but the mirror
+    # configuration redirects it to the internal file mirror.
+    entry = CatalogueEntry(
+        name="acme-eval",
+        uri=pin_uri,  # outside host!
+        version=released.version,
+        commit=released.commit,
+        catalogue="acme-eval",
+    )
+
+    opened = CatalogueResolver(settings).open(entry)
+
+    # The catalogue should open successfully, served from the mirror.
+    assert opened.signer == "acme-ci" and not opened.errors
+    assert opened.verification == "verified"
+    assert opened.approval == "approved"
+    assert opened.approver == "org-security"
+    # The location reported is the mirror location.
+    assert opened.location == mirror_location
+
+    # No outside host was reached.
+    outside = [h for h in reached_hosts if "upstream.example.com" in h or "internal.example.com" in h]
+    assert not outside, f"air-gap violated: reached {outside}"
+    # The pin's own URI was never used for fetch.
+    pin_host = "upstream.example.com"
+    assert not any(pin_host in h for h in reached_hosts), f"pin host reached: {reached_hosts}"

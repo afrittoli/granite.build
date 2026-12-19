@@ -156,10 +156,12 @@ with open(sys.argv[1], encoding="utf-8") as handle:
     --password-env DEMO_PYPI_PASSWORD
   unset DEMO_PYPI_PASSWORD
 
-  # 3. Mirror the OCI artifact, unchanged, to the internal registry.
+  # 3. Mirror the OCI artifact, unchanged, to the internal registry, copying
+  # release and approval referrers so the internal artifact has the same
+  # signed metadata.
   local internal_repo="mirrors/$org-$repo"
   local internal_oci_ref mirror_digest
-  log "mirroring $org/$repo:$version to $internal_repo on the internal registry"
+  log "mirroring $org/$repo:$version to $internal_repo on the internal registry (with referrers)"
   mirror_digest=$(gb_cli catalogue mirror \
     --from-registry "$PUBLIC_OCI_URL" \
     --from-repository "$org/$repo" \
@@ -185,7 +187,7 @@ with open(sys.argv[1], encoding="utf-8") as handle:
     approval='skipped (--no-approve)'
   else
     approval=$(write_approval "$name" "$version" "$record_file" \
-      "${record_file%.json}.sig")
+      "${record_file%.json}.sig" "$mirror_digest" "$internal_repo")
   fi
 
   printf '\n'
@@ -245,13 +247,15 @@ mirror_git() {
   fi
 }
 
-# write_approval NAME VERSION RECORD_FILE SIGNATURE_FILE -- sign and commit an
+# write_approval NAME VERSION RECORD_FILE SIGNATURE_FILE [MIRROR_DIGEST] [INTERNAL_REPO] -- sign and commit an
 # approval of the release record.  Prints the approval commit.
 write_approval() {
   local name=${1:?catalogue name required}
   local version=${2:?version required}
   local record_file=${3:?record file required}
   local signature_file=${4:?release signature file required}
+  local mirror_digest=${5:-}
+  local internal_repo=${6:-}
   local work="$STATE_DIR/work/security/approvals"
   local key="$STATE_DIR/keys/org-security.key"
   local token url rel sig approval_commit
@@ -303,6 +307,25 @@ write_approval() {
     die "failed to push the approval for $name $version"
   fi
   log "recorded signed approval for $name $version as $approval_commit"
+
+  # Also push the approval as an OCI referrer of the mirrored artifact.
+  if [[ -n "$mirror_digest" && -n "$internal_repo" ]]; then
+    local approval_json approval_sig
+    approval_json=$(cat "$work/approvals/$rel")
+    approval_sig=$(cat "$work/approvals/$sig")
+    log "pushing approval as OCI referrer of $internal_repo@$mirror_digest"
+    gb_cli catalogue approve \
+      --record "$record_file" \
+      --signature "$signature_file" \
+      --key "$key" \
+      --approver org-security \
+      --oci-registry "$INTERNAL_OCI_URL" \
+      --oci-repository "$internal_repo" \
+      --digest "$mirror_digest" >/dev/null \
+      || die "failed to push approval as OCI referrer"
+    log "pushed approval as OCI referrer"
+  fi
+
   printf '%s\n' "$approval_commit"
 }
 

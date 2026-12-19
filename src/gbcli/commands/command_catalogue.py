@@ -1145,13 +1145,29 @@ def push_release_referrer(registry, repository, digest, record, signature):
     required=True,
     help="The tag to create or update on the destination.",
 )
-def mirror(from_registry, from_repository, reference, to_registry, to_repository, tag):
-    """Copy a catalogue artifact between OCI registries, unchanged."""
+@click.option(
+    "--referrers/--no-referrers",
+    default=True,
+    help="Also copy the artifact's release and approval referrers (default: on).",
+)
+def mirror(from_registry, from_repository, reference, to_registry, to_repository, tag, referrers):
+    """Copy a catalogue artifact between OCI registries, unchanged.
+
+    By default, the artifact's release and approval referrers are also
+    copied (at most 16 of each), so the internal artifact has the same
+    signed metadata.  Use --no-referrers to copy only the artifact itself.
+    """
     from gbcommon.catalogue.distribution import DistributionError, copy_oci
 
     try:
         digest = copy_oci(
-            from_registry, from_repository, reference, to_registry, to_repository, tag
+            from_registry,
+            from_repository,
+            reference,
+            to_registry,
+            to_repository,
+            tag,
+            referrers=referrers,
         )
     except (DistributionError, OSError) as exc:
         _fail(str(exc))
