@@ -243,6 +243,8 @@ class CatalogueMirrorConfig(BaseModel):
         A ``file:`` location would bypass the host allowlist (and an
         air-gap), and a pinned one would be fetched by something other than
         the pinned commit or digest; both are refused at configuration time.
+        User information, a query and a fragment are refused too: a location
+        is echoed in errors and lineage, so it must carry no credential.
         """
         for value in values:
             if not isinstance(value, str) or not value.strip():
@@ -255,6 +257,18 @@ class CatalogueMirrorConfig(BaseModel):
             parsed = urlparse(text)
             if parsed.scheme.rsplit("+", 1)[-1].lower() == "file":
                 raise ValueError(f"location {value!r} must not be a file URI")
+            if (
+                parsed.username is not None
+                or parsed.password is not None
+                or "@" in parsed.netloc
+            ):
+                raise ValueError(
+                    f"location {value!r} must not hold user information"
+                )
+            if parsed.query or parsed.fragment:
+                raise ValueError(
+                    f"location {value!r} must not have a query or fragment"
+                )
             if "==" in parsed.path:
                 raise ValueError(f"location {value!r} must not carry a version")
             if "@" in parsed.path:

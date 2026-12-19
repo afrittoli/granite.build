@@ -134,10 +134,28 @@ def test_git_mirror_is_used_in_place_of_the_pin_uri(tmp_path, monkeypatch):
         == tmp_path / "store" / "shared" / uri_digest(released.uri) / released.commit
     )
     assert (opened.root / "catalogue.yaml").is_file()
+    # A second build reuses the stored tree: no location served it.
     hit = CataloguePool([_entry(released)], CatalogueResolver(settings)).lookup(
         "eval/toy-accuracy"
     )
-    assert hit.lineage()["location"] == MIRROR
+    assert not hit.lineage().get("location")
+
+
+def test_a_cached_tree_reports_no_mirror_location(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    first = CatalogueResolver(_settings(tmp_path, released)).open(_entry(released))
+    assert first.location == released.uri
+    # The tree is in the store now: a mirror configured afterwards is not
+    # used, and must not be reported as the location.
+    mirror_bare = _clone(released, tmp_path)
+    seen = _redirect_fetches(monkeypatch, {MIRROR: mirror_bare})
+    settings = _settings(tmp_path, released, mirrors=[_mirror_of(released, [MIRROR])])
+    resolver = CatalogueResolver(settings)
+    opened = resolver.open(_entry(released))
+    assert opened.location == ""
+    assert MIRROR not in seen
+    hit = CataloguePool([_entry(released)], resolver).lookup("eval/toy-accuracy")
+    assert hit.lineage()["location"] == ""
 
 
 def test_first_location_down_the_second_is_used(tmp_path, monkeypatch):
@@ -311,6 +329,21 @@ def test_config_refuses_a_file_location():
 @pytest.mark.parametrize(
     "location",
     [
+        "git+https://svc:x@mirror.example.com/a/b",
+        "git+https://mirror.example.com/a/b?token=1",
+        "git+https://mirror.example.com/a/b#f",
+    ],
+)
+def test_config_refuses_locations_with_userinfo_query_or_fragment(location):
+    with pytest.raises(ValidationError):
+        GBServerDeploymentSettings(
+            catalogue_mirrors=[{"source": UPSTREAM, "locations": [location]}]
+        )
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
         "git+https://mirror.example.com/acme/eval-steps@" + "a" * 40,
         "pypi+https://mirror.example.com/simple/gb-catalogue-acme==1.0.0",
         "oci://mirror.example.com/acme/eval-steps@sha256:" + "b" * 64,
@@ -336,3 +369,46 @@ def test_config_refuses_a_source_that_is_no_repo_uri():
         GBServerDeploymentSettings(
             catalogue_mirrors=[{"source": "ftp://example.com/o/r", "locations": [MIRROR]}]
         )
+
+
+# -- git hardening -------------------------------------------------------------
+
+
+def test_git_env_disables_redirects_and_keeps_other_config(tmp_path, monkeypatch):
+    from gbserver.catalogue import store as store_module
+
+    # A caller may already have GIT_CONFIG_* entries (a credential header).
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "0")
+    calls = []
+
+    class Done:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def fake_run(argv, cwd, env, capture_output, timeout, check):
+        calls.append(env)
+        return Done()
+
+    monkeypatch.setattr(store_module.subprocess, "run", fake_run)
+    store_module._run_git(["fetch"], tmp_path, {})
+    env = calls[-1]
+    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_CONFIG_KEY_0"] == "http.followRedirects"
+    assert env["GIT_CONFIG_VALUE_0"] == "false"
+
+    store_module._run_git(
+        ["fetch"],
+        tmp_path,
+        {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://mirror.example.com/.extraHeader",
+            "GIT_CONFIG_VALUE_0": "Authorization: Basic x",
+        },
+    )
+    env = calls[-1]
+    assert env["GIT_CONFIG_COUNT"] == "2"
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://mirror.example.com/.extraHeader"
+    assert env["GIT_CONFIG_VALUE_0"] == "Authorization: Basic x"
+    assert env["GIT_CONFIG_KEY_1"] == "http.followRedirects"
+    assert env["GIT_CONFIG_VALUE_1"] == "false"

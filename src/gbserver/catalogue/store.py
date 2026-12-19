@@ -103,6 +103,20 @@ def _run_git(args: List[str], cwd: Path, env: Mapping[str, str]) -> bytes:
         "GIT_CONFIG_NOSYSTEM": "1",
         **env,
     }
+    # An allowed host must not redirect git to a disallowed one: no
+    # http.followRedirects.  Append to any GIT_CONFIG_* already set (a
+    # credential's extraHeader) rather than replace it.
+    try:
+        config_count = int(full_env.get("GIT_CONFIG_COUNT", "0") or "0")
+    except ValueError:
+        config_count = 0
+    full_env.update(
+        {
+            "GIT_CONFIG_COUNT": str(config_count + 1),
+            f"GIT_CONFIG_KEY_{config_count}": "http.followRedirects",
+            f"GIT_CONFIG_VALUE_{config_count}": "false",
+        }
+    )
     try:
         done = subprocess.run(  # noqa: S603
             ["git", *args],

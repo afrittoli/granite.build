@@ -533,8 +533,8 @@ class CatalogueResolver:
 
         Returns:
             The uri the tree was fetched from: the mirror location that
-            served it (the first allowed one when the tree was already in
-            the store), or the pin's own uri when no mirror matches.
+            served it, "" when the tree was already in the store (no
+            location was used), or the pin's own uri when no mirror matches.
 
         Raises:
             FetchError: When the tree cannot be fetched; for a mirrored pin
@@ -545,6 +545,9 @@ class CatalogueResolver:
         if mirror is None:
             store.fetch(entry.uri, commit, scope, credential)
             return entry.uri
+        if store.has_tree(entry.uri, commit, scope):
+            # The tree is already stored: no mirror location served it.
+            return ""
         allowed = {h.lower() for h in self.settings.catalogue_allowed_hosts}
         tried: List[str] = []
         for location in mirror.locations:
