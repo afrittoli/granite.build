@@ -67,6 +67,7 @@ from gbserver.catalogue.store import (
 )
 from gbserver.types.deployment import (
     ApprovalSource,
+    CatalogueMirrorConfig,
     CatalogueSignerConfig,
     GBServerDeploymentSettings,
     GitApprovalSource,
@@ -134,6 +135,9 @@ class OpenCatalogue:
             catalogue.
         approver: The approver whose key verified the approval ("" if none).
         approval_source: A short description of the approval source used.
+        location: The uri the tree was fetched from: a mirror location when
+            one was used (the first allowed one when the tree was already in
+            the store), else the pin's uri.
     """
 
     entry: CatalogueEntry
@@ -147,6 +151,7 @@ class OpenCatalogue:
     approver: str = field(default="")
     approval_source: str = field(default="")
     commit: str = field(default="")
+    location: str = field(default="")
 
     @property
     def live(self) -> bool:
@@ -228,6 +233,8 @@ class CatalogueRecord:
             tree phase fetches it.
         check_tree: Whether the tree phase must verify the tree against
             ``record``.
+        location: The uri the tree was fetched from, when the record phase
+            fetched it (policy ``off`` and development pins); else ``""``.
     """
 
     entry: CatalogueEntry
@@ -245,6 +252,7 @@ class CatalogueRecord:
     source: str = field(default="")
     root: Optional[Path] = field(default=None)
     check_tree: bool = field(default=False)
+    location: str = field(default="")
 
 
 @dataclass(frozen=True)
@@ -475,6 +483,71 @@ class CatalogueResolver:
             )
         return GitToken(label=f"secret:{entry.credential}", token=value)
 
+    def _mirror(self, entry: CatalogueEntry) -> Optional[CatalogueMirrorConfig]:
+        """The mirror whose source is the pin's repo, if any.
+
+        A private pin is never mirrored: its credential is good for its own
+        host only, so its tree is fetched from its own uri.
+        """
+        if entry.is_private:
+            return None
+        for mirror in self.settings.catalogue_mirrors:
+            if same_source(entry.uri, mirror.source):
+                return mirror
+        return None
+
+    def _fetch_tree(
+        self,
+        entry: CatalogueEntry,
+        commit: str,
+        scope: str,
+        credential: Optional[GitToken],
+    ) -> str:
+        """Fetch the tree of ``commit`` into the store; its location.
+
+        A mirrored pin (one whose repo a ``catalogue_mirrors`` entry names)
+        is fetched only from the mirror's locations, in order: a location
+        whose host is not allowed is skipped without network, the next is
+        tried when one fails, and when none is left the error names them
+        all.  The tree is stored under the pin's own uri either way, and a
+        mirror location is fetched with the public rule for its host (a
+        private pin is never mirrored, so no space secret is used).
+
+        Returns:
+            The uri the tree was fetched from: the mirror location that
+            served it (the first allowed one when the tree was already in
+            the store), or the pin's own uri when no mirror matches.
+
+        Raises:
+            FetchError: When the tree cannot be fetched; for a mirrored pin
+                the message names every location tried.
+        """
+        store = self.store()
+        mirror = self._mirror(entry)
+        if mirror is None:
+            store.fetch(entry.uri, commit, scope, credential)
+            return entry.uri
+        allowed = {h.lower() for h in self.settings.catalogue_allowed_hosts}
+        tried: List[str] = []
+        for location in mirror.locations:
+            # Refused before any network access, like the pin's own host.
+            host = catalogue_host(location)
+            if host not in allowed:
+                tried.append(
+                    f"{location}: host {host or '(none)'!r} is not in "
+                    "catalogue_allowed_hosts"
+                )
+                continue
+            try:
+                store.fetch(entry.uri, commit, scope, None, locations=[location])
+            except FetchError as exc:
+                tried.append(f"{location}: {exc}")
+                continue
+            return location
+        raise FetchError(
+            f"no allowed location for {entry.uri}: tried {'; '.join(tried)}"
+        )
+
     def open(self, entry: CatalogueEntry, override: bool = False) -> OpenCatalogue:
         """Open a pinned catalogue: read its record, then fetch its tree.
 
@@ -573,16 +646,17 @@ class CatalogueResolver:
         """
         entry = rec.entry
         if entry.is_file:
-            return OpenCatalogue(entry, rec.root, None, UNRELEASED)
+            return OpenCatalogue(entry, rec.root, None, UNRELEASED, location=entry.uri)
         record = rec.record
         errors = list(rec.errors)
         root = rec.root
+        location = rec.location
         if root is None:
             store = self.store()
             scope = self._scope(entry)
             credential = self._credential(entry)
             try:
-                store.fetch(entry.uri, rec.commit, scope, credential)
+                location = self._fetch_tree(entry, rec.commit, scope, credential)
             except FetchError as exc:
                 raise CatalogueError(
                     entry.name,
@@ -636,6 +710,7 @@ class CatalogueResolver:
             approver=rec.approver,
             approval_source=rec.approval_source,
             commit=commit,
+            location=location,
         )
 
     def _verify_tree_cached(
@@ -734,6 +809,7 @@ class CatalogueResolver:
             key=commit,
             cache_uri=entry.uri,
             root=root,
+            location=entry.uri,
         )
 
     def _record_file(self, entry: CatalogueEntry) -> CatalogueRecord:
@@ -767,7 +843,10 @@ class CatalogueResolver:
 
         host = catalogue_host(entry.uri)
         allowed = {h.lower() for h in self.settings.catalogue_allowed_hosts}
-        if host not in allowed:
+        # A mirrored pin is never fetched from its own uri, so its own host
+        # is never reached: the mirror's locations are checked instead, by
+        # the tree fetch.
+        if self._mirror(entry) is None and host not in allowed:
             raise fail(f"host {host or '(none)'!r} is not in catalogue_allowed_hosts")
         policy = self.settings.catalogue_policy
         sources = [] if policy == "off" else self._record_sources(entry)
@@ -799,7 +878,7 @@ class CatalogueResolver:
             # Nothing is fetched or verified: the tree is the record, so it
             # is fetched eagerly.
             try:
-                store.fetch(entry.uri, entry.commit, scope, credential)
+                location = self._fetch_tree(entry, entry.commit, scope, credential)
             except FetchError as exc:
                 raise fail(f"cannot fetch: {exc}") from exc
             root = store.tree_dir(entry.uri, entry.commit, scope)
@@ -818,6 +897,7 @@ class CatalogueResolver:
                 key=entry.commit,
                 cache_uri=entry.uri,
                 root=root,
+                location=location,
             )
         signers = self._signers(entry)
         approvers = self._approvers(entry) if require_approval else []
@@ -1352,6 +1432,7 @@ class CatalogueResolver:
                     cache_uri=uri,
                     root=install(),
                     check_tree=True,
+                    location=entry.uri,
                 )
             signers = self._signers(entry)
             approvers = self._approvers(entry) if require_approval else []
@@ -1450,6 +1531,7 @@ class CatalogueResolver:
                 source=record.source if record is not None else "",
                 root=root,
                 check_tree=record is not None,
+                location=entry.uri,
             )
         finally:
             if work is not None:

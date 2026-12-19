@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""Mirrors: a pin whose repo a ``catalogue_mirrors`` entry names is fetched
+only from the mirror's locations, in order (git mirrors; cross-scheme PyPI
+and OCI fallback is a later part).
+
+The mirror locations are remote uris, so every test redirects them to local
+bare repos by wrapping ``gbserver.catalogue.store._fetch_urls``: the wrapper
+records which uris the server tried to reach, so a test can assert that the
+pin's own uri was never used.  Nothing here touches the network.
+"""
+
+import shutil
+
+import pytest
+from libgbtest.catalogue import git, release_catalogue
+from pydantic import ValidationError
+
+from gbserver.catalogue import (
+    CatalogueEntry,
+    CatalogueError,
+    CataloguePool,
+    CatalogueResolver,
+    CatalogueStore,
+)
+from gbserver.catalogue.store import uri_digest
+from gbserver.types.deployment import (
+    CatalogueSignerConfig,
+    GBServerDeploymentSettings,
+)
+
+#: A mirror location on a host the tests allow.
+MIRROR = "git+https://mirror.example.com/acme/eval-steps"
+#: A mirror location whose host is allowed but whose repo is unreachable.
+DOWN = "git+https://down.example.com/acme/eval-steps"
+#: A mirror location whose host is not allowed.
+INTERNAL = "git+https://internal.example.com/acme/eval-steps"
+#: A source in canonical form, for the configuration tests.
+UPSTREAM = "https://upstream.example.com/acme/eval-steps"
+
+
+def _settings(tmp_path, released=None, *, mirrors=None, **overrides):
+    signers = []
+    if released is not None:
+        signers = [
+            CatalogueSignerConfig(
+                name="acme-ci", public_key_file=str(released.public_key)
+            )
+        ]
+    values = dict(
+        catalogues_enabled=True,
+        catalogue_store_dir=str(tmp_path / "store"),
+        catalogue_allowed_hosts=["localhost", "mirror.example.com", "down.example.com"],
+        catalogue_trusted_signers=signers,
+        catalogue_record_sources=(
+            [released.record_sources()] if released is not None else []
+        ),
+        catalogue_mirrors=mirrors or [],
+    )
+    values.update(overrides)
+    return GBServerDeploymentSettings(**values)
+
+
+def _mirror_of(released, locations):
+    """A ``catalogue_mirrors`` entry for the repo ``released`` was cut from."""
+    return {"source": released.uri, "locations": locations}
+
+
+def _redirect_fetches(monkeypatch, mapping):
+    """Fetch the uris in ``mapping`` from local bare repos instead.
+
+    Returns the list of uris the server asked to fetch, so a test can assert
+    which hosts were reached (and that a disallowed one never was).
+    """
+    from gbserver.catalogue import store as store_module
+
+    real = store_module._fetch_urls
+    seen = []
+
+    def fake(uri, credential=None, anonymous=False):
+        seen.append(uri)
+        if uri in mapping:
+            return real(f"git+file://{mapping[uri]}", None, False)
+        return real(uri, credential, anonymous)
+
+    monkeypatch.setattr(store_module, "_fetch_urls", fake)
+    return seen
+
+
+def _clone(released, tmp_path):
+    """A bare clone of the release's repo, to serve as the mirror's content."""
+    mirror = tmp_path / "mirror.git"
+    git(tmp_path, "clone", "-q", "--bare", str(released.bare), str(mirror))
+    return mirror
+
+
+def _entry(released, **overrides):
+    return CatalogueEntry(**{**released.entry("acme"), **overrides})
+
+
+# -- behaviour -------------------------------------------------------------
+
+
+def test_git_mirror_is_used_in_place_of_the_pin_uri(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    mirror_bare = _clone(released, tmp_path)
+    shutil.rmtree(released.bare)  # the pin's own uri is dead
+    seen = _redirect_fetches(monkeypatch, {MIRROR: mirror_bare})
+    settings = _settings(tmp_path, released, mirrors=[_mirror_of(released, [MIRROR])])
+    opened = CatalogueResolver(settings).open(_entry(released))
+    assert opened.signer == "acme-ci" and not opened.errors
+    # The tree came from the mirror location, never from the pin's uri...
+    assert MIRROR in seen and released.uri not in seen
+    assert opened.location == MIRROR
+    # ...but is stored under the pin's uri, like a direct fetch.
+    assert (
+        opened.root
+        == tmp_path / "store" / "shared" / uri_digest(released.uri) / released.commit
+    )
+    assert (opened.root / "catalogue.yaml").is_file()
+    hit = CataloguePool([_entry(released)], CatalogueResolver(settings)).lookup(
+        "eval/toy-accuracy"
+    )
+    assert hit.lineage()["location"] == MIRROR
+
+
+def test_first_location_down_the_second_is_used(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    mirror_bare = _clone(released, tmp_path)
+    seen = _redirect_fetches(
+        monkeypatch, {DOWN: tmp_path / "missing.git", MIRROR: mirror_bare}
+    )
+    settings = _settings(
+        tmp_path, released, mirrors=[_mirror_of(released, [DOWN, MIRROR])]
+    )
+    opened = CatalogueResolver(settings).open(_entry(released))
+    assert opened.signer == "acme-ci" and not opened.errors
+    assert opened.location == MIRROR
+    # The down location was tried first and failed; the pin uri never was.
+    assert seen[-2:] == [DOWN, MIRROR] and released.uri not in seen
+
+
+def test_no_allowed_location_names_every_location(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    seen = _redirect_fetches(monkeypatch, {DOWN: tmp_path / "missing.git"})
+    settings = _settings(
+        tmp_path,
+        released,
+        mirrors=[_mirror_of(released, [INTERNAL, DOWN])],
+        # The records repo is reached, the internal mirror host is not.
+        catalogue_allowed_hosts=["localhost", "down.example.com"],
+    )
+    with pytest.raises(CatalogueError) as err:
+        CatalogueResolver(settings).open(_entry(released))
+    message = str(err.value)
+    assert f"no allowed location for {released.uri}" in message
+    assert INTERNAL in message and "catalogue_allowed_hosts" in message
+    assert DOWN in message  # the failing location is reported too
+    # The disallowed host was skipped without network, the pin uri untouched.
+    assert INTERNAL not in seen and released.uri not in seen
+    assert not CatalogueStore(tmp_path / "store").has_tree(
+        released.uri, released.commit
+    )
+
+
+def test_a_mirrored_pin_does_not_need_its_own_host_allowed(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    mirror_bare = _clone(released, tmp_path)
+    _redirect_fetches(monkeypatch, {MIRROR: mirror_bare})
+    # Policy off needs no signers or record sources (so no localhost host
+    # either): only the mirror's host is allowed.
+    settings = _settings(
+        tmp_path,
+        mirrors=[_mirror_of(released, [MIRROR])],
+        catalogue_policy="off",
+        catalogue_allowed_hosts=["mirror.example.com"],
+    )
+    opened = CatalogueResolver(settings).open(_entry(released))
+    assert opened.verification == "off" and opened.location == MIRROR
+    assert (opened.root / "catalogue.yaml").is_file()
+
+
+def test_a_private_pin_is_never_mirrored(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    # The mirror location would be dead if it were used.
+    seen = _redirect_fetches(monkeypatch, {MIRROR: tmp_path / "missing.git"})
+    settings = _settings(tmp_path, released, mirrors=[_mirror_of(released, [MIRROR])])
+    resolver = CatalogueResolver(settings, {"sec": "token"}, space_name="sp")
+    opened = resolver.open(_entry(released, credential="sec"))
+    assert opened.signer == "acme-ci" and not opened.errors
+    # Fetched from the pin's own uri with its own credential, and stored
+    # under the space's own scope, not the shared one.
+    assert released.uri in seen and MIRROR not in seen
+    assert opened.location == released.uri
+    assert not CatalogueStore(tmp_path / "store").has_tree(
+        released.uri, released.commit
+    )
+
+
+# -- configuration ----------------------------------------------------------
+
+
+def test_default_settings_have_no_mirrors():
+    assert GBServerDeploymentSettings().catalogue_mirrors == []
+
+
+def test_config_refuses_a_file_location():
+    with pytest.raises(ValidationError, match="file"):
+        GBServerDeploymentSettings(
+            catalogue_mirrors=[
+                {"source": UPSTREAM, "locations": ["git+file:///srv/mirror.git"]}
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "git+https://mirror.example.com/acme/eval-steps@" + "a" * 40,
+        "pypi+https://mirror.example.com/simple/gb-catalogue-acme==1.0.0",
+        "oci://mirror.example.com/acme/eval-steps@sha256:" + "b" * 64,
+        "/srv/mirror/eval-steps.git",
+    ],
+)
+def test_config_refuses_pinned_or_local_locations(location):
+    with pytest.raises(ValidationError):
+        GBServerDeploymentSettings(
+            catalogue_mirrors=[{"source": UPSTREAM, "locations": [location]}]
+        )
+
+
+def test_config_refuses_a_mirror_without_locations():
+    with pytest.raises(ValidationError):
+        GBServerDeploymentSettings(
+            catalogue_mirrors=[{"source": UPSTREAM, "locations": []}]
+        )
+
+
+def test_config_refuses_a_source_that_is_no_repo_uri():
+    with pytest.raises(ValidationError):
+        GBServerDeploymentSettings(
+            catalogue_mirrors=[{"source": "ftp://example.com/o/r", "locations": [MIRROR]}]
+        )

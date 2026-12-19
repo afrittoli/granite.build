@@ -22,6 +22,7 @@ import logging
 import os
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -191,6 +192,76 @@ class CatalogueRecordSourcesConfig(BaseModel):
         return self
 
 
+class CatalogueMirrorConfig(BaseModel):
+    """A mirror of a catalogue repo: where to fetch it instead.
+
+    ``source`` names the repo mirrored; a pin whose uri names the same source
+    (compared with
+    :func:`gbcommon.catalogue.source.same_source`) is fetched only from the
+    mirror's ``locations``, in order, never from its own uri.  The tree is
+    still stored under the pin's uri, and its signers, record sources,
+    approvals and store key are unchanged.  A private pin (one with a
+    ``credential``) is never mirrored.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    source: str
+    """The repo mirrored, in any git uri form (canonicalised at load)."""
+
+    locations: List[str] = Field(min_length=1)
+    """Where to fetch it from, in order: catalogue uris of any scheme, none
+    of them local and none of them pinned (no version, commit or digest);
+    the pinned commit or digest is fetched from them."""
+
+    @field_validator("source")
+    @classmethod
+    def _validate_source(cls, value: str) -> str:
+        """The source must be a usable git repo uri.
+
+        A source that cannot be canonicalised would silently match nothing,
+        and a relative local path would resolve against the server's working
+        directory, so both are refused at configuration time.
+        """
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("source must be a non-empty git URI")
+        canonical_source(value)
+        if is_relative_local_source(value):
+            raise ValueError(
+                f"source {value!r} is a relative local path; "
+                "a file source must be absolute"
+            )
+        return value
+
+    @field_validator("locations")
+    @classmethod
+    def _validate_locations(cls, values: List[str]) -> List[str]:
+        """Every location must be a remote, unpinned catalogue uri.
+
+        A ``file:`` location would bypass the host allowlist (and an
+        air-gap), and a pinned one would be fetched by something other than
+        the pinned commit or digest; both are refused at configuration time.
+        """
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("location must be a non-empty catalogue URI")
+            text = value.strip()
+            if "://" not in text:
+                raise ValueError(
+                    f"location {value!r} must be an absolute URI with a scheme"
+                )
+            parsed = urlparse(text)
+            if parsed.scheme.rsplit("+", 1)[-1].lower() == "file":
+                raise ValueError(f"location {value!r} must not be a file URI")
+            if "==" in parsed.path:
+                raise ValueError(f"location {value!r} must not carry a version")
+            if "@" in parsed.path:
+                raise ValueError(
+                    f"location {value!r} must not carry a commit or digest"
+                )
+        return values
+
+
 class GBServerDeploymentSettings(BaseModel):
     """Per-deployment server settings. Defaults are for a local standalone server."""
 
@@ -274,6 +345,13 @@ class GBServerDeploymentSettings(BaseModel):
     """Where each catalogue's release records are published (YAML only),
     keyed by the identity URI of a pin."""
 
+    catalogue_mirrors: List[CatalogueMirrorConfig] = []
+    """Mirrors of catalogue repos (YAML only): a pin whose repo a mirror's
+    ``source`` names is fetched only from that mirror's ``locations``, in
+    order, by its pinned commit or digest; its signers, record sources,
+    approvals and store key stay the pin's.  A private pin is never
+    mirrored."""
+
     catalogue_policy: CataloguePolicy = "fail"
     """``fail``: a catalogue that does not verify fails the build; ``warn``: the
     failure is logged and recorded in lineage, and the build continues; ``off``:
@@ -347,6 +425,7 @@ YAML_ONLY_FIELDS = {
     "catalogue_trusted_signers",
     "catalogue_record_sources",
     "catalogue_approvers",
+    "catalogue_mirrors",
 }
 
 _BOOL_FIELDS = {

@@ -461,6 +461,7 @@ class CatalogueStore:
         scope: str = SHARED_SCOPE,
         credential: Optional[GitToken] = None,
         anonymous: bool = False,
+        locations: Optional[Sequence[str]] = None,
     ) -> None:
         """Fetch the tree of ``commit`` if it is missing under ``scope``.
 
@@ -475,6 +476,11 @@ class CatalogueStore:
             credential: The token of a private catalogue's credential secret;
                 None for the public rule (service token, then anonymous).
             anonymous: Fetch with no credential at all (see :func:`_fetch_urls`).
+            locations: Mirror locations to fetch from, in order, instead of
+                ``uri`` itself: the tree is still stored under ``uri``, and
+                each location is fetched with the public rule for its own
+                host (a mirror is never a private pin).  None means fetch
+                from ``uri``.
 
         Raises:
             FetchError: If the commit cannot be fetched.
@@ -486,16 +492,21 @@ class CatalogueStore:
         work = Path(tempfile.mkdtemp(dir=base, prefix=".fetch-"))
         try:
             errors = []
-            for label, url, env in _fetch_urls(uri, credential, anonymous):
-                try:
-                    self._fetch_from(url, env, work, commit)
-                except FetchError as exc:
-                    errors.append(f"{label}: {exc}")
-                    shutil.rmtree(work, ignore_errors=True)
-                    work.mkdir()
-                    continue
-                self._install(uri, commit, work, scope)
-                return
+            sources = [uri] if locations is None else locations
+            # A mirror location never uses a space secret: only the public
+            # rule (its own host's service token, else anonymous).
+            token = credential if locations is None else None
+            for source in sources:
+                for label, url, env in _fetch_urls(source, token, anonymous):
+                    try:
+                        self._fetch_from(url, env, work, commit)
+                    except FetchError as exc:
+                        errors.append(f"{label}: {exc}")
+                        shutil.rmtree(work, ignore_errors=True)
+                        work.mkdir()
+                        continue
+                    self._install(uri, commit, work, scope)
+                    return
             raise FetchError("; ".join(errors) or "no way to fetch")
         finally:
             shutil.rmtree(work, ignore_errors=True)

@@ -68,7 +68,9 @@ class CatalogueHit:
             hash and signer (``unreleased`` for a live catalogue or a
             development pin), whether the catalogue is ``public`` or
             ``private``, the verification outcome (``verified``, ``failed``
-            or ``off``) and the record source used, for a released catalogue
+            or ``off``) and the record source used, the ``location`` the
+            tree was fetched from (a mirror's location when one was used),
+            for a released catalogue
             the approval outcome (``approved``, ``missing``, ``failed`` or
             ``not-required``), approver and approval source, and the
             ``channel`` (``git``, ``pypi`` or ``oci``) and pinned ``digest``
@@ -100,6 +102,7 @@ class CatalogueHit:
             "content_hash": self.step.content_hash,
             "signer": self.catalogue.signer,
             "record_source": "" if unreleased else self.catalogue.record_source,
+            "location": self.catalogue.location,
         }
         if not unreleased:
             record["verification"] = self.catalogue.verification
