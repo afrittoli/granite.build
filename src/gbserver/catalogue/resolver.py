@@ -64,6 +64,7 @@ from gbserver.catalogue.store import (
     catalogue_host,
     fetch_git_files,
     fetch_git_record,
+    is_loopback_host,
     space_scope,
 )
 from gbserver.types.deployment import (
@@ -99,7 +100,9 @@ APPROVAL_MISSING = "missing"
 APPROVAL_FAILED = "failed"
 APPROVAL_NOT_REQUIRED = "not-required"
 
-_GIT_SCHEMES = ("git+https", "git+ssh", "git+file")
+#: The schemes a git catalogue pin may use; ``git+http`` is accepted only
+#: for a loopback host (see :func:`gbserver.catalogue.store.is_loopback_host`).
+_GIT_SCHEMES = ("git+https", "git+ssh", "git+file", "git+http")
 
 #: The server env var prefix of a catalogue index's or registry's credential,
 #: followed by ``git_auth.host_slug`` of its host.
@@ -782,6 +785,15 @@ class CatalogueResolver:
                 raise CatalogueError(
                     entry.key or entry.uri,
                     f"unsupported catalogue uri {entry.uri!r}",
+                    entry.version,
+                    entry.commit,
+                )
+            if scheme == "git+http" and not is_loopback_host(
+                catalogue_host(entry.uri)
+            ):
+                raise CatalogueError(
+                    entry.key or entry.uri,
+                    "git+http is allowed only for loopback hosts",
                     entry.version,
                     entry.commit,
                 )

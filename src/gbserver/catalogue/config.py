@@ -52,6 +52,7 @@ class CatalogueEntry(BaseModel):
             too, is taken from the record when it is loaded).
         uri: ``file:///abs/path`` (development server only), ``git+https://...``,
             ``git+ssh://...``, ``git+file:///abs/path/to/bare.git``,
+            ``git+http://...`` (loopback hosts only),
             ``pypi+https://<host>[:port]/<simple path>/<package>==<version>``
             (``pypi+http`` only on localhost and 127.0.0.1) or
             ``oci://<host>[:port]/<repository>@sha256:<hex>``.

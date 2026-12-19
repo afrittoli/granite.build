@@ -53,14 +53,37 @@ DEPLOYMENT="$SERVER_DIR/deployment.yaml"
 # from).  The community entry is a copy of acme's steps. The server expects its
 # releases to be signed by acme-ci; scenario 5 signs one with the mallory key,
 # which no signer entry trusts for that source.
+#
+# Only the production profile lists catalogue_mirrors: their locations are the
+# internal git host over git+http (accepted because 127.0.0.1 is loopback),
+# where bin/seed-repos and bin/promote mirror the public repos (the community
+# repo exists only as a local bare mirror under .state, so it is not mirrored).
+# The development profile fetches the git+file bare mirrors under .state
+# directly: a file: mirror location is refused at configuration time.
 write_deployment() {
   local out=${1:-$DEPLOYMENT}
   mkdir -p "$SERVER_DIR"
   local git="$STATE_DIR/git"
+  local internal="${INTERNAL_GIT_URL#*://}"
+  local allowed_hosts="[localhost]"
+  local mirrors=""
+  if [[ "$SERVER_PROFILE" == "production" ]]; then
+    allowed_hosts="[localhost, 127.0.0.1]"
+    mirrors=$(cat <<EOF
+catalogue_mirrors:
+  - source: $PUBLIC_GIT_URL/acme/eval-steps
+    locations:
+      - git+http://$internal/mirrors/acme-eval-steps.git
+  - source: $PUBLIC_GIT_URL/granite/core
+    locations:
+      - git+http://$internal/mirrors/granite-core.git
+EOF
+)
+  fi
   cat >"$out" <<EOF
 catalogues_enabled: true
 catalogue_store_dir: $SERVER_DIR/store
-catalogue_allowed_hosts: [localhost]
+catalogue_allowed_hosts: $allowed_hosts
 catalogue_policy: fail
 development_server: $DEVELOPMENT_SERVER
 catalogue_require_approval: $CATALOGUE_REQUIRE_APPROVAL
@@ -105,16 +128,7 @@ catalogue_record_sources:
     approval_sources:
       - kind: git
         uri: git+file://$git/security/approvals.git
-catalogue_mirrors:
-  - source: $PUBLIC_GIT_URL/acme/eval-steps
-    locations:
-      - git+file://$git/acme/eval-steps.git
-  - source: $PUBLIC_GIT_URL/community/eval-steps
-    locations:
-      - git+file://$git/community/eval-steps.git
-  - source: $PUBLIC_GIT_URL/granite/core
-    locations:
-      - git+file://$git/granite/core.git
+$mirrors
 EOF
 }
 

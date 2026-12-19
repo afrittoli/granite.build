@@ -58,6 +58,16 @@ logger = get_logger(__name__)
 #: ``git+file`` catalogues count as this host for the allowlist.
 LOCAL_HOST = "localhost"
 
+#: Hosts a ``git+http`` catalogue pin or mirror location may be fetched from:
+#: plain-HTTP git carries no transport security, so it is allowed only where
+#: the network is the machine itself.
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def is_loopback_host(host: str) -> bool:
+    """Whether ``host`` is loopback (``git+http`` is allowed only there)."""
+    return (host or "").strip().lower() in _LOOPBACK_HOSTS
+
 #: The store scope of a public catalogue's trees: shared by every space.
 SHARED_SCOPE = "shared"
 
@@ -94,12 +104,28 @@ def space_scope(space_name: str) -> str:
     return f"space-{digest[:16]}"
 
 
+def _allowed_protocols(args: List[str]) -> str:
+    """The git protocols a command may use: ``http`` only for a loopback URL.
+
+    The one URL a fetch or ls-remote names is in ``args``; without the limit
+    git would also follow a plain-HTTP ``http::`` redirect, so HTTP stays off
+    unless the URL being fetched is loopback.
+    """
+    for arg in args:
+        if "://" in arg:
+            host = (urlparse(arg).hostname or "").lower()
+            if is_loopback_host(host):
+                return "file:https:ssh:http"
+            return "file:https:ssh"
+    return "file:https:ssh"
+
+
 def _run_git(args: List[str], cwd: Path, env: Mapping[str, str]) -> bytes:
     full_env = {
         **os.environ,
         # Never prompt, never read a user's config, only the transports we use.
         "GIT_TERMINAL_PROMPT": "0",
-        "GIT_ALLOW_PROTOCOL": "file:https:ssh",
+        "GIT_ALLOW_PROTOCOL": _allowed_protocols(args),
         "GIT_CONFIG_NOSYSTEM": "1",
         **env,
     }
@@ -173,7 +199,7 @@ def _fetch_urls(
             raise FetchError(f"unsupported catalogue uri scheme {parsed.scheme!r}")
         return [("anonymous", https_url, dict(_ANONYMOUS_ENV))]
 
-    def https_attempts() -> None:
+    def remote_attempts(url: str) -> None:
         if credential is not None:
             tokens: List[Optional[GitToken]] = [credential]
         else:
@@ -183,13 +209,20 @@ def _fetch_urls(
             attempts.append(
                 (
                     token.label if token else "anonymous",
-                    https_url,
+                    url,
                     git_auth_env(host, token.token if token else None),
                 )
             )
 
     if parsed.scheme == "git+https":
-        https_attempts()
+        remote_attempts(https_url)
+    elif parsed.scheme == "git+http":
+        # Plain-HTTP git is allowed only on loopback hosts (an internal git
+        # host of a demo or an air-gapped deployment): anywhere else it would
+        # fetch the catalogue, and any token, in the clear.
+        if not is_loopback_host(host):
+            raise FetchError("git+http is allowed only for loopback hosts")
+        remote_attempts(f"http://{netloc}{path}")
     elif parsed.scheme == "git+ssh":
         transport = get_git_transport()
         user = parsed.username or "git"
@@ -197,7 +230,7 @@ def _fetch_urls(
             port = f":{parsed.port}" if parsed.port else ""
             attempts.append(("ssh", f"ssh://{user}@{host}{port}{path}", {}))
         if transport != GitTransport.SSH:
-            https_attempts()
+            remote_attempts(https_url)
     else:
         raise FetchError(f"unsupported catalogue uri scheme {parsed.scheme!r}")
     return attempts
@@ -211,7 +244,8 @@ def fetch_git_files(uri: str, paths: Sequence[str]) -> List[bytes]:
     else anonymous.  A catalogue's ``credential`` never applies here.
 
     Args:
-        uri: The repo uri (``git+https``, ``git+ssh`` or ``git+file``).
+        uri: The repo uri (``git+https``, ``git+ssh``, ``git+file`` or ``git+http`` on
+            loopback hosts only).
         paths: Paths of files inside the repo.
 
     Returns:
@@ -257,7 +291,8 @@ def fetch_git_record(uri: str, path: str, version: str) -> Tuple[bytes, str]:
     default branch with :func:`fetch_git_files`.
 
     Args:
-        uri: The records repo uri (``git+https``, ``git+ssh`` or ``git+file``).
+        uri: The records repo uri (``git+https``, ``git+ssh``, ``git+file`` or ``git+http`` on
+            loopback hosts only).
         path: The directory holding the records inside the repo ("" for root).
         version: The pinned version.
 
@@ -484,7 +519,8 @@ class CatalogueStore:
         record sources instead.
 
         Args:
-            uri: The catalogue uri (``git+https``, ``git+ssh`` or ``git+file``).
+            uri: The catalogue uri (``git+https``, ``git+ssh``, ``git+file`` or ``git+http`` on
+            loopback hosts only).
             commit: The pinned commit.
             scope: The store scope (``shared``, or a space's own scope).
             credential: The token of a private catalogue's credential secret;
@@ -538,7 +574,8 @@ class CatalogueStore:
         attempts as :meth:`fetch`.
 
         Args:
-            uri: The catalogue uri (``git+https``, ``git+ssh`` or ``git+file``).
+            uri: The catalogue uri (``git+https``, ``git+ssh``, ``git+file`` or ``git+http`` on
+            loopback hosts only).
             branch: The branch name.
             credential: As for :meth:`fetch`.
             anonymous: As for :meth:`fetch`.

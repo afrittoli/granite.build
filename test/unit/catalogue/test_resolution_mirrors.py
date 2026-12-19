@@ -38,7 +38,7 @@ from gbserver.catalogue import (
     CatalogueResolver,
     CatalogueStore,
 )
-from gbserver.catalogue.store import uri_digest
+from gbserver.catalogue.store import FetchError, uri_digest
 from gbserver.types.deployment import (
     CatalogueSignerConfig,
     GBServerDeploymentSettings,
@@ -371,6 +371,95 @@ def test_policy_off_uses_a_git_location_after_a_refused_cross_scheme_one(
     assert MIRROR in seen and released.uri not in seen
 
 
+# -- git+http on loopback ------------------------------------------------------
+
+
+#: A mirror location on a plain-HTTP internal git host: allowed because its
+#: host is loopback (the demo's internal-git service).
+HTTP_MIRROR = "git+http://127.0.0.1:3002/mirrors/acme-eval-steps.git"
+
+
+def test_a_loopback_git_http_pin_is_accepted(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    pin_uri = "git+http://127.0.0.1:9418/acme/eval-steps.git"
+    seen = _redirect_fetches(monkeypatch, {pin_uri: released.bare})
+    # The record sources are keyed by the pin's identity uri.
+    record_sources = [released.record_sources()]
+    record_sources[0]["uri"] = pin_uri
+    settings = _settings(
+        tmp_path,
+        released,
+        catalogue_record_sources=record_sources,
+        catalogue_allowed_hosts=["localhost", "127.0.0.1"],
+    )
+    opened = CatalogueResolver(settings).open(
+        CatalogueEntry(
+            name="acme-eval",
+            uri=pin_uri,
+            version=released.version,
+            commit=released.commit,
+            catalogue=catalogue_name(released),
+        )
+    )
+    assert opened.signer == "acme-ci" and not opened.errors
+    # Fetched over the pin's own scheme, from its loopback host.
+    assert opened.location == pin_uri
+    assert pin_uri in seen
+    assert (opened.root / "catalogue.yaml").is_file()
+
+
+def test_a_loopback_git_http_mirror_location_is_used(tmp_path, monkeypatch):
+    released = release_catalogue(tmp_path)
+    mirror_bare = _clone(released, tmp_path)
+    shutil.rmtree(released.bare)  # the pin's own uri is dead
+    seen = _redirect_fetches(monkeypatch, {HTTP_MIRROR: mirror_bare})
+    settings = _settings(
+        tmp_path,
+        released,
+        mirrors=[_mirror_of(released, [HTTP_MIRROR])],
+        catalogue_allowed_hosts=["localhost", "127.0.0.1"],
+    )
+    opened = CatalogueResolver(settings).open(_entry(released))
+    assert opened.signer == "acme-ci" and not opened.errors
+    assert opened.location == HTTP_MIRROR
+    assert HTTP_MIRROR in seen and released.uri not in seen
+
+
+def test_a_git_http_pin_off_loopback_is_refused(tmp_path):
+    released = release_catalogue(tmp_path)
+    settings = _settings(tmp_path, released)
+    entry = CatalogueEntry(
+        name="acme-eval",
+        uri="git+http://mirror.example.com/acme/eval-steps.git",
+        version=released.version,
+        commit=released.commit,
+        catalogue=catalogue_name(released),
+    )
+    with pytest.raises(CatalogueError) as err:
+        CatalogueResolver(settings).open_record(entry)
+    assert err.value.reason == "git+http is allowed only for loopback hosts"
+
+
+def test_fetch_refuses_git_http_off_loopback(tmp_path):
+    store = CatalogueStore(tmp_path / "store")
+    with pytest.raises(FetchError) as err:
+        store.fetch("git+http://mirror.example.com/acme/eval-steps.git", "c" * 40)
+    assert "git+http is allowed only for loopback hosts" in str(err.value)
+
+
+def test_fetch_urls_builds_http_attempts_for_loopback_only():
+    from gbserver.catalogue.store import _fetch_urls
+
+    attempts = _fetch_urls("git+http://127.0.0.1:3002/mirrors/acme-eval-steps.git")
+    assert attempts
+    assert all(
+        url == "http://127.0.0.1:3002/mirrors/acme-eval-steps.git"
+        for _, url, _ in attempts
+    )
+    with pytest.raises(FetchError, match=r"git\+http is allowed only for loopback"):
+        _fetch_urls("git+http://mirror.example.com/acme/eval-steps.git")
+
+
 # -- configuration ----------------------------------------------------------
 
 
@@ -385,6 +474,35 @@ def test_config_refuses_a_file_location():
                 {"source": UPSTREAM, "locations": ["git+file:///srv/mirror.git"]}
             ]
         )
+
+
+def test_config_refuses_a_git_http_location_off_loopback():
+    with pytest.raises(
+        ValidationError, match=r"git\+http is allowed only for loopback hosts"
+    ):
+        GBServerDeploymentSettings(
+            catalogue_mirrors=[
+                {
+                    "source": UPSTREAM,
+                    "locations": ["git+http://mirror.example.com/acme/eval-steps"],
+                }
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "git+http://localhost:3002/mirrors/acme-eval-steps.git",
+        "git+http://127.0.0.1:3002/mirrors/acme-eval-steps.git",
+        "git+http://[::1]:3002/mirrors/acme-eval-steps.git",
+    ],
+)
+def test_config_accepts_a_loopback_git_http_location(location):
+    settings = GBServerDeploymentSettings(
+        catalogue_mirrors=[{"source": UPSTREAM, "locations": [location]}]
+    )
+    assert settings.catalogue_mirrors[0].locations == [location]
 
 
 @pytest.mark.parametrize(
@@ -473,6 +591,42 @@ def test_git_env_disables_redirects_and_keeps_other_config(tmp_path, monkeypatch
     assert env["GIT_CONFIG_VALUE_0"] == "Authorization: Basic x"
     assert env["GIT_CONFIG_KEY_1"] == "http.followRedirects"
     assert env["GIT_CONFIG_VALUE_1"] == "false"
+
+
+def test_git_allows_http_only_for_a_loopback_url(tmp_path, monkeypatch):
+    from gbserver.catalogue import store as store_module
+
+    calls = []
+
+    class Done:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def fake_run(argv, cwd, env, capture_output, timeout, check):
+        calls.append(env)
+        return Done()
+
+    monkeypatch.setattr(store_module.subprocess, "run", fake_run)
+    commit = "c" * 40
+    store_module._run_git(
+        ["fetch", "-q", "http://127.0.0.1:3002/mirrors/acme-eval-steps.git", commit],
+        tmp_path,
+        {},
+    )
+    assert calls[-1]["GIT_ALLOW_PROTOCOL"] == "file:https:ssh:http"
+    store_module._run_git(
+        ["fetch", "-q", "http://mirror.example.com/acme/eval-steps.git", commit],
+        tmp_path,
+        {},
+    )
+    assert calls[-1]["GIT_ALLOW_PROTOCOL"] == "file:https:ssh"
+    store_module._run_git(
+        ["fetch", "-q", "file:///srv/mirror/acme-eval-steps.git", commit],
+        tmp_path,
+        {},
+    )
+    assert calls[-1]["GIT_ALLOW_PROTOCOL"] == "file:https:ssh"
 
 
 # -- air-gapped ----------------------------------------------------------------

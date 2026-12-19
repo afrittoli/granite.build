@@ -43,6 +43,11 @@ _MODES = (MODE_STANDALONE, MODE_SHARED)
 ServerMode = Literal["standalone", "shared"]
 CataloguePolicy = Literal["fail", "warn", "off"]
 
+#: Hosts a ``git+http`` mirror location may use: plain-HTTP git carries no
+#: transport security, so it is allowed only where the network is the machine
+#: itself (the same rule a ``git+http`` catalogue pin follows).
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
 
 class CatalogueSignerConfig(BaseModel):
     """A signer whose release signatures this server trusts."""
@@ -211,10 +216,11 @@ class CatalogueMirrorConfig(BaseModel):
 
     locations: List[str] = Field(min_length=1)
     """Where to fetch it from, in order: catalogue uris of any scheme, none
-    of them local and none of them pinned (no version, commit or digest).
-    A location of the pin's own scheme is fetched by the pinned commit or
-    digest; one of another scheme (PyPI, OCI) is fetched by the pinned
-    version and must carry the signed release record naming the commit."""
+    of them local and none of them pinned (no version, commit or digest);
+    a ``git+http`` location must be on a loopback host.  A location of the
+    pin's own scheme is fetched by the pinned commit or digest; one of
+    another scheme (PyPI, OCI) is fetched by the pinned version and must
+    carry the signed release record naming the commit."""
 
     @field_validator("source")
     @classmethod
@@ -243,8 +249,10 @@ class CatalogueMirrorConfig(BaseModel):
         A ``file:`` location would bypass the host allowlist (and an
         air-gap), and a pinned one would be fetched by something other than
         the pinned commit or digest; both are refused at configuration time.
-        User information, a query and a fragment are refused too: a location
-        is echoed in errors and lineage, so it must carry no credential.
+        A ``git+http`` location is refused unless its host is loopback, where
+        plain-HTTP git is harmless.  User information, a query and a fragment
+        are refused too: a location is echoed in errors and lineage, so it
+        must carry no credential.
         """
         for value in values:
             if not isinstance(value, str) or not value.strip():
@@ -257,6 +265,14 @@ class CatalogueMirrorConfig(BaseModel):
             parsed = urlparse(text)
             if parsed.scheme.rsplit("+", 1)[-1].lower() == "file":
                 raise ValueError(f"location {value!r} must not be a file URI")
+            if (
+                parsed.scheme.lower() == "git+http"
+                and (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS
+            ):
+                raise ValueError(
+                    f"location {value!r}: git+http is allowed only for "
+                    "loopback hosts"
+                )
             if (
                 parsed.username is not None
                 or parsed.password is not None
