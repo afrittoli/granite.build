@@ -127,5 +127,48 @@ class TestBuildStartWithStep:
             assert call_kwargs["with_steps"] == ["eval/toy-accuracy=file:///work/acme"]
 
 
+class TestBuildStartCatalogue:
+    """Tests for the build_start tool's catalogue mapping parameters."""
+
+    def test_catalogue_parameter_accepted(self):
+        """Test that the catalogue parameter is accepted and passed through."""
+        with patch("gbmcp.tools.gbcli.build.GBClient") as mock_client_class:
+            mock_client = MagicMock()
+            mock_client_class.Build.return_value = mock_client
+            mock_client.build_start.return_value = {"uuid": "test-build-id"}
+
+            build_yaml = "name: test-build\ntargets: {}\n"
+            result = build_start(
+                file_content=build_yaml,
+                space="test-space",
+                catalogue=["acme-eval=acme2"],
+                disambiguate_by_commit=True,
+            )
+
+            result_data = json.loads(result)
+            assert result_data["uuid"] == "test-build-id"
+
+            call_kwargs = mock_client.build_start.call_args.kwargs
+            assert call_kwargs["catalogues"] == ["acme-eval=acme2"]
+            assert call_kwargs["disambiguate_by_commit"] is True
+
+    def test_catalogue_none_treated_as_empty(self):
+        """Test that None catalogue is treated as an empty list."""
+        with patch("gbmcp.tools.gbcli.build.GBClient") as mock_client_class:
+            mock_client = MagicMock()
+            mock_client_class.Build.return_value = mock_client
+            mock_client.build_start.return_value = {"uuid": "test-build-id"}
+
+            build_yaml = "name: test-build\ntargets: {}\n"
+            result = build_start(file_content=build_yaml)
+
+            result_data = json.loads(result)
+            assert result_data["uuid"] == "test-build-id"
+
+            call_kwargs = mock_client.build_start.call_args.kwargs
+            assert call_kwargs["catalogues"] == []
+            assert call_kwargs["disambiguate_by_commit"] is False
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

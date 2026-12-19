@@ -9,15 +9,25 @@ from typing import Dict, List
 
 import pytest
 
-from gbcommon.catalogue.mappings import DEFAULT_CATALOGUE, parse_catalogue_flags
+from gbcommon.catalogue.mappings import (
+    CATALOGUE_MAPPINGS_FILE,
+    DEFAULT_CATALOGUE,
+    dump_catalogue_mappings,
+    parse_catalogue_flags,
+)
 from gbcommon.catalogue.source import canonical_source, same_source
+from gbcommon.uri.space import SpaceURI
 from gbserver.catalogue import (
     CatalogueError,
     CataloguePool,
     CatalogueResolver,
     parse_catalogue_entries,
 )
-from gbserver.catalogue.mappings import install_catalogue_mappings, record_resolved_mappings
+from gbserver.catalogue.mappings import (
+    install_build_mappings,
+    install_catalogue_mappings,
+    record_resolved_mappings,
+)
 from gbserver.types.deployment import GBServerDeploymentSettings
 
 
@@ -436,3 +446,94 @@ def test_same_source_local_paths_case_sensitive(tmp_path):
     # On case-sensitive filesystems, these are different
     # On case-insensitive, they might be the same - but canonical_source uses absolute path
     assert uri1 != uri2 or same_source(uri1, uri2)  # Accept either behavior
+
+
+# --- install_build_mappings tests (NS-4 part 3: the server side) ---
+
+
+def _space_pool(
+    tmp_path: Path, mappings: Dict[str, str], *roots: Path
+) -> CataloguePool:
+    """Create the pool a space sets: its pins plus its catalogue_mappings."""
+    entries = [{"name": r.name, "uri": f"file://{r}"} for r in roots]
+    parsed = parse_catalogue_entries(entries)
+    settings = GBServerDeploymentSettings(
+        catalogues_enabled=True,
+        development_server=True,
+        catalogue_store_dir=str(tmp_path / "store"),
+    )
+    return CataloguePool(parsed, CatalogueResolver(settings), mappings=mappings)
+
+
+def _build_dir_with_mappings(tmp_path: Path, mappings, by_commit=False) -> Path:
+    """A build directory whose archive carries a gb-catalogue-mappings.yaml."""
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    (build_dir / CATALOGUE_MAPPINGS_FILE).write_text(
+        dump_catalogue_mappings(mappings, by_commit), encoding="utf-8"
+    )
+    return build_dir
+
+
+def test_install_build_mappings_run_flag_beats_space_default(tmp_path):
+    """The build's mappings file layers run mappings over the space's defaults."""
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    space_pool = _space_pool(tmp_path, {"acme-eval": "acme1"}, acme1, acme2)
+    build_dir = _build_dir_with_mappings(tmp_path, {"acme-eval": "acme2"}, True)
+
+    SpaceURI.set_catalogues(space_pool)
+    try:
+        installed = install_build_mappings(build_dir)
+        assert installed == {"acme-eval": "acme2"}
+
+        pool = SpaceURI.current_catalogues()
+        # The run flag is in force; the space's default is still its own.
+        assert pool.mappings == {"acme-eval": "acme2"}
+        assert pool.space_mappings == {"acme-eval": "acme1"}
+        assert pool.by_commit is True
+
+        hit = pool.lookup("s", namespace="acme-eval")
+        assert hit is not None
+        assert hit.catalogue.entry.key == "acme2"
+        assert record_resolved_mappings(pool)["acme-eval"]["origin"] == "run-flag"
+    finally:
+        SpaceURI.set_catalogues(None)
+
+
+def test_install_build_mappings_without_file_keeps_space_default(tmp_path):
+    """A build without mappings resets to the space's own default."""
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    space_pool = _space_pool(tmp_path, {"acme-eval": "acme1"}, acme1, acme2)
+    # A previous build on this thread left its run mapping in force.
+    SpaceURI.set_catalogues(space_pool.with_mappings({"acme-eval": "acme2"}))
+    build_dir = tmp_path / "build-empty"
+    build_dir.mkdir()
+
+    try:
+        installed = install_build_mappings(build_dir)
+        assert installed == {}
+
+        pool = SpaceURI.current_catalogues()
+        assert pool.mappings == {"acme-eval": "acme1"}
+        hit = pool.lookup("s", namespace="acme-eval")
+        assert hit is not None
+        assert hit.catalogue.entry.key == "acme1"
+        assert record_resolved_mappings(pool)["acme-eval"]["origin"] == "space-default"
+    finally:
+        SpaceURI.set_catalogues(None)
+
+
+def test_install_build_mappings_unknown_target_raises(tmp_path):
+    """A mapping target that names no candidate fails at install time."""
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    space_pool = _space_pool(tmp_path, {}, acme1)
+    build_dir = _build_dir_with_mappings(tmp_path, {"acme-eval": "nope"})
+
+    SpaceURI.set_catalogues(space_pool)
+    try:
+        with pytest.raises(CatalogueError, match="no catalogue named 'acme-eval'"):
+            install_build_mappings(build_dir)
+    finally:
+        SpaceURI.set_catalogues(None)

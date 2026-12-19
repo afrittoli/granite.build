@@ -200,10 +200,12 @@ def record_resolved_mappings(pool: CataloguePool) -> Dict[str, Dict[str, str]]:
 def install_build_mappings(build_dir: Path) -> Dict[str, str]:
     """Read the build's namespace mappings and set them on the pool in force.
 
-    The mappings are added to the catalogue pool of the space in force on
-    this thread (``SpaceURI``), or to a pool of their own when the space pins
-    no catalogue.  A build without mappings removes any a previous build on
-    the thread left.
+    The build's mappings (its ``--catalogue`` flags) are applied to the
+    catalogue pool of the space in force on this thread (``SpaceURI``) with
+    :func:`install_catalogue_mappings`, the space's own
+    ``catalogue_mappings:`` as space defaults, so run mappings win over them.
+    A build without mappings resets the pool to the space's defaults,
+    removing any a previous build on the thread left.
 
     Args:
         build_dir: The build's directory.
@@ -212,8 +214,10 @@ def install_build_mappings(build_dir: Path) -> Dict[str, str]:
         The mappings that were installed.
 
     Raises:
-        CatalogueError: If the mappings file is malformed.  Never because of
-            the server's mode: mappings are accepted on production servers.
+        CatalogueError: If the mappings file is malformed, or a merged
+            mapping's target matches no candidate of its namespace.  Never
+            because of the server's mode: mappings are accepted on production
+            servers.
     """
     from gbcommon.uri.space import SpaceURI
 
@@ -221,12 +225,19 @@ def install_build_mappings(build_dir: Path) -> Dict[str, str]:
     current = SpaceURI.current_catalogues()
     if not mappings and not by_commit:
         if current is not None and (current.mappings or current.by_commit):
-            SpaceURI.set_catalogues(current.without_mappings())
+            # Reset to the space's own defaults: without_mappings() drops
+            # what is in force (a previous build's run flags over the space's
+            # defaults) and with_mappings({}) layers the defaults back.
+            SpaceURI.set_catalogues(current.without_mappings().with_mappings({}))
         return {}
     if current is None:
+        # The space pins no catalogue: the mappings can only be validated
+        # against no candidates, which names the namespace in the error.
         current = CataloguePool([], CatalogueResolver(catalogue_settings()))
     SpaceURI.set_catalogues(
-        current.without_mappings().with_mappings(mappings, by_commit)
+        install_catalogue_mappings(
+            current, mappings, current.space_mappings, by_commit=by_commit
+        )
     )
     return mappings
 
