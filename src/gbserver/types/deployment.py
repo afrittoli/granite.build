@@ -254,7 +254,8 @@ class GBServerDeploymentSettings(BaseModel):
     ``catalogue_trusted_signers``; ``catalogues`` limits one to those URIs."""
 
     development_server: bool = False
-    """A development server accepts ``file://`` catalogues (unsigned, read live)."""
+    """A development server accepts ``file://`` catalogues (unsigned, read live),
+    ``branch:`` pins and ``gb build start --with-step`` overrides (unsigned)."""
 
     @model_validator(mode="after")
     def _check_approvals(self) -> "GBServerDeploymentSettings":

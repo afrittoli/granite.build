@@ -371,6 +371,32 @@ def _apply_defaults(schema: Any, instance: Any) -> None:
             _apply_defaults(subschema, instance[name])
 
 
+def _quoted_value_hint(error: ValidationError) -> str:
+    """A hint for a string that would validate once read as YAML, else "".
+
+    A build parameter written in quotes (``limit: "$${LIMIT}"``) is rendered
+    into the string ``"20"``, which fails a ``type: integer`` field; the same
+    parameter without quotes becomes the integer 20.
+    """
+    if error.validator != "type" or not isinstance(error.instance, str):
+        return ""
+    try:
+        value = yaml.safe_load(error.instance)
+    except yaml.YAMLError:
+        return ""
+    if isinstance(value, str) or value is None:
+        return ""
+    try:
+        if not Draft202012Validator(error.schema).is_valid(value):
+            return ""
+    except Exception:  # pylint: disable=broad-except
+        return ""
+    return (
+        f'the value is the string "{error.instance}"; remove the quotes '
+        "around the parameter in build.yaml"
+    )
+
+
 def validate_config(defn: StepDefinition, config: dict[str, Any]) -> list[str]:
     """Validate a config mapping against a definition's config schema.
 
@@ -418,5 +444,7 @@ def validate_config(defn: StepDefinition, config: dict[str, Any]) -> list[str]:
                 messages.append(f"`config` in `{defn.ref}`: {error.message}")
         else:
             location = _dotted("config", *error.absolute_path)
-            messages.append(f"`{location}` in `{defn.ref}`: {error.message}")
+            message = f"`{location}` in `{defn.ref}`: {error.message}"
+            hint = _quoted_value_hint(error)
+            messages.append(f"{message}; {hint}" if hint else message)
     return messages

@@ -36,6 +36,7 @@ from gbserver.buildrunner.build_utils import (
 from gbserver.buildrunner.buildlogger import (
     get_message_logger,
 )
+from gbserver.catalogue import record_resolved_commits
 from gbserver.github.myghapi import MyGHApi
 from gbserver.metrics.metrics_client import push_metrics
 from gbserver.spaces.db_space import create_space, portable_uri
@@ -437,6 +438,8 @@ class BuildRunner(AbstractBuildRunner):
             if build.val_errors and not build.val_errors.is_valid(check_warnings=True):
                 self.build_message_logger.warning(str(build.val_errors))
 
+            self.__record_resolved_commits(build_dir)
+
             lineage_body = STARTING_BUILD_MESSAGE.format(
                 build_status_link=get_build_status_link(build_id)
             )
@@ -555,6 +558,39 @@ class BuildRunner(AbstractBuildRunner):
                 self.stored_build.uuid, [Status.PENDING, Status.RUNNING]
             )
         return success
+
+    def __record_resolved_commits(self: Self, build_dir: Path) -> None:
+        """Store, with the build, the commits its branch pins resolved to.
+
+        On the first run of a build that follows a branch (a space branch pin
+        or a ``--with-step ...@<branch>`` override), the resolved commits are
+        written into the extracted build directory and the directory is
+        stored back as the build's archive.  A restart extracts the record
+        and serves the same commits (see ``install_recorded_commits``).
+        """
+        try:
+            if not record_resolved_commits(build_dir):
+                return
+            self.stored_build.save_to_build_archive_from_dir(build_dir)
+            updated = self.storage.build_storage.update_fields(
+                self.stored_build.uuid,
+                {"build_archive": self.stored_build.build_archive},
+                update_updated_time=False,
+            )
+        except Exception as e:  # the run itself is not affected
+            logger.warning(
+                "build %s: cannot record the commits its branch pins resolved "
+                "to; a restart resolves the branches again: %s",
+                self.stored_build.uuid,
+                e,
+            )
+            return
+        if updated is not None:
+            self.stored_build = updated
+        logger.info(
+            "build %s: recorded the commits its branch pins resolved to",
+            self.stored_build.uuid,
+        )
 
     def __extract_build_archive(
         self: Self, stored_build: StoredBuild, build_dir: Path

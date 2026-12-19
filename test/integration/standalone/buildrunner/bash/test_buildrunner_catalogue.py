@@ -34,6 +34,7 @@ from libgbtest.catalogue import (
     oci_entry,
     publish_release_oci,
     release_catalogue,
+    release_catalogue_versions,
 )
 from libgbtest.oci import FakeRegistryServer
 
@@ -62,6 +63,9 @@ class _CatalogueToyAccuracyBase(AbstractYamlBuildRunnerTest):
     #: Pin the release as an OCI artifact by digest, served by a fake
     #: registry on 127.0.0.1, instead of a git+file commit.
     OCI: bool = False
+    #: Release 1.0.0 and 1.1.0, pin 1.1.0 in the space and add a recipe.yaml
+    #: that pins eval/toy-accuracy@1 to 1.0.0.
+    RECIPE: bool = False
 
     def _edit_spec(self, spec: dict) -> None:
         """Adjust the loaded buildtest.yaml before it is written."""
@@ -69,7 +73,26 @@ class _CatalogueToyAccuracyBase(AbstractYamlBuildRunnerTest):
     def setup_method(self, method):
         """Release the catalogue, write the space and spec, trust the test key."""
         self._work = Path(tempfile.mkdtemp(prefix="gb-catalogue-it-"))
-        released = release_catalogue(self._work, key_stem="acme-ci")
+        recipe = None
+        if self.RECIPE:
+            releases = release_catalogue_versions(
+                self._work, ["1.0.0", "1.1.0"], key_stem="acme-ci"
+            )
+            released, pinned = releases["1.1.0"], releases["1.0.0"]
+            recipe = {
+                "name": "eval-smoke",
+                "catalogues": [
+                    {
+                        "name": "acme-eval",
+                        "uri": pinned.uri,
+                        "version": pinned.version,
+                        "commit": pinned.commit,
+                        "steps": ["eval/toy-accuracy@1"],
+                    }
+                ],
+            }
+        else:
+            released = release_catalogue(self._work, key_stem="acme-ci")
         self._registry = None
         pin = released.entry("acme-eval")
         if self.OCI:
@@ -101,6 +124,9 @@ class _CatalogueToyAccuracyBase(AbstractYamlBuildRunnerTest):
             self.CONFIG
         )
         (self._spec_dir / "build.yaml").write_text(yaml.safe_dump(build))
+        if recipe is not None:
+            # The whole spec dir becomes the build archive, as the CLI sends it.
+            (self._spec_dir / "recipe.yaml").write_text(yaml.safe_dump(recipe))
         spec = yaml.safe_load((fixture / "buildtest.yaml").read_text())
         spec["space_uri"] = f"file://{space}"
         self._edit_spec(spec)
@@ -238,3 +264,19 @@ class TestBuildRunnerCatalogueToyAccuracyOci(TestBuildRunnerCatalogueToyAccuracy
         assert [t for t in trees if t.is_dir() and not t.name.endswith(".meta")]
         bundles = sorted((self._work / "store").glob("shared/*/*.meta/bundle.json"))
         assert bundles, "no stored bundle"
+
+
+@pytest.mark.xdist_group(name="buildtest_local")
+class TestBuildRunnerCatalogueToyAccuracyRecipe(TestBuildRunnerCatalogueToyAccuracy):
+    """The space pins acme-eval 1.1.0; the build's recipe.yaml pins
+    eval/toy-accuracy@1 to 1.0.0, which serves the step and its lineage."""
+
+    RECIPE = True
+
+    def _edit_spec(self, spec: dict) -> None:
+        """Expect lineage of the recipe's release (keys are sorted in it)."""
+        step = spec["target_expectations"][0]["expected_steps"][0]
+        step["metadata_matches"] = {
+            "catalogue": '.*"pinned_by": "recipe".*"name": "eval-smoke".*'
+            '"space_version": "1.1.0".*"version": "1.0.0".*'
+        }

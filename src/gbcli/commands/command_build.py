@@ -20,6 +20,7 @@ from gbcli.commands.common_options import (
     enforce_version_check,
     pass_context_and_reject_standalone,
 )
+from gbcli.services.service_build import catalogue_lineage_lines
 from gbcli.utils.click_utils import validation_formatting
 from gbcli.utils.context import cli_config
 from gbcli.utils.gbconstants import (
@@ -525,6 +526,13 @@ def init(
     default="static",
     help=f"The type of validation to perform, one of {ALLOWED_VAL_TYPES} . Default is 'static'",
 )
+@click.option(
+    "--with-step",
+    "with_steps",
+    multiple=True,
+    metavar="STEP=CATALOGUE_URI",
+    help="For this build only, resolve space://steps/STEP from CATALOGUE_URI: a file:///abs/path working tree, or git+...@<branch> or git+...@<commit>. Repeat for more steps. Accepted only by a development server.",
+)
 @common_options
 def start(
     ctx,
@@ -544,6 +552,7 @@ def start(
     skip_version_check,
     quiet: bool,
     validation_type: str,
+    with_steps: tuple[str, ...] = (),
 ):
     """Start a build. Specify targets to run as arguments. If no target is specified, all targets in build.yaml are executed."""
     if format == "json":
@@ -635,6 +644,7 @@ def start(
                 normalized_tags,
                 callback=echo_callback,
                 validation_type=validation_type,
+                with_steps=with_steps,
             )
 
         else:
@@ -754,6 +764,7 @@ def start(
                     normalized_tags,
                     callback=update_bar,
                     validation_type=validation_type,
+                    with_steps=with_steps,
                 )
 
         if requested_build_url:
@@ -1369,6 +1380,14 @@ def lineage(ctx, build_id, format, skip_version_check, quiet):
             click.echo("")
             console = Console()
             console.print(table)
+
+            # Catalogue steps: one line per step resolved from a catalogue,
+            # printed after the table so non-catalogue output is unchanged.
+            catalogue_lines = catalogue_lineage_lines(lineage_dict)
+            if catalogue_lines:
+                click.echo("\nCatalogue steps:")
+                for line in catalogue_lines:
+                    click.echo(f"  {line}")
 
         build_lineage_url = (
             get_build_lineage_url(build_id)

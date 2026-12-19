@@ -140,7 +140,7 @@ def test_add_pypi_pin_with_a_wrong_trust_fails(tmp_path, released):
 def test_add_git_pin_still_needs_records(tmp_path, released):
     result = _invoke(["add", _space(tmp_path), "acme", "--uri", released.uri])
     assert result.exit_code == 1
-    assert "--records is required for a git catalogue" in result.stderr
+    assert "--records is required unless --branch is given" in result.stderr
 
 
 def test_add_and_update_oci_pin(tmp_path, registry):

@@ -424,3 +424,34 @@ def test_policy_off_tree_only_builds_the_record(tmp_path, released, registry):
     opened = _open(tmp_path, released, digest, catalogue_policy="off")
     assert opened.record.commit == released.commit
     assert opened.verification == "off"
+
+
+def test_recipe_pins_another_digest_of_the_space_uri(tmp_path, registry):
+    from gbserver.catalogue.recipe import parse_recipe
+
+    first = release_catalogue(tmp_path, key_stem="acme-ci")
+    second = release_catalogue(
+        tmp_path, version="1.1.0", key=(first.private_key, first.public_key)
+    )
+    digest1 = publish_release_oci(first, REGISTRY, REPOSITORY, tmp_path)
+    digest2 = publish_release_oci(second, REGISTRY, REPOSITORY, tmp_path)
+    recipe = parse_recipe(
+        {
+            "name": "eval-smoke",
+            "catalogues": [
+                {
+                    **oci_entry(first, "acme", REGISTRY, REPOSITORY, digest1),
+                    "steps": ["eval/toy-accuracy@1"],
+                }
+            ],
+        }
+    )
+    pool = CataloguePool(
+        [_entry(second, digest2)], CatalogueResolver(_settings(tmp_path, first))
+    ).with_recipe(recipe)
+    hit = pool.lookup("eval/toy-accuracy")
+    assert hit is not None
+    lineage = hit.lineage()
+    assert lineage["pinned_by"] == "recipe"
+    assert lineage["version"] == "1.0.0" and lineage["digest"] == digest1
+    assert lineage["space_version"] == "1.1.0"

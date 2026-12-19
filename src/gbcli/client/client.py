@@ -672,6 +672,7 @@ class GBClient:
             validation_type: str = "static",
             dry_run: bool = False,
             save_build_file: Optional[str] = None,
+            with_steps: Optional[Sequence[str]] = (),
         ) -> str:
             return build_start(
                 self.github_token,
@@ -688,6 +689,7 @@ class GBClient:
                 validation_type=validation_type,
                 dry_run=dry_run,
                 save_build_file=save_build_file,
+                with_steps=with_steps,
             )
 
         def build_cancel(

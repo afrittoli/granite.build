@@ -3,6 +3,7 @@
 import difflib
 import io
 import itertools
+import json
 import logging
 import os
 import re
@@ -91,6 +92,12 @@ from gbcli.utils.utils import (
     generate_unique_id,
     get_current_epoch,
     remove_suffix,
+)
+from gbcommon.catalogue.overrides import (
+    STEP_OVERRIDES_FILE,
+    StepOverrideError,
+    dump_step_overrides,
+    parse_with_step,
 )
 from gbcommon.types.buildconfig import BuildConfig
 from gbcommon.types.constants import BUILD_YAML_BASE_KEYS
@@ -285,7 +292,18 @@ def build_start(
     validation_type: str = "static",
     dry_run: bool = False,
     save_build_file: Optional[str] = None,
+    with_steps: Optional[Sequence[str]] = (),
 ) -> str:
+
+    # --with-step <step>=<catalogue-uri>: parsed before anything else so a
+    # malformed value fails without contacting the server.
+    try:
+        step_overrides = [parse_with_step(value) for value in with_steps or ()]
+        overrides_text = dump_step_overrides(step_overrides) if step_overrides else None
+    except StepOverrideError as e:
+        if callback is not None:
+            callback(callback_event="error", callback_args={"reason": str(e)})
+        return None
 
     gbserver_build_update = bool(cli_config().capabilities.build_update)
     if gbserver_build_update == False:
@@ -403,6 +421,12 @@ def build_start(
     experiment_folder = prepare_build_local_contents(
         build_file_path, branch_name, filename
     )
+    if overrides_text is not None:
+        # The overrides travel in the build archive, so they are stored with
+        # the build and a restart uses them again.
+        Path(experiment_folder, STEP_OVERRIDES_FILE).write_text(
+            overrides_text, encoding="utf-8"
+        )
 
     if callback and not quiet:
         callback(callback_event="prepared_contents", callback_args={"steps": 100})
@@ -712,6 +736,134 @@ def build_cancel(
     return canceled_build
 
 
+def catalogue_steps_from_job_input_params(job_input_params: Any) -> List[Dict]:
+    """The catalogue lineage records a target's steps carry, parsed.
+
+    A step resolved from a catalogue records its origin (see
+    ``CatalogueHit.lineage`` in ``src/gbserver/catalogue/pool.py``) in its
+    ``StoredStepRun.metadata`` under the ``catalogue`` key, as a JSON string.
+    The lineage endpoint forwards each step's metadata (secret-named keys
+    masked) inside the run's ``job_input_params`` facet, so this parses those
+    strings back into dicts. Steps that did not come from a catalogue — or
+    whose record does not parse — contribute nothing.
+
+    Args:
+        job_input_params: the ``job_input_params`` run facet of one lineage
+            record, holding the target's steps under ``steps``.
+
+    Returns:
+        The parsed catalogue records, one per catalogue step, in step order.
+    """
+    records: List[Dict] = []
+    steps = job_input_params.get("steps") if isinstance(job_input_params, dict) else None
+    for step in steps or []:
+        if not isinstance(step, dict):
+            continue
+        raw = (step.get("metadata") or {}).get("catalogue")
+        if not raw:
+            continue
+        if isinstance(raw, dict):
+            # Already parsed (e.g. a caller passing the record through).
+            record = raw
+        else:
+            try:
+                record = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def format_catalogue_step(record: Dict) -> str:
+    """One line describing a catalogue step's origin, for ``gb build lineage``.
+
+    Prints the catalogue, uri, version, commit, ``step@major``, short content
+    hash and signer, plus ``branch``, ``override``, ``approval``/``approver``
+    and ``verification_errors`` when the record carries them (a live or
+    development-pin catalogue records no approval fields).
+
+    Args:
+        record: a parsed catalogue record (see
+            :func:`catalogue_steps_from_job_input_params`).
+
+    Returns:
+        The formatted line, e.g. ``train@2: catalogue=acme uri=...
+        version=1.2.0 commit=... content_hash=deadbeef signer=...``.
+    """
+    step = str(record.get("step") or "")
+    major = record.get("major")
+    label = f"{step}@{major}" if major is not None else step
+    parts = [
+        f"catalogue={record.get('catalogue') or ''}",
+        f"uri={record.get('uri') or ''}",
+        f"version={record.get('version') or ''}",
+        f"commit={record.get('commit') or ''}",
+        f"content_hash={str(record.get('content_hash') or '')[:8]}",
+        f"signer={record.get('signer') or ''}",
+    ]
+    if record.get("branch"):
+        parts.append(f"branch={record['branch']}")
+    if record.get("override"):
+        parts.append("override=true")
+    if record.get("approval"):
+        parts.append(f"approval={record['approval']}")
+    if record.get("approver"):
+        parts.append(f"approver={record['approver']}")
+    errors = record.get("verification_errors") or []
+    if errors:
+        parts.append(
+            "verification_errors=" + "; ".join(str(error) for error in errors)
+        )
+    return f"{label}: " + " ".join(parts)
+
+
+def catalogue_lineage_lines(lineage_rows: List[Dict]) -> List[str]:
+    """One formatted line per catalogue step across the rows of a build.
+
+    :func:`format_lineage` (in ``build_lineage_gbserver``) emits one row per
+    (source, target) pair, so every step of a job repeats across that job's
+    rows; only the first row of each ``job_id`` contributes its catalogue
+    steps, so each step prints once.
+
+    Args:
+        lineage_rows: the rows ``build_lineage_gbserver`` formatted.
+
+    Returns:
+        The formatted lines (see :func:`format_catalogue_step`), in row order;
+        empty when no step came from a catalogue.
+    """
+    lines: List[str] = []
+    if not isinstance(lineage_rows, list):
+        return lines
+    seen_jobs = set()
+    for row in lineage_rows:
+        if not isinstance(row, dict):
+            continue
+        job_id = row.get("job_id") or ""
+        if job_id:
+            job_key = ("job_id", job_id)
+        else:
+            # A job without an id still repeats across its (source, target)
+            # rows; identify it by the job-level fields those rows share.
+            job_key = (
+                "job",
+                row.get("release_id") or "",
+                row.get("job_name") or "",
+                row.get("job_started_at") or "",
+            )
+        if job_key in seen_jobs:
+            continue
+        seen_jobs.add(job_key)
+        catalogue_steps = row.get("catalogue_steps") or []
+        if isinstance(catalogue_steps, dict):
+            catalogue_steps = [catalogue_steps]
+        for record in catalogue_steps:
+            if isinstance(record, dict):
+                lines.append(format_catalogue_step(record))
+    return lines
+
+
 def build_lineage_gbserver(
     github_token: str, build_id: str, id_format: str, callback=None
 ):
@@ -789,6 +941,12 @@ def build_lineage_gbserver(
                     run_facets = record.get("run", {}).get("facets", {})
                     job_details = run_facets.get("job_details", {})
                     tags = run_facets.get("tags", {})
+                    # Parsed catalogue lineage of the target's steps; attached
+                    # to the row only when present, so rows of targets with no
+                    # catalogue step keep their exact shape.
+                    catalogue_steps = catalogue_steps_from_job_input_params(
+                        run_facets.get("job_input_params")
+                    )
 
                     sources = record.get("inputs", [])
                     targets = record.get("outputs", [])
@@ -801,45 +959,46 @@ def build_lineage_gbserver(
 
                     for source in source_iter:
                         for target in target_iter:
-                            jobs.append(
-                                {
-                                    "release_id": job_details.get("release_id", ""),
-                                    "category": job_details.get("category", ""),
-                                    "job_name": record.get("job", {}).get("name", ""),
-                                    "job_id": job_details.get("job_id", ""),
-                                    "job_type": job_details.get("job_type", ""),
-                                    "job_started_at": job_details.get(
-                                        "job_started_at", ""
-                                    ),
-                                    "job_completed_at": job_details.get(
-                                        "job_completed_at", ""
-                                    ),
-                                    "job_status": job_details.get("job_status", ""),
-                                    "owner": tags.get("username", ""),
-                                    "source": format_obj_name(source) if source else "",
-                                    "source_type": (
-                                        infer_artifact_type(source) if source else ""
-                                    ),
-                                    "source_object": source if source else {},
-                                    "target": format_obj_name(target) if target else "",
-                                    "target_type": (
-                                        infer_artifact_type(target) if target else ""
-                                    ),
-                                    "target_object": target if target else {},
-                                    "source_code_details": run_facets.get(
-                                        "source_code", {}
-                                    ),
-                                    "job_input_params": run_facets.get(
-                                        "job_input_params", {}
-                                    ),
-                                    "execution_stats": run_facets.get(
-                                        "execution_stats", {}
-                                    ),
-                                    "job_output_stats": job_details.get(
-                                        "job_output_stats", {}
-                                    ),
-                                }
-                            )
+                            row = {
+                                "release_id": job_details.get("release_id", ""),
+                                "category": job_details.get("category", ""),
+                                "job_name": record.get("job", {}).get("name", ""),
+                                "job_id": job_details.get("job_id", ""),
+                                "job_type": job_details.get("job_type", ""),
+                                "job_started_at": job_details.get(
+                                    "job_started_at", ""
+                                ),
+                                "job_completed_at": job_details.get(
+                                    "job_completed_at", ""
+                                ),
+                                "job_status": job_details.get("job_status", ""),
+                                "owner": tags.get("username", ""),
+                                "source": format_obj_name(source) if source else "",
+                                "source_type": (
+                                    infer_artifact_type(source) if source else ""
+                                ),
+                                "source_object": source if source else {},
+                                "target": format_obj_name(target) if target else "",
+                                "target_type": (
+                                    infer_artifact_type(target) if target else ""
+                                ),
+                                "target_object": target if target else {},
+                                "source_code_details": run_facets.get(
+                                    "source_code", {}
+                                ),
+                                "job_input_params": run_facets.get(
+                                    "job_input_params", {}
+                                ),
+                                "execution_stats": run_facets.get(
+                                    "execution_stats", {}
+                                ),
+                                "job_output_stats": job_details.get(
+                                    "job_output_stats", {}
+                                ),
+                            }
+                            if catalogue_steps:
+                                row["catalogue_steps"] = catalogue_steps
+                            jobs.append(row)
 
         return jobs
 
@@ -2570,12 +2729,20 @@ def get_build_url_from_build_id(user_token: str, build_id: str, callback=None) -
     return build_url
 
 
-def create_build_archive(build_path: Path, zip_buffer, build_filename: str) -> str:
+def create_build_archive(
+    build_path: Path,
+    zip_buffer,
+    build_filename: str,
+    extra_files: Optional[Sequence[Path]] = None,
+) -> str:
+    """Archive the build file, plus ``extra_files`` at the archive root by name."""
     with open(build_path, "r") as build_path_file:
         build_path_file_read = build_path_file.read()
 
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zipf:
         zipf.writestr(build_filename, build_path_file_read)
+        for extra in extra_files or ():
+            zipf.writestr(Path(extra).name, Path(extra).read_text(encoding="utf-8"))
 
     build_archive = b64encode(zip_buffer.getvalue()).decode("utf-8")
 
@@ -2785,7 +2952,13 @@ def validate_helper(
     logger.debug("Calling gbserver validate endpoint..")
     # allocate memory to store build archive
     zip_buffer = io.BytesIO()
-    build_archive = create_build_archive(build_yaml_path, zip_buffer, BUILD_FILENAME)
+    overrides_path = Path(experiment_folder, STEP_OVERRIDES_FILE)
+    build_archive = create_build_archive(
+        build_yaml_path,
+        zip_buffer,
+        BUILD_FILENAME,
+        extra_files=[overrides_path] if overrides_path.is_file() else None,
+    )
 
     try:
         validate_response = validate_build(

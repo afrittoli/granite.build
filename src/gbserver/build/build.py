@@ -21,6 +21,12 @@ from gbcommon.uri.uri import URI
 from gbserver.build.buildentity import BuildEntity
 from gbserver.build.space import Space
 from gbserver.build.target import Target
+from gbserver.catalogue import (
+    CatalogueError,
+    install_recipe,
+    install_recorded_commits,
+    install_step_overrides,
+)
 from gbserver.types.buildconfig import (
     BUILD_FILENAME,
     BuildConfig,
@@ -340,6 +346,14 @@ class Build(BuildEntity):
                     raise BuildFailure(
                         f"failed to copy build directory from {build_dir} to {new_build_dir}"
                     )
+            # The build's --with-step overrides (development server only) must
+            # be in force before any target resolves its steps.
+            install_step_overrides(new_build_dir)
+            # A restart serves the branch commits its first run recorded.
+            install_recorded_commits(new_build_dir)
+            # The recipe's pins (recipe.yaml in the archive) apply to this
+            # build only; a build without one clears a previous build's.
+            install_recipe(new_build_dir)
             build_yaml_path = new_build_dir / BUILD_FILENAME
             logger.info("loading %s from path %s", BUILD_FILENAME, build_yaml_path)
             config = BuildConfig.from_yaml(
@@ -507,6 +521,23 @@ class Build(BuildEntity):
                             f"{err_prefix} the step URI {step.step_uri} is invalid: {e}"
                         )
                         errors.add(err=err)
+        return errors
+
+    def __validate_recipe(self: Self) -> GBValidationErrors:
+        """Open every release the build's recipe pins; warn of unused pins.
+
+        Runs after the step URIs resolved, so a pinned step no target used
+        is known.
+        """
+        errors = GBValidationErrors()
+        pool = SpaceURI.current_catalogues()
+        if pool is None or pool.recipe is None:
+            return errors
+        try:
+            for warning in pool.validate_recipe():
+                errors.add_warning(warning)
+        except CatalogueError as e:
+            errors.add(err=str(e))
         return errors
 
     def __validate_step_monitors(self: Self) -> GBValidationErrors:
@@ -810,6 +841,7 @@ class Build(BuildEntity):
         # In case build_config was changed after __init__
         errors.add(build_config.my_validate())
         errors.add(self.__validate_step_uris())
+        errors.add(self.__validate_recipe())
         errors.add(self.__validate_step_monitors())
         errors.add(self.__validate_target_inputs())
         errors.add(self.__validate_step_inputs_and_outputs())

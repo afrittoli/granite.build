@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from gbcommon.catalogue.overrides import is_valid_branch
 from gbserver.catalogue.errors import CatalogueError
 
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
@@ -25,7 +26,12 @@ _LOCAL_HTTP_HOSTS = ("localhost", "127.0.0.1")
 
 
 class CatalogueEntry(BaseModel):
-    """One pinned catalogue of a space.
+    """One pinned catalogue of a space, or a development pin.
+
+    A release pin gives ``version`` and ``commit``.  A development pin, which
+    only a development server accepts, gives ``branch`` (the server serves
+    the branch head, resolved once per build), or ``commit`` without
+    ``version`` (a ``--with-step`` override); neither is verified.
 
     Attributes:
         name: The local name, used in messages and lineage.
@@ -44,6 +50,8 @@ class CatalogueEntry(BaseModel):
         digest: ``sha256:<hex>``.  For a PyPI pin, the sha256 of the wheel
             (required); for an OCI pin, the manifest digest, which the URI
             already holds (must match it when given).  Unused otherwise.
+        branch: A branch of a git catalogue to follow (development pin);
+            empty for a release pin.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -54,6 +62,7 @@ class CatalogueEntry(BaseModel):
     commit: str = ""
     credential: str = ""
     digest: str = ""
+    branch: str = ""
 
     @field_validator("name")
     @classmethod
@@ -92,6 +101,18 @@ class CatalogueEntry(BaseModel):
                 f"got {value!r}"
             )
         return value
+
+    @field_validator("branch")
+    @classmethod
+    def _check_branch(cls, value: str) -> str:
+        if value and not is_valid_branch(value):
+            raise ValueError(f"invalid branch name {value!r}")
+        return value
+
+    @property
+    def is_development_pin(self) -> bool:
+        """Whether this git pin is served unverified (a branch, or a bare commit)."""
+        return not self.is_file and (bool(self.branch) or not self.version)
 
     @property
     def is_file(self) -> bool:
@@ -273,14 +294,19 @@ def check_bundle_pin(entry: CatalogueEntry) -> BundlePin:
     return pin
 
 
-def parse_catalogue_entries(raw: Optional[List[Any]]) -> List[CatalogueEntry]:
+def parse_catalogue_entries(
+    raw: Optional[List[Any]], development_server: Optional[bool] = None
+) -> List[CatalogueEntry]:
     """Validate a space.yaml ``catalogues:`` list.
 
-    A git catalogue must pin both ``version`` and ``commit``; names must be
-    unique.
+    A git catalogue must pin both ``version`` and ``commit``, or give only
+    ``branch``; names must be unique.
 
     Args:
         raw: The list as loaded from YAML (None when absent).
+        development_server: Whether the server reading the list is a
+            development server; a branch pin is refused when False.  None
+            (the CLI, which knows no server) does not check.
 
     Returns:
         The entries, in order.
@@ -298,11 +324,30 @@ def parse_catalogue_entries(raw: Optional[List[Any]]) -> List[CatalogueEntry]:
             raise CatalogueError(
                 str(label), f"invalid catalogues entry: {exc}"
             ) from exc
-        if entry.scheme in ("pypi", "oci"):
+        if entry.scheme in ("pypi", "oci") and not entry.branch:
             check_bundle_pin(entry)
-        if not entry.is_file and not (entry.version and entry.commit):
+        if entry.branch:
+            if entry.scheme != "git":
+                raise CatalogueError(
+                    entry.name, "branch applies to git catalogues only"
+                )
+            if entry.version or entry.commit:
+                raise CatalogueError(
+                    entry.name,
+                    "give either branch, or version and commit, not both",
+                    entry.version,
+                    entry.commit,
+                )
+            if development_server is False:
+                raise CatalogueError(
+                    entry.name,
+                    f"branch pin {entry.branch!r} is accepted only by a "
+                    "development server: a branch head is unreleased and unsigned",
+                )
+        elif not entry.is_file and not (entry.version and entry.commit):
             raise CatalogueError(
-                entry.name, "a git catalogue must pin both version and commit"
+                entry.name,
+                "a git catalogue must pin both version and commit, or a branch",
             )
         if entry.name in seen:
             raise CatalogueError(entry.name, "duplicate catalogue name")

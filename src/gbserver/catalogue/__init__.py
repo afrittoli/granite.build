@@ -5,22 +5,52 @@
 """Resolution of ``space://steps/...`` from pinned step catalogues.
 
 A space.yaml may list ``catalogues:``; each entry pins a catalogue repo at a
-release (version and commit).  :class:`CataloguePool` serves the steps of those
-catalogues, after :class:`CatalogueResolver` has fetched each pinned commit
-into the :class:`CatalogueStore` and verified it.
+release (version and commit), or, on a development server only, follows a
+branch.  :class:`CataloguePool` serves the steps of those catalogues, after
+:class:`CatalogueResolver` has fetched each pinned commit into the
+:class:`CatalogueStore` and verified it.  A build may override where single
+steps resolve from (``--with-step``, development server only), and a recipe's
+``recipe.yaml`` may pin the steps it uses to releases of catalogues the space
+lists, for that build only.
 """
 
 from gbserver.catalogue.config import CatalogueEntry, parse_catalogue_entries
 from gbserver.catalogue.errors import CatalogueError
+from gbserver.catalogue.overrides import (
+    RESOLVED_COMMITS_FILE,
+    archive_step_overrides,
+    install_recorded_commits,
+    install_step_overrides,
+    override_entries,
+    record_resolved_commits,
+    refuse_unless_development_server,
+)
 from gbserver.catalogue.pool import CatalogueHit, CataloguePool
+from gbserver.catalogue.recipe import (
+    RECIPE_FILE,
+    Recipe,
+    RecipePin,
+    install_recipe,
+    parse_recipe,
+    read_recipe,
+)
 from gbserver.catalogue.resolver import CatalogueResolver, OpenCatalogue
 from gbserver.catalogue.settings import (
     catalogue_settings,
     override_catalogue_settings,
 )
-from gbserver.catalogue.store import CatalogueStore, SHARED_SCOPE, space_scope
+from gbserver.catalogue.store import SHARED_SCOPE, CatalogueStore, space_scope
 
 __all__ = [
+    "RECIPE_FILE",
+    "RESOLVED_COMMITS_FILE",
+    "Recipe",
+    "RecipePin",
+    "install_recipe",
+    "parse_recipe",
+    "read_recipe",
+    "install_recorded_commits",
+    "record_resolved_commits",
     "CatalogueEntry",
     "CatalogueError",
     "CatalogueHit",
@@ -29,6 +59,10 @@ __all__ = [
     "CatalogueStore",
     "OpenCatalogue",
     "SHARED_SCOPE",
+    "archive_step_overrides",
+    "install_step_overrides",
+    "override_entries",
+    "refuse_unless_development_server",
     "catalogue_settings",
     "override_catalogue_settings",
     "parse_catalogue_entries",

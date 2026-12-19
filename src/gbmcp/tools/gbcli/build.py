@@ -282,7 +282,9 @@ def build_log(
     return apply_output_filters(output, tool_name="build_log", grep=grep, wc=wc)
 
 
-@tool(description="Start a build from file content.")
+@tool(
+    description="Start a build from file content. The with_step parameter (repeatable 'STEP=URI') works only on development servers."
+)
 @actionable_gbserver_errors
 def build_start(
     file_content: str,
@@ -290,6 +292,7 @@ def build_start(
     params: list[str] | None = None,
     tags: list[str] | None = None,
     description: str | None = None,
+    with_step: list[str] | None = None,
 ) -> str:
     """Return gbcli build start output as JSON.
 
@@ -299,6 +302,10 @@ def build_start(
         params: List of parameter overrides in 'key=value' format.
         tags: List of tags to attach to the build.
         description: Description for the build.
+        with_step: List of step overrides in 'STEP=URI' format (e.g.
+            'eval/toy-accuracy=file:///work/acme' or
+            'eval/toy-accuracy=git+https://github.com/org/repo.git@main').
+            Only accepted by a development server.
 
     Returns:
         JSON with the newly created build ID.
@@ -316,6 +323,7 @@ def build_start(
             params=params or [],
             tags=tags or [],
             description=description or "",
+            with_steps=with_step or [],
         )
         logger.debug(f"build_start result: {result}")
         return json.dumps(result, indent=4, default=str)

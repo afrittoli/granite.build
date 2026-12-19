@@ -323,3 +323,34 @@ def test_approval_from_a_git_source(tmp_path, released, wheels):
             )
         ).open(entry)
     assert opened.approval == "approved" and opened.approver == "org-security"
+
+
+def test_recipe_pins_another_version_of_the_space_package(tmp_path, wheels):
+    from gbserver.catalogue.recipe import parse_recipe
+
+    first = release_catalogue(tmp_path, key_stem="acme-ci")
+    second = release_catalogue(
+        tmp_path, version="1.1.0", key=(first.private_key, first.public_key)
+    )
+    _w1, digest1 = publish_release_pypi(first, wheels)
+    _w2, digest2 = publish_release_pypi(second, wheels)
+    with PyPIServer(wheels) as index:
+        space_entry = CatalogueEntry(
+            **pypi_entry(second, "acme", index.simple_url, digest2)
+        )
+        recipe_pin = pypi_entry(first, "acme", index.simple_url, digest1)
+        recipe = parse_recipe(
+            {
+                "name": "eval-smoke",
+                "catalogues": [{**recipe_pin, "steps": ["eval/toy-accuracy@1"]}],
+            }
+        )
+        pool = CataloguePool(
+            [space_entry], CatalogueResolver(_settings(tmp_path, first))
+        ).with_recipe(recipe)
+        hit = pool.lookup("eval/toy-accuracy")
+    assert hit is not None
+    lineage = hit.lineage()
+    assert lineage["pinned_by"] == "recipe"
+    assert lineage["version"] == "1.0.0" and lineage["digest"] == digest1
+    assert lineage["uri"] == recipe_pin["uri"]

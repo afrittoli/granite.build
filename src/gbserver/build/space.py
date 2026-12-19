@@ -334,7 +334,11 @@ class Space:
                 self.space_config.name,
             )
             return
-        entries = parse_catalogue_entries(listed)
+        # A branch pin is refused here, at space load, unless this is a
+        # development server.
+        entries = parse_catalogue_entries(
+            listed, development_server=settings.development_server
+        )
         # Only the space's own secrets: a user's must never fetch a catalogue.
         # The space's name scopes the store of the trees its private
         # catalogues fetch, so no other space reads them.
