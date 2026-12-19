@@ -70,12 +70,14 @@ ghcr.io, quay.io, gcr.io, public.ecr.aws, mcr.microsoft.com and their subdomains
 
 A release record (`gb-release-record/v2`) names its `source`: the git repo the release was cut
 from, given to `gb catalogue release ... --source GIT_URI` and stored in canonical form
-(`https://host/owner/repo` for a remote repo, `file:///abs/path` without `.git` for a local one; a
-leading `git+`, `.git`, user information, port and `@ref` are dropped). The signature covers it, so
-the source cannot be changed after signing. A signer with a `sources` list verifies only records
-whose source is one of them (each compared after canonicalising, so
-`git+ssh://git@github.com/acme/eval-steps.git` matches `https://github.com/acme/eval-steps`); with
-no eligible signer the catalogue fails with `no trusted signer for source <source>`. This applies to
+(`https://host[:port]/owner/repo` for a remote repo, keeping the whole repository path and a
+non-default port, `file:///abs/path` without `.git` for a local one; a leading `git+`, `.git`, user
+information and `@ref` are dropped). The signature covers it, so the source cannot be changed after
+signing. A signer with a `sources` list verifies only records whose source is one of them (each
+compared after canonicalising, so `git+ssh://git@github.com/acme/eval-steps.git` matches
+`https://github.com/acme/eval-steps`); a `sources` entry must be a valid source URI and a local one
+must be absolute. With no eligible signer the catalogue fails with
+`no trusted signer for source <source>`. This applies to
 every channel: git record sources, wheels and OCI artifacts. An approver's `sources` list limits
 the releases it may approve in the same way (`no trusted approver for source <source>`). A record
 without a source (`gb-release-record/v1`, cut before `--source` existed) fails under `fail` and is

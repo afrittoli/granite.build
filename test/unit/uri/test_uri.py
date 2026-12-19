@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -61,6 +62,20 @@ def test_env_uri():
         assert (
             actual_uri_str == expected_uri_str
         ), f"expected: {expected_uri_str} actual: {actual_uri_str}"
+
+
+def test_load_urihandlers_skips_non_handler_modules(caplog):
+    """Helper modules such as repo_identity.py are not URI handlers and must
+    not log an error when the handler registry is rebuilt."""
+    with caplog.at_level(logging.ERROR):
+        URI._load_urihandlers()
+
+    assert not [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and "repo_identity" in record.getMessage()
+    ]
 
 
 def test_file_uri_pull_dir_default_nests_source(tmp_path):

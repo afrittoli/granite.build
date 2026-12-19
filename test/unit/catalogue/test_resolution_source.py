@@ -47,11 +47,42 @@ REPOSITORY = "acme/eval-steps"
         ("git+https://git.example.com/acme/eval-steps.git", ACME),
         ("git+ssh://git@git.example.com/acme/eval-steps.git@v1.0.0", ACME),
         ("ssh://git@git.example.com:22/acme/eval-steps.git", ACME),
+        ("git://git.example.com/acme/eval-steps.git", ACME),
+        ("http://git.example.com/acme/eval-steps", ACME),
+        ("https://git.example.com:443/acme/eval-steps", ACME),
         ("git@git.example.com:acme/eval-steps.git", ACME),
+        # The whole repository path is part of the source, not just owner/repo.
+        (
+            "https://git.example.com/g/sub/r1",
+            "https://git.example.com/g/sub/r1",
+        ),
+        (
+            "https://git.example.com/g/sub/r1.git/",
+            "https://git.example.com/g/sub/r1",
+        ),
+        # A non-default port is part of the source; a default one is not.
+        (
+            "https://git.example.com:8443/g/sub/r1",
+            "https://git.example.com:8443/g/sub/r1",
+        ),
+        (
+            "ssh://git@git.example.com:2222/g/sub/r1.git",
+            "https://git.example.com:2222/g/sub/r1",
+        ),
+        # Host case is folded; owner/repo case is preserved.
+        (
+            "https://GIT.EXAMPLE.COM/Acme/Eval-Steps",
+            "https://git.example.com/Acme/Eval-Steps",
+        ),
         ("git+file:///srv/repos/acme-eval.git", "file:///srv/repos/acme-eval"),
         ("file:///srv/repos/acme-eval.git", "file:///srv/repos/acme-eval"),
         ("file:///srv/repos/acme-eval", "file:///srv/repos/acme-eval"),
         ("file:///srv/repos/acme-eval/", "file:///srv/repos/acme-eval"),
+        # The demo's http origin keeps its non-default port.
+        (
+            "http://127.0.0.1:3001/acme/eval-steps",
+            "https://127.0.0.1:3001/acme/eval-steps",
+        ),
     ],
 )
 def test_canonical_source(uri, canonical):
@@ -67,7 +98,22 @@ def test_git_file_is_not_read_as_a_remote_repo():
     assert not same_source("git+file:///srv/a/b.git", "https://srv/a/b")
 
 
-@pytest.mark.parametrize("uri", ["", "  ", "https://git.example.com"])
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "",
+        "  ",
+        "https://git.example.com",
+        "https://git.example.com/acme",
+        "ftp://git.example.com/acme/eval-steps",
+        "git+ftp://git.example.com/acme/eval-steps",
+        "https://git.example.com/acme/../eval-steps",
+        "https://git.example.com/acme/./eval-steps",
+        "file:///srv/repos/../acme",
+        "file:///srv/repos/./acme",
+        "../acme",
+    ],
+)
 def test_canonical_source_refuses_non_repo_uris(uri):
     with pytest.raises(ValueError):
         canonical_source(uri)
@@ -75,9 +121,30 @@ def test_canonical_source_refuses_non_repo_uris(uri):
 
 def test_same_source():
     assert same_source("git+https://git.example.com/ACME/Eval-Steps.git", ACME)
+    assert same_source("http://git.example.com/acme/eval-steps", ACME)
+    assert same_source("https://git.example.com:443/acme/eval-steps", ACME)
     assert not same_source(ACME, COMMUNITY)
     assert not same_source("file:///srv/Repo", "file:///srv/repo")
     assert not same_source("", ACME)
+
+
+def test_same_source_keeps_full_path_and_port():
+    assert same_source(
+        "https://git.example.com/g/sub/r1",
+        "git+https://git.example.com/g/sub/r1.git",
+    )
+    assert not same_source(
+        "https://git.example.com/g/sub/r1",
+        "https://git.example.com/g/sub/r2",
+    )
+    assert same_source(
+        "https://git.example.com:8443/o/r",
+        "ssh://git@git.example.com:8443/o/r.git",
+    )
+    assert not same_source(
+        "https://git.example.com:8443/o/r",
+        "https://git.example.com/o/r",
+    )
 
 
 # -- git pins ---------------------------------------------------------------
@@ -308,6 +375,66 @@ def test_oci_pin_uses_the_scoped_signer(tmp_path, monkeypatch, scope, accepted):
 
 
 # -- settings -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        ACME,
+        "git+ssh://git@git.example.com/acme/eval-steps.git",
+        "https://git.example.com:8443/acme/eval-steps",
+        "file:///srv/repos/acme-eval.git",
+        "/srv/repos/acme-eval",
+    ],
+)
+def test_signer_sources_accept_absolute_sources(source):
+    signer = CatalogueSignerConfig(
+        name="ci", public_key_file="ci.pub", sources=[source]
+    )
+    assert signer.sources == [source]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "",
+        "  ",
+        "relative/path",
+        "./relative",
+        "../relative",
+        "~/repo",
+        "file://relative/path",
+        "file:relative/path",
+    ],
+)
+def test_signer_sources_refuse_empty_and_relative_local_paths(source):
+    with pytest.raises(ValueError):
+        CatalogueSignerConfig(
+            name="ci", public_key_file="ci.pub", sources=[source]
+        )
+
+
+def test_settings_validate_signer_and_approver_sources():
+    with pytest.raises(ValueError):
+        GBServerDeploymentSettings(
+            catalogue_trusted_signers=[
+                {
+                    "name": "ci",
+                    "public_key_file": "ci.pub",
+                    "sources": ["relative/path"],
+                }
+            ]
+        )
+    with pytest.raises(ValueError):
+        GBServerDeploymentSettings(
+            catalogue_approvers=[
+                {
+                    "name": "security",
+                    "public_key_file": "security.pub",
+                    "sources": ["relative/path"],
+                }
+            ]
+        )
 
 
 def test_unscoped_signers_are_listed(tmp_path):

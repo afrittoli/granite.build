@@ -24,8 +24,9 @@ from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from gbcommon.catalogue.source import canonical_source, is_relative_local_source
 from gbcommon.utils.env import parse_boolean
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,26 @@ class CatalogueSignerConfig(BaseModel):
     release record's signed ``source`` after canonicalising both (so
     ``git+https://host/o/r.git`` and ``https://host/o/r`` match); empty means
     any source."""
+
+    @field_validator("sources")
+    @classmethod
+    def _validate_sources(cls, values: List[str]) -> List[str]:
+        """Every scope must be a usable source URI.
+
+        A scope that cannot be canonicalised would silently match nothing, and
+        a relative local path would resolve against the server's working
+        directory, so both are refused at configuration time.
+        """
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("source must be a non-empty git URI")
+            canonical_source(value)
+            if is_relative_local_source(value):
+                raise ValueError(
+                    f"source {value!r} is a relative local path; "
+                    "a file source must be absolute"
+                )
+        return values
 
     @property
     def unscoped(self) -> bool:
