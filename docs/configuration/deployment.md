@@ -162,6 +162,32 @@ repo's default branch, and a warning is logged.
 Build-runner pods receive the server's resolved settings in `GBSERVER_DEPLOYMENT_CONFIG_JSON`, so they
 need no separate configuration.
 
+## Recipe pins
+
+A build may carry a `recipe.yaml` (see
+[Recipe pins](../builds/build-yaml-specification.md#recipe-pins-recipeyaml)) that pins some
+`space://steps/...` to catalogue releases for that build only. A step resolves from, in order: a
+`--with-step` override of it, the release the recipe pins it to, the space's `catalogues:`.
+
+- Every `uri` a recipe pins must be listed in the space's `catalogues:`. The server opens the
+  space's entry for that URI with the recipe's `version` and `commit`, so
+  `catalogue_allowed_hosts`, record sources, trusted signers, `catalogue_policy`, approvals
+  (`catalogue_require_approval`), the space's `credential` and the store scope apply exactly as
+  for the space's pin. A recipe cannot name a `credential` or a `branch`, and a `file://` pin is
+  accepted only by a development server.
+- A recipe with pins is refused when `catalogues_enabled` is off, when the space lists no
+  catalogues, or when it pins a URI the space does not list. A git pin without `commit` is
+  refused with `run gb recipe update`.
+- When the recipe and the space pin different releases of one URI, the recipe's release serves
+  the recipe's steps and the server logs a warning naming both releases.
+- Build validation opens every release the recipe pins and warns of a pinned step the build does
+  not use.
+- Lineage records `pinned_by: space` or `pinned_by: recipe` for each catalogue step. A recipe pin
+  adds `recipe: {name, source, uri, commit, path}` (`source: local` for a `recipe.yaml` sent in
+  the build archive) and, when the space pins another release, `space_version` and
+  `space_commit`.
+- Recipes are not signed.
+
 ## Development catalogue pins
 
 A server with `development_server: true` also accepts pins that serve steps nobody released. Use

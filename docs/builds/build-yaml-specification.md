@@ -794,6 +794,36 @@ without submitting it, use `gb build start --dry-run` or `gb build describe --ra
   layering, not also as the base layer.
 - Run with `--loglevel DEBUG` to see which file set each key.
 
+Parameters are substituted as text before the file is read as YAML, and the result is not
+converted to another type. Write a placeholder for a number or a boolean without quotes:
+`limit: $${LIMIT}` becomes the integer `20`, while `limit: "$${LIMIT}"` becomes the string
+`"20"` and fails a catalogue step's `type: integer` config field. The validation error for such a
+value ends with `the value is the string "20"; remove the quotes around the parameter in
+build.yaml`.
+
+#### Recipe pins (`recipe.yaml`)
+
+A recipe directory may hold a `recipe.yaml` next to `build.yaml` and `parameters.yaml`. It is
+never rendered. It pins the catalogue steps the recipe uses to the releases it was tested with:
+
+```yaml
+name: eval-smoke
+description: Quick accuracy and latency check of one model.
+catalogues:
+  - name: acme-eval
+    uri: git+https://host/acme/eval-steps.git
+    version: 1.0.0
+    commit: <40 hex>
+    steps: [eval/toy-accuracy@1, eval/toy-latency@1]
+```
+
+When the build archive carries a `recipe.yaml`, gbserver resolves each listed step from the
+pinned release, at the pinned major, and every other step through the space. The space must list
+each pinned `uri` in its `catalogues:`; the server verifies the pinned release as it would verify
+the space's own pin of that URI. A `step_uri` asking another major of a pinned step, or a pinned
+release that lacks the step, fails the build. Without `recipe.yaml` nothing changes. See
+[Recipe pins](../configuration/deployment.md#recipe-pins) for the server side.
+
 #### Jinja templates (`{{ … }}`)
 
 gbserver evaluates `{{ … }}` with [Jinja](https://jinja.palletsprojects.com/). Expressions,

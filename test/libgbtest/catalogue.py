@@ -267,3 +267,84 @@ def git_approval_source(
         {"kind": "git", "uri": f"git+file://{approvals_bare}", "path": path}
     ]
     return entry
+
+
+def release_catalogue_versions(
+    tmp: Path,
+    versions: "list[str]",
+    source: "str | Path" = "acme-eval-steps",
+    key_stem: str = "test",
+    edit: Optional[Callable[[Path, str], None]] = None,
+    keys: Optional[dict] = None,
+) -> "dict[str, ReleasedCatalogue]":
+    """Release several versions of one catalogue into one bare repo.
+
+    Each version is one commit on ``main`` of the same bare repo, in the
+    order given; its record and signature go to one records repo as
+    ``<version>.json`` / ``<version>.sig``.  Each version's tree differs: the
+    toy-accuracy score script carries a line naming the version.
+
+    Args:
+        tmp: A scratch directory.
+        versions: The versions to release, oldest first.
+        source: A demo repo name under ``demo/catalogue/repos``, or a directory.
+        key_stem: Name of the default key pair files in ``tmp``.
+        edit: Called as ``edit(tree, version)`` before each version is
+            committed, to change that version's tree.
+        keys: Version to the ``(private, public)`` pair that signs it; other
+            versions are signed with the default key.
+
+    Returns:
+        Version to its release; all share ``bare``, ``uri``, ``records``.
+    """
+    source_dir = Path(source) if isinstance(source, Path) else DEMO_REPOS / source
+    label = f"{source_dir.name}-multi-{key_stem}"
+    work = tmp / f"{label}-work"
+    shutil.copytree(source_dir, work)
+    git(work, "init", "-q", "-b", "main")
+    default_key = new_keypair(tmp, key_stem)
+    keys = keys or {}
+    records_work = tmp / f"{label}-records-src"
+    records_work.mkdir()
+    git(records_work, "init", "-q", "-b", "main")
+    built = []
+    for version in versions:
+        _set_version(work / "catalogue.yaml", version)
+        score = work / "eval/toy-accuracy/bash/bash_scripts/toy-accuracy/score.py"
+        if score.is_file():
+            score.write_text(score.read_text() + f"\n# release {version}\n")
+        if edit:
+            edit(work, version)
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", f"release {version}")
+        commit = git(work, "rev-parse", "HEAD")
+        pristine = tmp / f"{label}-{version}-pristine"
+        shutil.copytree(work, pristine, ignore=shutil.ignore_patterns(".git"))
+        record = build_release_record(pristine, commit).to_canonical_json()
+        private, public = keys.get(version) or default_key
+        signature = sign_blob(record, private.read_bytes())
+        (records_work / f"{version}.json").write_bytes(record)
+        (records_work / f"{version}.sig").write_text(signature, encoding="utf-8")
+        built.append((version, commit, private, public, pristine, record, signature))
+    git(records_work, "add", "-A")
+    git(records_work, "commit", "-q", "-m", "release records")
+    bare = tmp / f"{label}.git"
+    git(tmp, "clone", "-q", "--bare", str(work), str(bare))
+    records = tmp / f"{label}-records.git"
+    git(tmp, "clone", "-q", "--bare", str(records_work), str(records))
+    return {
+        version: ReleasedCatalogue(
+            bare=bare,
+            uri=f"git+file://{bare}",
+            records=records,
+            records_uri=f"git+file://{records}",
+            version=version,
+            commit=commit,
+            private_key=private,
+            public_key=public,
+            pristine=pristine,
+            record_json=record,
+            signature=signature,
+        )
+        for version, commit, private, public, pristine, record, signature in built
+    }

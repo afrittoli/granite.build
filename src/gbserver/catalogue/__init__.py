@@ -9,7 +9,9 @@ release (version and commit), or, on a development server only, follows a
 branch.  :class:`CataloguePool` serves the steps of those catalogues, after
 :class:`CatalogueResolver` has fetched each pinned commit into the
 :class:`CatalogueStore` and verified it.  A build may override where single
-steps resolve from (``--with-step``, development server only).
+steps resolve from (``--with-step``, development server only), and a recipe's
+``recipe.yaml`` may pin the steps it uses to releases of catalogues the space
+lists, for that build only.
 """
 
 from gbserver.catalogue.config import CatalogueEntry, parse_catalogue_entries
@@ -24,6 +26,14 @@ from gbserver.catalogue.overrides import (
     refuse_unless_development_server,
 )
 from gbserver.catalogue.pool import CatalogueHit, CataloguePool
+from gbserver.catalogue.recipe import (
+    RECIPE_FILE,
+    Recipe,
+    RecipePin,
+    install_recipe,
+    parse_recipe,
+    read_recipe,
+)
 from gbserver.catalogue.resolver import CatalogueResolver, OpenCatalogue
 from gbserver.catalogue.settings import (
     catalogue_settings,
@@ -32,7 +42,13 @@ from gbserver.catalogue.settings import (
 from gbserver.catalogue.store import SHARED_SCOPE, CatalogueStore, space_scope
 
 __all__ = [
+    "RECIPE_FILE",
     "RESOLVED_COMMITS_FILE",
+    "Recipe",
+    "RecipePin",
+    "install_recipe",
+    "parse_recipe",
+    "read_recipe",
     "install_recorded_commits",
     "record_resolved_commits",
     "CatalogueEntry",

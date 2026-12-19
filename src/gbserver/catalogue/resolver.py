@@ -258,6 +258,11 @@ class CatalogueResolver:
         """The settings in force."""
         return self._settings or catalogue_settings()
 
+    @property
+    def space_name(self) -> str:
+        """The name of the space whose catalogues this resolver opens."""
+        return self._space_name
+
     def store(self) -> CatalogueStore:
         """The catalogue store of the settings."""
         configured = self.settings.catalogue_store_dir
