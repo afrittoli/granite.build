@@ -37,7 +37,7 @@ from gbserver.buildrunner.buildlogger import (
     get_message_logger,
 )
 from gbserver.catalogue import (
-    RESOLVED_MAPPINGS_FILE,
+    drop_client_resolved_mappings,
     record_resolved_commits,
     write_resolved_mappings,
 )
@@ -651,7 +651,7 @@ class BuildRunner(AbstractBuildRunner):
             if extract_archive(archive_bytes, build_dir):
                 # The resolved-mappings record is the server's own: never
                 # keep one the client put in the archive.
-                (build_dir / RESOLVED_MAPPINGS_FILE).unlink(missing_ok=True)
+                drop_client_resolved_mappings(build_dir)
                 return True
             reason = "the build archive is not a readable zip or tar archive"
         except ValueError as e:

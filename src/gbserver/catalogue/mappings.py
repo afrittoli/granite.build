@@ -70,9 +70,28 @@ def read_catalogue_mappings(build_dir: Path) -> Tuple[Dict[str, str], bool]:
     return mappings, by_commit
 
 
+def _mapping_choice(
+    pool: CataloguePool, namespace: str, target: str
+) -> Optional[CatalogueEntry]:
+    """The one candidate of ``namespace`` that ``target`` names, or None.
+
+    Uses the matcher the pool's lookup shares, so a local key and a source
+    uri naming the same entry resolve to it.  None when the target names no
+    candidate or several: the mapping's own validation reports that.
+    """
+    matched = [
+        entry
+        for entry in _namespace_candidates(pool, namespace)
+        if mapping_target_matches(entry, target, pool._record(entry).source)
+    ]
+    return matched[0] if len(matched) == 1 else None
+
+
 def _merge_mappings(
     run_mappings: Dict[str, str],
     space_mappings: Dict[str, str],
+    pool: CataloguePool,
+    by_commit: bool = False,
     locked: bool = False,
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     """Merge run and space mappings: run takes precedence over space.
@@ -82,19 +101,44 @@ def _merge_mappings(
         dict each value came from, ``run-flag`` or ``space-default``.
 
     Raises:
-        CatalogueError: If mappings are locked and a run mapping differs from
-            the space's default for the same namespace.
+        CatalogueError: If mappings are locked (the space's
+            ``catalogue_mappings_locked:`` or the server-wide setting) and the
+            build tries to choose a catalogue itself: a run mapping for a
+            namespace the space has no default for, a run mapping that
+            resolves to a different entry than the space's default (compared
+            through the shared matcher, so a key and a uri naming the same
+            entry are equal), or ``--disambiguate-by-commit``.
     """
     space = dict(space_mappings or {})
     run = dict(run_mappings or {})
     if locked or catalogue_settings().catalogue_mappings_locked:
+        space_name = pool.resolver.space_name or "(unnamed)"
+        if by_commit:
+            raise CatalogueError(
+                "catalogue-mappings",
+                "catalogue mappings are locked: space "
+                f"{space_name} locks catalogue mappings, so "
+                "--disambiguate-by-commit is not allowed",
+            )
         for namespace, target in run.items():
-            if namespace in space and space[namespace] != target:
+            if namespace not in space:
+                raise CatalogueError(
+                    namespace,
+                    "catalogue mappings are locked: space "
+                    f"{space_name} locks catalogue mappings and has no default "
+                    f"for {namespace!r}, so a build cannot map it with "
+                    f"--catalogue {namespace}={target!r}",
+                )
+            chosen = _mapping_choice(pool, namespace, target)
+            default = _mapping_choice(pool, namespace, space[namespace])
+            if chosen is not None and default is not None and chosen != default:
                 raise CatalogueError(
                     namespace,
                     f"catalogue mappings are locked: run mapping "
-                    f"{namespace}={target!r} differs from the space default "
-                    f"{namespace}={space[namespace]!r}",
+                    f"{namespace}={target!r} resolves to catalogue "
+                    f"{chosen.key or chosen.uri}, not the space default "
+                    f"{namespace}={space[namespace]!r} "
+                    f"({default.key or default.uri})",
                 )
     merged = dict(space)
     merged.update(run)
@@ -215,11 +259,17 @@ def install_catalogue_mappings(
     Raises:
         CatalogueError: If a mapping target matches no candidate or matches
             multiple candidates, if a mapping chooses a catalogue that only
-            verified under ``warn``, or if mappings are locked and a run
-            mapping differs from the space's default.
+            verified under ``warn``, or if mappings are locked and the build
+            tries to choose a catalogue itself (a run mapping for a namespace
+            without a space default or naming another entry than the default,
+            or ``--disambiguate-by-commit``).
     """
     merged, origins = _merge_mappings(
-        run_mappings, space_mappings, locked=locked or pool.mappings_locked
+        run_mappings,
+        space_mappings,
+        pool,
+        by_commit=by_commit,
+        locked=locked or pool.mappings_locked,
     )
 
     # Validate the mappings that can apply.  A stale space default for a
@@ -334,4 +384,30 @@ def write_resolved_mappings(build_dir: Path) -> bool:
     if not resolved:
         return False
     path.write_text(yaml.safe_dump(resolved, sort_keys=True), encoding="utf-8")
+    return True
+
+
+def drop_client_resolved_mappings(build_dir: Path) -> bool:
+    """Remove a client-supplied resolved-mappings record from ``build_dir``.
+
+    The record in :data:`RESOLVED_MAPPINGS_FILE` is the server's own, written
+    by :func:`write_resolved_mappings` once a build's steps have resolved; one
+    a client put in the build archive is never trusted.  Every site that
+    extracts a build archive calls this, so the record a restart reads can
+    only ever be one the server wrote.
+
+    Args:
+        build_dir: The build's directory, as extracted from its archive.
+
+    Returns:
+        Whether a record was removed.
+    """
+    path = Path(build_dir) / RESOLVED_MAPPINGS_FILE
+    if not path.is_file():
+        return False
+    logger.info(
+        "dropping a client-supplied %s from the extracted build directory",
+        RESOLVED_MAPPINGS_FILE,
+    )
+    path.unlink()
     return True

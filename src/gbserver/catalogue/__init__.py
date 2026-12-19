@@ -18,6 +18,7 @@ from gbserver.catalogue.config import CatalogueEntry, parse_catalogue_entries
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.mappings import (
     RESOLVED_MAPPINGS_FILE,
+    drop_client_resolved_mappings,
     install_build_mappings,
     install_catalogue_mappings,
     record_resolved_mappings,
@@ -77,6 +78,7 @@ __all__ = [
     "OpenCatalogue",
     "SHARED_SCOPE",
     "archive_step_overrides",
+    "drop_client_resolved_mappings",
     "install_step_overrides",
     "override_entries",
     "refuse_unless_development_server",

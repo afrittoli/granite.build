@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 from pydantic import Field
 
+from gbserver.catalogue import drop_client_resolved_mappings
 from gbserver.storage.storage import BaseStoredItem, TaggedItem
 
 if TYPE_CHECKING:
@@ -168,6 +169,9 @@ class StoredBuild(BaseStoredItem, TaggedItem):
             return self.build_config_cache[checksum]
         build_dir = Path(tempfile.mkdtemp()).resolve()
         extract_archive(build_archive_bytes, build_dir)
+        # The resolved-mappings record is the server's own: never keep one
+        # the client put in the archive.
+        drop_client_resolved_mappings(build_dir)
         build_yaml_path = build_dir / BUILD_FILENAME
         assert build_yaml_path.is_file(), f"expected '{build_yaml_path}' to be a file"
         build_config = BuildConfig.from_yaml(path=build_yaml_path, validate=validate)

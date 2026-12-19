@@ -6,10 +6,11 @@
 
 A mapping only chooses among the space's verified catalogues: the
 ``--disambiguate-by-commit`` pick must not choose a catalogue the recipe pin
-does not name, a mapping must not choose one that only verified under policy
-``warn``, a locked space refuses a build's overriding ``--catalogue`` flag,
-and the server's own resolved-mappings record is the truth, over anything a
-client put in the build archive.
+does not name or one that only verified under policy ``warn``, a mapping must
+not choose one either, a locked space refuses a build's choosing any catalogue
+itself (an overriding ``--catalogue`` flag, a mapping without a default,
+``--disambiguate-by-commit``), and the server's own resolved-mappings record
+is the truth, over anything a client put in the build archive.
 """
 
 from pathlib import Path
@@ -18,16 +19,24 @@ import pytest
 import yaml
 from libgbtest.catalogue import release_catalogue
 
+from gbcommon.catalogue.mappings import (
+    CATALOGUE_MAPPINGS_FILE,
+    dump_catalogue_mappings,
+)
 from gbcommon.catalogue.source import canonical_source
 from gbcommon.uri.space import SpaceURI
+from gbserver.build.space import Space
 from gbserver.catalogue import (
     CatalogueEntry,
     CatalogueError,
     CataloguePool,
     CatalogueResolver,
+    override_catalogue_settings,
 )
 from gbserver.catalogue.mappings import (
     RESOLVED_MAPPINGS_FILE,
+    drop_client_resolved_mappings,
+    install_build_mappings,
     install_catalogue_mappings,
     record_resolved_mappings,
     write_resolved_mappings,
@@ -178,6 +187,62 @@ def test_by_commit_refuses_ambiguous_matches(tmp_path):
     assert "matches several catalogues" in str(err.value)
 
 
+def _verification_warn_pool(
+    tmp_path: Path, good, bad
+) -> CataloguePool:
+    """A pool of a verified and an unverified release of the same catalogue
+    name, on a server whose policy is ``warn``."""
+    settings = GBServerDeploymentSettings(
+        catalogues_enabled=True,
+        catalogue_store_dir=str(tmp_path / "store"),
+        catalogue_allowed_hosts=["localhost"],
+        catalogue_policy="warn",
+        catalogue_trusted_signers=[
+            CatalogueSignerConfig(name="ci", public_key_file=str(good.public_key))
+        ],
+        catalogue_record_sources=[good.record_sources(), bad.record_sources()],
+    )
+    return CataloguePool(
+        [CatalogueEntry(**good.entry("good")), CatalogueEntry(**bad.entry("bad"))],
+        CatalogueResolver(settings),
+    )
+
+
+def test_by_commit_refuses_a_candidate_with_verification_errors(tmp_path):
+    """The commit disambiguation must not pick a candidate that only verified
+    under policy warn, even when the recipe pin's commit names it."""
+    good = release_catalogue(tmp_path, key_stem="good")
+    bad = release_catalogue(tmp_path, sign=False, key_stem="bad")
+    pool = _verification_warn_pool(tmp_path, good, bad)
+    pin = RecipePin(
+        entry=CatalogueEntry(**bad.entry("bad")),
+        steps=[("eval/toy-accuracy", 1)],
+    )
+    pool = pool.with_recipe(Recipe(name="r", pins=[pin], description=""))
+
+    mapped = install_catalogue_mappings(pool, {}, {}, by_commit=True)
+    with pytest.raises(CatalogueError) as err:
+        mapped.lookup("eval/toy-accuracy", namespace="acme-eval")
+    assert "only accepted under policy warn" in str(err.value)
+
+
+def test_by_commit_a_good_recipe_commit_pin_selects_its_candidate(tmp_path):
+    """A recipe commit pin naming a verified candidate still picks it."""
+    good = release_catalogue(tmp_path, key_stem="good")
+    bad = release_catalogue(tmp_path, sign=False, key_stem="bad")
+    pool = _verification_warn_pool(tmp_path, good, bad)
+    pin = RecipePin(
+        entry=CatalogueEntry(**good.entry("good")),
+        steps=[("eval/toy-accuracy", 1)],
+    )
+    pool = pool.with_recipe(Recipe(name="r", pins=[pin], description=""))
+
+    mapped = install_catalogue_mappings(pool, {}, {}, by_commit=True)
+    hit = mapped.lookup("eval/toy-accuracy", namespace="acme-eval")
+    assert hit is not None and hit.catalogue.entry.key == "good"
+    assert hit.mapping_origin == "commit"
+
+
 # --- a mapping chooses only a verified catalogue ---------------------------
 
 
@@ -225,12 +290,109 @@ def test_locked_mappings_refuse_a_differing_run_mapping(tmp_path):
             pool, {"acme-eval": "acme2"}, {"acme-eval": "acme1"}, locked=True
         )
     assert "catalogue mappings are locked" in str(err.value)
+    assert "acme-eval" in str(err.value)
 
     mapped = install_catalogue_mappings(
         pool, {"acme-eval": "acme1"}, {"acme-eval": "acme1"}, locked=True
     )
     hit = mapped.lookup("s", namespace="acme-eval")
     assert hit is not None and hit.catalogue.entry.key == "acme1"
+
+
+def test_locked_mappings_refuse_a_run_mapping_without_a_space_default(tmp_path):
+    """A locked space has no default the build could override, so a run
+    mapping for a namespace it never mapped is refused outright."""
+    acme1, acme2 = _two_aliases(tmp_path)
+    pool = _pool(tmp_path, _entry("acme1", acme1), _entry("acme2", acme2))
+
+    with pytest.raises(CatalogueError) as err:
+        install_catalogue_mappings(pool, {"acme-eval": "acme2"}, {}, locked=True)
+    assert "catalogue mappings are locked" in str(err.value)
+    assert "acme-eval" in str(err.value)
+
+
+def test_locked_mappings_refuse_disambiguate_by_commit(tmp_path):
+    """A locked space refuses --disambiguate-by-commit: the build may not
+    choose a catalogue itself, not even through its recipe's commit."""
+    acme1, acme2 = _two_aliases(tmp_path)
+    pool = _pool(tmp_path, _entry("acme1", acme1), _entry("acme2", acme2))
+
+    with pytest.raises(CatalogueError) as err:
+        install_catalogue_mappings(pool, {}, {}, by_commit=True, locked=True)
+    assert "catalogue mappings are locked" in str(err.value)
+    assert "--disambiguate-by-commit" in str(err.value)
+
+
+def test_locked_mappings_accept_a_run_mapping_naming_the_default_entry(tmp_path):
+    """A run mapping that names the same entry the space's default does — here
+    by its source uri rather than its key — repeats the default, not an
+    override of it."""
+    acme1, acme2 = _two_aliases(tmp_path)
+    pool = _pool(tmp_path, _entry("acme1", acme1), _entry("acme2", acme2))
+
+    target = canonical_source(f"file://{acme1}")
+    mapped = install_catalogue_mappings(
+        pool, {"acme-eval": target}, {"acme-eval": "acme1"}, locked=True
+    )
+    hit = mapped.lookup("s", namespace="acme-eval")
+    assert hit is not None and hit.catalogue.entry.key == "acme1"
+
+
+def _released_settings(
+    tmp_path: Path, *released, **extra
+) -> GBServerDeploymentSettings:
+    """Settings trusting every ``released`` catalogue's signer and records."""
+    values = dict(
+        catalogues_enabled=True,
+        catalogue_store_dir=str(tmp_path / "store"),
+        catalogue_allowed_hosts=["localhost"],
+        catalogue_trusted_signers=[
+            CatalogueSignerConfig(name="ci", public_key_file=str(r.public_key))
+            for r in released
+        ],
+        catalogue_record_sources=[r.record_sources() for r in released],
+    )
+    values.update(extra)
+    return GBServerDeploymentSettings(**values)
+
+
+def test_a_locked_space_refuses_a_build_mapping(tmp_path, monkeypatch):
+    """A space.yaml with catalogue_mappings_locked: true refuses the build's
+    own --catalogue flag, through install_build_mappings."""
+    monkeypatch.setenv("GB_HOME", str(tmp_path / "gbhome"))
+    one = release_catalogue(tmp_path, key_stem="one")
+    two = release_catalogue(tmp_path, key_stem="two")
+    space = tmp_path / "space"
+    space.mkdir()
+    (space / "space.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "locked-space",
+                "secret_manager": {"type": "local", "config": {}},
+                "catalogues": [one.entry("acme1"), two.entry("acme2")],
+                "catalogue_mappings": {"acme-eval": "acme1"},
+                "catalogue_mappings_locked": True,
+            }
+        )
+    )
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    (build_dir / CATALOGUE_MAPPINGS_FILE).write_text(
+        dump_catalogue_mappings({"acme-eval": "acme2"}, False), encoding="utf-8"
+    )
+
+    with override_catalogue_settings(
+        _released_settings(tmp_path, one, two, development_server=True)
+    ):
+        Space(f"file://{space}")
+        try:
+            assert SpaceURI.current_catalogues().mappings_locked
+            with pytest.raises(CatalogueError) as err:
+                install_build_mappings(build_dir)
+            assert "catalogue mappings are locked" in str(err.value)
+            assert "acme-eval" in str(err.value)
+        finally:
+            SpaceURI.set_catalogues(None)
 
 
 # --- mapping origin --------------------------------------------------------
@@ -309,3 +471,51 @@ def test_a_client_supplied_resolved_mappings_file_is_overwritten(tmp_path):
     assert yaml.safe_load((build_dir / RESOLVED_MAPPINGS_FILE).read_text()) == {
         "acme-eval": {"target": "acme2", "origin": "run-flag"}
     }
+
+
+def test_drop_client_resolved_mappings_removes_the_file(tmp_path):
+    """The helper removes a client-supplied record, and tolerates a build
+    directory without one."""
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    (build_dir / RESOLVED_MAPPINGS_FILE).write_text(
+        "acme-eval: {target: evil, origin: run-flag}\n"
+    )
+    assert drop_client_resolved_mappings(build_dir)
+    assert not (build_dir / RESOLVED_MAPPINGS_FILE).exists()
+
+    # Nothing to drop, not even in a directory that does not exist.
+    assert not drop_client_resolved_mappings(build_dir)
+    assert not drop_client_resolved_mappings(tmp_path / "missing")
+
+
+def test_extracting_a_build_archive_drops_a_client_record(tmp_path):
+    """Extracting a build archive drops a client-supplied resolved-mappings
+    record even when no mapping is used: only the server's own record,
+    written after the build's steps resolved, is ever kept."""
+    from types import SimpleNamespace
+
+    from gbserver.buildrunner.buildrunner import BuildRunner
+    from gbserver.storage.stored_build import StoredBuild
+
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    (build_dir / "build.yaml").write_text("name: b\n")
+    (build_dir / RESOLVED_MAPPINGS_FILE).write_text(
+        "acme-eval: {target: evil, origin: run-flag}\n"
+    )
+    stored = StoredBuild.create(
+        name="b",
+        space_name="s",
+        source_uri="",
+        username="u",
+        build_yaml_path=build_dir / "build.yaml",
+    )
+
+    extracted = tmp_path / "extracted"
+    extracted.mkdir()
+    assert BuildRunner._BuildRunner__extract_build_archive(
+        SimpleNamespace(), stored, extracted
+    )
+    assert (extracted / "build.yaml").is_file()
+    assert not (extracted / RESOLVED_MAPPINGS_FILE).exists()
