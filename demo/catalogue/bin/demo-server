@@ -11,14 +11,33 @@
 # host (kept under .state/git by the scenarios): the demo git host speaks plain
 # HTTP, and the server fetches git over https, ssh or file.
 #
-# Everything it writes is under .state/server (git-ignored).
+# DEMO_SERVER_PROFILE selects a server under .state: "development" (the
+# default) accepts file:// catalogues, branch pins and --with-step overrides;
+# "production" sets development_server: false and refuses them. Each profile
+# has its own port, home, data, store and space.
+#
+# Everything it writes is under .state (git-ignored).
 set -euo pipefail
 
 # shellcheck source=lib.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 
-SERVER_PORT=${DEMO_SERVER_PORT:-8091}
-SERVER_DIR="$STATE_DIR/server"
+SERVER_PROFILE=${DEMO_SERVER_PROFILE:-development}
+case "$SERVER_PROFILE" in
+  development)
+    SERVER_PORT=${DEMO_SERVER_PORT:-8091}
+    SERVER_DIR="$STATE_DIR/server"
+    DEVELOPMENT_SERVER=true
+    ;;
+  production)
+    SERVER_PORT=${DEMO_SERVER_PORT_PRODUCTION:-8092}
+    SERVER_DIR="$STATE_DIR/server-production"
+    DEVELOPMENT_SERVER=false
+    ;;
+  *)
+    die "unknown DEMO_SERVER_PROFILE: $SERVER_PROFILE (development or production)"
+    ;;
+esac
 SERVER_URL="http://127.0.0.1:$SERVER_PORT"
 PID_FILE="$SERVER_DIR/gbserver.pid"
 LOG_FILE="$SERVER_DIR/gbserver.log"
@@ -39,6 +58,7 @@ catalogues_enabled: true
 catalogue_store_dir: $SERVER_DIR/store
 catalogue_allowed_hosts: [localhost]
 catalogue_policy: fail
+development_server: $DEVELOPMENT_SERVER
 catalogue_trusted_signers:
   - name: acme-ci
     public_key_file: $STATE_DIR/keys/acme-ci.pub
@@ -103,7 +123,7 @@ start() {
   write_deployment
   ensure_space
   mkdir -p "$SERVER_DIR/home" "$SERVER_DIR/data"
-  log "starting demo gbserver at $SERVER_URL (log: .state/server/gbserver.log)"
+  log "starting demo gbserver ($SERVER_PROFILE) at $SERVER_URL (log: $LOG_FILE)"
   (
     cd "$REPO_ROOT"
     GB_HOME_DIR="$SERVER_DIR/home" \
@@ -119,7 +139,7 @@ start() {
   until is_up; do
     if ! kill -0 "$(<"$PID_FILE")" 2>/dev/null; then
       tail -20 "$LOG_FILE" >&2
-      die "demo gbserver exited; see .state/server/gbserver.log"
+      die "demo gbserver exited; see $LOG_FILE"
     fi
     (( SECONDS - start < 120 )) || die "demo gbserver did not come up in 120s"
     sleep 2
