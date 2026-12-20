@@ -1,0 +1,313 @@
+# Step releases and channels
+
+A channel is the unit of step distribution in Granite.build. It is a signed
+index, maintained by channel maintainers outside any deployed system, that
+lists the git repositories a channel distributes steps from and the step
+versions it offers. The channel name is the namespace of every step in its
+repositories, and a repository belongs to one channel. A step is released on
+its own, at its own version, from a git repository that may hold many steps.
+
+This document describes what exists in the code today. The format modules are
+[`steprelease.py`](../../src/gbcommon/catalogue/steprelease.py) (step releases),
+[`channel.py`](../../src/gbcommon/catalogue/channel.py) (channel indexes),
+[`lockfile.py`](../../src/gbcommon/catalogue/lockfile.py) (lock files),
+[`channels_config.py`](../../src/gbserver/catalogue/channels_config.py)
+(acceptance and subscriptions) and
+[`channel_cache.py`](../../src/gbserver/catalogue/channel_cache.py) (the
+server's cache and admission state). Working demo indexes sit in
+[`demo/catalogue/channels/`](../../demo/catalogue/channels/).
+
+## Roles
+
+Four roles share the work.
+
+- **Step authors** name their steps, write the step's `definition.yaml`, and
+  cut releases with `gb step check` and `gb step release`.
+- **Channel maintainers** maintain a channel's `channel.yaml`, sign it, and
+  publish it in a git repository that carries the channel's public keys. A
+  channel maintainer is independent of any deployed system.
+- **System admins** configure which channels a deployment accepts, pin the
+  signing keys, set the admission gate, and run `gb channel refresh`,
+  `gb channel approve`, `gb channel withdraw` and `gb channel status`.
+- **Space admins** subscribe a space to accepted channels in its `space.yaml`,
+  may narrow what the space takes from each channel, and run
+  `gb space channels update`.
+
+## Releasing a step
+
+A step's contract is its `definition.yaml` (a step directory may instead hold
+exactly one `definitions/*.yaml`). The contract carries the step's name, its
+`major` number and its full `version`. The version is
+`MAJOR.MINOR.PATCH` with no pre-release or build parts and no leading zeros in
+a part. The version's MAJOR must equal the `major` field. A step release
+requires a version in the definition; the catalogue code reads the version
+when present.
+
+A release is one commit plus the step's content hash, signed as canonical
+JSON. The release is identified in the repository by an annotated git tag,
+`<step>/v<version>`, for example `eval/unitxt/v2.3.0`. Many steps may be
+released from one repository, each with its own tags.
+
+The version a release may carry is checked against the previous release of
+the same step. The release tooling diffs the two contracts and classifies the
+change:
+
+- a breaking contract change requires a **major** bump;
+- a compatible addition requires a **minor** bump;
+- anything else, including no change or a behaviour change with an unchanged
+  contract, is a **patch** bump;
+- a change of the step's `major` number is itself a major bump.
+
+The new version must be higher than the previous release, and its bump must
+not be lower than the contract requires. A higher bump than required is
+allowed.
+
+### `gb step check`
+
+```shell
+gb step check REPO_ROOT STEP_DIR
+```
+
+Checks that the step at `STEP_DIR` is ready to release. It loads the step's
+definition, requires its version, finds the highest previous release tag of
+the step in the local git repository, checks the version bump the contract
+change requires, and checks that the release tag does not exist yet. This
+command runs without a gbserver.
+
+### `gb step release`
+
+```shell
+gb step release REPO_ROOT STEP_DIR --key KEY --out OUT [--source SOURCE]
+```
+
+Runs the same checks as `gb step check`, then builds and signs the step
+release record at the HEAD commit. It writes the record to
+`<out>/<step>/<version>.json` with its signature next to it as `.sig`, and
+creates the local annotated tag `<step>/v<version>`. Nothing is pushed.
+
+Options:
+
+- `--key` (required): the PEM private key, ECDSA P-256 in PKCS#8 form, used to
+  sign the record.
+- `--out` (required): the directory to write the record and signature into.
+- `--source`: the git URI of the repository the release is cut from. It
+  defaults to the `origin` remote and is stored in canonical form in the
+  signed record.
+
+The command refuses a working tree that is dirty for the step directory or any
+of the step's declared shared files, because the record names the HEAD commit
+but hashes the tree as it stands.
+
+The signed record holds the step name, version, source URI, commit, step
+directory, content hash (`sha256` over the step tree, shared files included)
+and the image references by digest the step runs.
+
+## Channel index
+
+A channel's index is a `channel.yaml` at the channel repository's root:
+
+```yaml
+channel: acme
+repositories:
+  - uri: https://github.com/acme/eval-steps.git
+    signer: <public key fingerprint that signs this repo's step releases>
+    records: <URI of the step release records location>   # optional
+    steps:
+      eval/score:
+        versions: ["2.3.0", "2.4.1"]     # exact list, or
+      eval/judge:
+        range: ">=1.2,<2"                # a range; one of the two
+        withdrawn: ["1.3.0"]             # optional
+```
+
+Fields:
+
+- `channel`: the channel name, the namespace of every step the channel
+  distributes. It matches `[a-z0-9][a-z0-9-]*`.
+- `repositories`: the repositories the channel distributes from. Each entry
+  holds:
+  - `uri`: the repository URI.
+  - `signer`: the fingerprint (64 lowercase hex characters) of the public key
+    that signs this repository's step release records.
+  - `records`: an optional URI where the step release records live, one of the
+    `https`, `http`, `ssh`, `git` or `file` schemes. When it is absent, the
+    records are read from the repository itself. The server reads each
+    version's record as `<step>/<version>.json` with its `.sig` next to it.
+  - `steps`: the steps distributed from this repository. Each step entry holds
+    either `versions`, an exact list of `MAJOR.MINOR.PATCH` versions, or
+    `range`, and exactly one of the two. A range is comma-separated clauses,
+    each one of `>=`, `>`, `<=`, `<`, `==` followed by a version of one to
+    three numeric parts. A partial version is padded with zeros, so `<2` is
+    `<2.0.0`.
+  - `withdrawn`: an optional list of versions that are listed or in range but
+    not distributed. A withdrawn version is never distributed.
+
+The index refuses a duplicate repository URI within the channel, and refuses a
+step distributed from two repositories of the same channel.
+
+The channel repository carries its public keys as `keys/<fingerprint>.pem`:
+the keys allowed to sign the `channel.yaml` itself, and every repository's
+step release signer named by the index.
+
+### Signing
+
+The signature covers the canonical JSON form of the parsed index, so a
+reformatted `channel.yaml` that parses to the same index still verifies. The
+signature is written to `channel.yaml.sig` next to the index.
+
+- `gb channel check DIRECTORY` parses and validates the `channel.yaml` at
+  `DIRECTORY`.
+- `gb channel sign DIRECTORY --key KEY` signs it, writing `channel.yaml.sig`
+  next to it. `--key` is the PEM private key, ECDSA P-256 in PKCS#8 form.
+- `gb channel verify DIRECTORY --trust TRUST_FILE` verifies the signature
+  against the PEM public key in `TRUST_FILE`.
+
+These three commands run without a gbserver; they are what a channel
+maintainer runs. The demo indexes under
+[`demo/catalogue/channels/`](../../demo/catalogue/channels/) follow this
+format, and [`demo/catalogue/bin/step-release-job`](../../demo/catalogue/bin/step-release-job)
+checks and signs a copy of them with the demo keys.
+
+## Accepting channels
+
+A deployment lists the channels it accepts in the `accepted_channels:` server
+setting (part of the deployment settings, see
+[`deployment.py`](../../src/gbserver/types/deployment.py)):
+
+```yaml
+accepted_channels:
+  - name: acme                      # channel namespace
+    uri: https://github.com/acme/channel.git
+    keys: [<public key fingerprint>, ...]
+    gate:
+      auto_admit: ">=2,<3"          # versions in range admitted on refresh
+      manual_approval: false        # versions outside the range wait
+      checks: [trivy, licence]      # required checks (stub registry)
+      hold_majors: true             # a new major is never auto-admitted
+```
+
+Each entry holds a `name`, a `uri`, a `keys` list of at least one public key
+fingerprint allowed to sign the channel's `channel.yaml`, and a `gate`.
+Channel names and URIs are unique across the setting. The reserved name `gb`
+may only be configured for the project channel.
+
+### The gate
+
+The gate decides how a new step version of the channel is admitted on
+refresh. Its four rules:
+
+1. **`auto_admit`** is a version range. A version inside the range is admitted
+   automatically, subject to the other rules. Without a range, every new
+   version waits for an approval or is rejected.
+2. **`hold_majors`** (default true) holds back a version whose major is
+   greater than every major already admitted. With nothing admitted yet, the
+   baseline is the major of the range's lower bound, so a channel cannot be
+   initialised at an arbitrary high major.
+3. **`checks`** names required checks. A version the range admits but whose
+   gate names checks is pending until the checks pass. The checks are a stub
+   registry for now.
+4. **`manual_approval`** (default false) decides what happens to a version the
+   range does not admit, or that `hold_majors` holds back: with it set the
+   version waits for an approval, without it the version is rejected.
+
+The rules combine: a version is admitted only when the range admits it, no
+rule holds it back, and no check is pending.
+
+### Refresh
+
+`gb channel refresh NAME` (admin) refreshes the server's cache of the channel.
+The refresh fetches the channel repository's tip, verifies its `channel.yaml`
+against the accepted key fingerprints, checks that the index names the
+channel, and checks the index against every other accepted channel's cached
+index. A repository URI or channel name claimed by two accepted channels is
+refused. Only then is the index recorded and every new step version run
+through the gate.
+
+Each new version is verified against its step release record first: the
+record is fetched from the repository's records location, verified with the
+repository's signer key, and checked against the step repository's tree at the
+commit the record names. A version whose record cannot be fetched or verified
+is left out and retried on the next refresh. A version already in the
+admission state keeps its state, so a pending version stays pending until
+approved.
+
+Any failure before the index is recorded keeps the previous cached index,
+admission state and commit. The verified step trees land in the shared
+catalogue store, where step resolution finds them.
+
+### Approve, withdraw, status
+
+A version ends in one of four states: `admitted`, `pending`, `rejected` or
+`withdrawn`.
+
+- `gb channel approve NAME STEP VERSION` (admin) approves a pending or
+  rejected version, moving it to `admitted`.
+- `gb channel withdraw NAME STEP VERSION --reason REASON` (admin) withdraws a
+  version, recording the reason. A withdrawn version never comes back:
+  approval of a withdrawn version is refused.
+- `gb channel status NAME` (admin) prints the channel's cached index commit
+  and every step version with its state.
+
+These commands call the server's admin REST API and need a super-admin token.
+## Spaces
+
+A space subscribes to accepted channels with a `channels:` list in its
+`space.yaml`:
+
+```yaml
+channels:                           # a space.yaml
+  - name: acme
+    priority: 10
+    schedule: "@daily"
+    narrow:
+      steps: [train, evaluate]
+      caps:
+        train: "<3"
+```
+
+Each subscription names an accepted channel and may hold:
+
+- `priority`: an integer, unique among the space's subscriptions.
+- `schedule`: when the channel is refreshed for the space. Without a cron
+  library only the `@hourly`, `@daily` and `@weekly` names are understood;
+  any other schedule is refused. A subscription without a schedule is always
+  due.
+- `narrow`: what the space takes from the channel. `steps` lists the step
+  names subscribed to; `caps` maps a step to a version range cap, and a
+  resolution above the cap is refused, whatever the gate admitted. Without
+  `narrow` the subscription takes the whole channel.
+
+### Updating
+
+```shell
+gb space channels update SPACE_NAME [NAME]
+```
+
+Moves the space's subscriptions to freshly cached indexes. Each subscribed
+channel is refreshed on the server first; a space only moves to an index the
+refresh verified. With `NAME`, only that channel is updated; without it,
+every subscription whose schedule is due. The command needs an admin of the
+space or a super-admin. The space records the accepted index commit and the
+time of the update for each channel.
+## Lock files
+
+A recipe refers to steps by reference, `<namespace>:<step>@<major>`, where the
+namespace is a channel name. Resolution picks a concrete release for each
+reference. A lock file records that choice so a later run can reuse it
+instead of resolving again. It is a `<recipe-name>.lock.yaml` written next to
+the recipe:
+
+```yaml
+version: 1
+steps:
+  acme:eval/score@2: {version: 2.4.1, commit: <sha>, content_hash: <hash>, repository: <uri>}
+```
+
+The `version` key is the lock file format version, currently `1`. Each entry
+under `steps` pins the release's `version` (its major equals the major number
+of the reference it is locked for), the git `commit`, the `content_hash` of
+the step tree, and the `repository` the release was resolved from. Entries
+with the same content always serialise to the same bytes.
+
+Resolution itself, which picks the releases and writes the lock, is in
+progress.
