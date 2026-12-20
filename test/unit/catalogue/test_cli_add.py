@@ -172,7 +172,7 @@ def test_add_refuses_duplicate(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("key_args", [["gb"], ["--as", "gb"]])
 def test_add_refuses_the_reserved_gb_key(tmp_path: Path, key_args: list[str]) -> None:
-    """The key 'gb' is reserved for the default catalogue, by NAME or --as."""
+    """The key 'gb' is reserved for the Granite.build project, by NAME or --as."""
     released = release_catalogue(tmp_path, version="1.0.0")
     records = _records_repo(tmp_path, [released])
     space = _space(tmp_path)
@@ -184,6 +184,7 @@ def test_add_refuses_the_reserved_gb_key(tmp_path: Path, key_args: list[str]) ->
 
     assert result.exit_code == 1
     assert "reserved" in result.stderr
+    assert "Granite.build project" in result.stderr
     assert space.read_bytes() == before
 
 

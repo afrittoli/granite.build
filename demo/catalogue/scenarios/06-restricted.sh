@@ -4,11 +4,12 @@
 # Scenario 6: restricted production server with approvals and mirrors.
 #
 # A production server (development_server: false, catalogue_policy: fail,
-# catalogue_require_approval: true) only allows catalogues from localhost,
-# requires approvals signed by org-security, and fetches catalogues through
-# internal mirrors (git, PyPI, OCI).  The server's catalogue_mirrors point
-# the public repos to the internal git mirror; record and approval sources
-# are the internal security/approvals repo.
+# catalogue_require_approval: true, catalogue_space_steps: refuse) only allows
+# catalogues from localhost, requires approvals signed by org-security,
+# refuses the space-steps path, and fetches catalogues through internal
+# mirrors (git, PyPI, OCI).  The server's catalogue_mirrors point the public
+# repos to the internal git mirror; record and approval sources are the
+# internal security/approvals repo.
 #
 # This scenario:
 #   a. Pins a released catalogue and shows it is refused for missing approval.

@@ -14,11 +14,14 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from gbcommon.uri.env import is_relative_env_uri
+from gbcommon.uri.space import GBSPACE_SCHEME, SPACE_SCHEME, STEPS_PREFIX, SpaceURI
 from gbcommon.uri.uri import URI
+from gbserver.catalogue.settings import catalogue_settings
 from gbserver.types.artifact import ArtifactType
 from gbserver.types.config import Config
 from gbserver.types.constants import (
     BUILD_YAML_BASE_KEYS,
+    CODE_GBSERVER_BUILTINS_DIR,
     CODE_GBSERVER_BUILTINS_STEPS_GBSTEP_URI,
     CURRENT_BUILD_YAML_VERSION,
     FILE_SCHEME,
@@ -42,7 +45,12 @@ def reject_host_file_uri(uri: Optional[str], field: str) -> None:
     ``ref`` could otherwise name e.g. ``file:///home/gbserver/.kube`` and have it
     synced into the step. These are resolved with a ``file`` default scheme, so
     a bare path counts too. ``space://`` refs are allowed (they resolve through
-    the space's admin-controlled base_uris, contained by SpaceURI).
+    the space's admin-controlled base_uris, contained by SpaceURI) -- except
+    that, under ``catalogue_space_steps: refuse``, an unqualified
+    ``space://steps/...`` ref is refused here too (see
+    :func:`space_steps_refusal`): a validator or monitor resolved from the
+    space's own steps is unverified space content, exactly the path the
+    setting turns off for steps.
 
     Args:
         uri: The URI as written in step.yaml.
@@ -50,12 +58,78 @@ def reject_host_file_uri(uri: Optional[str], field: str) -> None:
 
     Raises:
         ValueError: If the server is not STANDALONE and the URI is, or may render
-            to, a ``file:`` URI.
+            to, a ``file:`` URI, or (in any mode) the URI is an unqualified
+            ``space://steps/...`` reference under ``refuse``.
     """
     if not is_standalone_server() and may_be_file_uri(uri, FILE_SCHEME):
         raise ValueError(
             f"{field} '{uri}': file: URIs are only allowed on a standalone server"
         )
+    refusal = space_steps_refusal(uri)
+    if refusal is not None:
+        raise ValueError(f"{field} '{uri}': {refusal}")
+
+
+def space_steps_refusal(
+    uri: Optional[str], resolved: Optional[URI] = None
+) -> Optional[str]:
+    """The refusal for an unqualified space step under ``refuse``, or None.
+
+    ``catalogue_space_steps: refuse`` turns the space-steps path off: an
+    unqualified ``space://steps/<step>`` is legacy resolution (the space's
+    own steps, its ``base_uris`` and the builtins, unverified), kept for
+    migration.  A builtin step, and a step a build overlay (a ``--with-step``
+    override or a recipe pin) served from a catalogue, are still allowed;
+    every other unqualified reference is refused.  The check runs where the
+    server resolves the step, so a client cannot skip it.
+
+    The reference is rendered first, with the same ``fill_template`` the
+    resolver applies (then normalized through ``urlparse``, as the resolver
+    does too), so the check sees the string the resolver resolves: a
+    template cannot hide the ``steps/`` prefix
+    (``space://{{ 'steps' }}/x``), dissolve into a comment
+    (``space://steps/x{# : #}`) or supply the scheme after the check
+    (``{{ 'space' }}://steps/x``).  The rendered string is also the key the
+    resolver's catalogue-lineage records use, so the overlay exemption sees
+    the same reference the resolver did.
+
+    Args:
+        uri: The reference as written (a build.yaml ``step_uri``, a step.yaml
+            ``validator_uri`` or a monitor ``ref``).
+        resolved: The URI the reference resolved to, when the caller has it;
+            a step that resolved under the builtins is always allowed.
+
+    Returns:
+        The error message, or ``None`` when the reference is allowed.
+    """
+    if catalogue_settings().catalogue_space_steps != "refuse":
+        return None
+    if not uri:
+        return None
+    rendered = fill_template(uri, URI.get_space_config(), True)
+    rendered = urlparse(rendered, FILE_SCHEME).geturl()
+    after = ""
+    for scheme in (SPACE_SCHEME, GBSPACE_SCHEME):
+        prefix = f"{scheme}://{STEPS_PREFIX}"
+        if rendered.startswith(prefix):
+            after = rendered[len(prefix) :]
+            break
+    if not after or ":" in after.split("/")[0]:
+        return None  # not an unqualified space step reference
+    if SpaceURI.catalogue_lineage(rendered) is not None:
+        return None  # a build overlay served it from a catalogue
+    if resolved is not None:
+        try:
+            path = Path(urlparse(str(resolved)).path).resolve()
+            path.relative_to(CODE_GBSERVER_BUILTINS_DIR.resolve())
+            return None  # a builtin step
+        except (OSError, ValueError):
+            pass
+    return (
+        f"step {after}: space steps are turned off on this server "
+        "(catalogue_space_steps: refuse); pin a catalogue that provides it "
+        "and write space://steps/<catalogue>:<step>@<major>"
+    )
 
 
 #: The tags that open Jinja syntax (expression, statement, comment).

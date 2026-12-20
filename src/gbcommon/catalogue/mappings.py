@@ -20,10 +20,9 @@ import yaml
 #: The file in the build archive that holds the build's namespace mappings.
 CATALOGUE_MAPPINGS_FILE = "gb-catalogue-mappings.yaml"
 
-#: The reserved namespace of the default catalogue (the space's own steps,
-#: ``base_uris`` and the builtins): references in it always resolve from the
-#: default catalogue, so it can never be mapped.
-DEFAULT_CATALOGUE = "gb"
+#: The catalogue name reserved for a catalogue published by the Granite.build
+#: project; no space entry, alias, mapping or release record may use it.
+RESERVED_CATALOGUE_NAME = "gb"
 
 #: Prefix of every CLI error about a ``--catalogue`` value, so the message
 #: names the flag (with its metavar) the user got wrong.
@@ -70,10 +69,10 @@ def parse_catalogue_flag(value: str) -> Tuple[str, str]:
         raise CatalogueMappingError(
             f"invalid catalogue namespace {namespace!r}: [a-z0-9][a-z0-9-]*"
         )
-    if namespace == DEFAULT_CATALOGUE:
+    if namespace == RESERVED_CATALOGUE_NAME:
         raise CatalogueMappingError(
-            f"the namespace {DEFAULT_CATALOGUE!r} is the default catalogue "
-            "and cannot be mapped"
+            f"the namespace {RESERVED_CATALOGUE_NAME!r} is reserved for the "
+            "Granite.build project and cannot be mapped"
         )
     if not is_valid_target(target):
         raise CatalogueMappingError(
@@ -161,10 +160,10 @@ def load_catalogue_mappings(text: str) -> Tuple[Dict[str, str], bool]:
             raise CatalogueMappingError(
                 f"invalid catalogue namespace {namespace!r}: [a-z0-9][a-z0-9-]*"
             )
-        if namespace == DEFAULT_CATALOGUE:
+        if namespace == RESERVED_CATALOGUE_NAME:
             raise CatalogueMappingError(
-                f"the namespace {DEFAULT_CATALOGUE!r} is the default catalogue "
-                "and cannot be mapped"
+                f"the namespace {RESERVED_CATALOGUE_NAME!r} is reserved for "
+                "the Granite.build project and cannot be mapped"
             )
         if not is_valid_target(target):
             raise CatalogueMappingError(

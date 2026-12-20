@@ -601,12 +601,12 @@ steps:
 | `config` | Configuration merged over the step's defaults (see below and [II.5](#ii5-overrides)). |
 | `retry_enabled`, `retry_transparently` | Step-level retry behavior. |
 
-A `space://steps/<step>` reference is unqualified and resolves from the default catalogue (`gb`):
-the space's own `steps/`, its `base_uris`, and the builtins. A step from a pinned catalogue is named
-`space://steps/<catalogue>:<step>@<major>`, with the catalogue's record name, for example
-`space://steps/acme-eval:eval/toy-accuracy@1`. See
-[Step namespaces](../configuration/deployment.md#step-namespaces) for aliases, mappings and the
-archive files a build carries.
+A `space://steps/<step>` reference is unqualified and resolves the space's own steps (legacy
+resolution, unverified): the space's own `steps/`, its `base_uris`, and the builtins. A step from a
+pinned catalogue is named `space://steps/<catalogue>:<step>@<major>`, with the catalogue's record
+name, for example `space://steps/acme-eval:eval/toy-accuracy@1`. See
+[Step namespaces](../configuration/deployment.md#step-namespaces) for aliases, mappings, turning
+space steps off, and the archive files a build carries.
 
 **Using the target's inputs:** A step accesses the target's inputs in one of two ways, depending
 on the step implementation. It can take them through its `config`, with the bound paths or values

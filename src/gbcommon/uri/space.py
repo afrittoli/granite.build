@@ -12,6 +12,7 @@ from urllib.parse import ParseResult, unquote, urlparse
 
 import yaml
 
+from gbcommon.catalogue.mappings import RESERVED_CATALOGUE_NAME
 from gbcommon.catalogue.steptemplate import (
     STEP_TEMPLATE_FILE_NAME,
     StepTemplateError,
@@ -129,34 +130,22 @@ class SpaceURI(URI):
         pinned: Optional[str] = None
         unqualified_steps = False
         if uri_suffix.startswith(STEPS_PREFIX):
-            # ``steps/gb:<step>`` names the reserved default catalogue: it must
-            # resolve exactly as the unqualified ``steps/<step>`` does from the
-            # space's own steps/, base_uris and builtins, and never search the
-            # space's pinned catalogues.  Strip the qualifier here so the
-            # base-order search and the fallback below see the plain step.
-            gb_qualified = STEPS_PREFIX + "gb:"
-            default_only = False
-            if uri_suffix.startswith(gb_qualified):
-                step_suffix = uri_suffix[len(gb_qualified) :]
-                if step_suffix and not step_suffix.startswith("/"):
-                    uri_suffix = STEPS_PREFIX + step_suffix
-                    default_only = True
             # A ``steps/<catalogue>:<step>`` reference searches only the named
             # catalogue.  An unqualified ``steps/<step>`` resolves from the
-            # default catalogue only (the space's own steps/, base_uris and
-            # builtins): the pinned catalogues are consulted for a build's
-            # overrides and recipe, never for the space's pins.
-            if not default_only:
-                after = SpaceURI._steps_suffix(uri_suffix)
-                first_segment = after.split("/")[0] if after else ""
-                unqualified_steps = ":" not in first_segment
-                catalogue_step = (
-                    SpaceURI._resolve_qualified_or_unqualified_catalogue_step(
-                        uri_suffix, uristr
-                    )
+            # space's own steps only (legacy resolution: the space's own
+            # steps/, base_uris and builtins): the pinned catalogues are
+            # consulted for a build's overrides and recipe, never for the
+            # space's pins.
+            after = SpaceURI._steps_suffix(uri_suffix)
+            first_segment = after.split("/")[0] if after else ""
+            unqualified_steps = ":" not in first_segment
+            catalogue_step = (
+                SpaceURI._resolve_qualified_or_unqualified_catalogue_step(
+                    uri_suffix, uristr
                 )
-                if catalogue_step is not None:
-                    return catalogue_step  # type: ignore[return-value]
+            )
+            if catalogue_step is not None:
+                return catalogue_step  # type: ignore[return-value]
             try:
                 chosen = SpaceURI._resolve_step_by_base_order(uri_suffix)
             except _PinnedStepExcluded as excluded:
@@ -202,12 +191,11 @@ class SpaceURI(URI):
         """Resolve the catalogue part of a ``steps/`` URI, if any.
 
         A qualified ``steps/<catalogue>:<step>[@<major>][/<rest>]`` searches
-        only the catalogue whose record names the namespace (or the default
-        catalogue ``gb``).  An unqualified ``steps/<step>[@<major>][/<rest>]``
-        never searches the space's pinned catalogues: only a build's
-        ``--with-step`` override or recipe pin applies, and the caller then
-        resolves the default catalogue (the space's own ``steps/``,
-        ``base_uris`` and builtins).
+        only the catalogue whose record names the namespace.  An unqualified
+        ``steps/<step>[@<major>][/<rest>]`` never searches the space's pinned
+        catalogues: only a build's ``--with-step`` override or recipe pin
+        applies, and the caller then resolves the space's own steps (legacy
+        resolution: the space's own ``steps/``, ``base_uris`` and builtins).
 
         Args:
             uri_suffix: The scheme-stripped ``steps/...`` suffix.
@@ -215,8 +203,8 @@ class SpaceURI(URI):
 
         Returns:
             The step's URI, or ``None`` when no qualified catalogue or build
-            overlay serves it (the caller falls back to the default
-            catalogue; a qualified URI that names a catalogue never falls
+            overlay serves it (the caller falls back to the space's own
+            steps; a qualified URI that names a catalogue never falls
             back, it raises).
 
         Raises:
@@ -250,7 +238,7 @@ class SpaceURI(URI):
                 namespace, after, uristr, pool
             )
         # Unqualified syntax: only the build's overlays, never the space's
-        # pinned catalogues; the caller resolves the default catalogue.
+        # pinned catalogues; the caller resolves the space's own steps.
         return SpaceURI._resolve_unqualified_catalogue_step(after, uristr, pool)
 
     @staticmethod
@@ -260,10 +248,10 @@ class SpaceURI(URI):
         """Resolve a qualified ``steps/<catalogue>:<step>[@<major>][/<rest>]``.
 
         The namespace is already extracted and validated. This searches only
-        the catalogue whose record names the namespace (or the default
-        catalogue ``gb``).  A qualified URI never falls back to ``base_uris``.
-        The step name is the longest prefix of ``after`` the catalogue has;
-        the remainder is a sub-asset path inside the step.
+        the catalogue whose record names the namespace.  A qualified URI never
+        falls back to ``base_uris``.  The step name is the longest prefix of
+        ``after`` the catalogue has; the remainder is a sub-asset path inside
+        the step.
 
         Args:
             namespace: The catalogue namespace (e.g. ``acme-eval``).
@@ -272,20 +260,26 @@ class SpaceURI(URI):
             pool: The CataloguePool to search.
 
         Returns:
-            The step's URI, or ``None`` for the reserved ``gb`` namespace
-            (the caller resolves it from the default catalogue).
+            The step's URI.
 
         Raises:
-            ValueError: If the namespace has no matching catalogue or has
-                aliases requiring a mapping, the step has no implementation
-                for the active env, or two equally specific implementations
-                admit it.  A ``CatalogueError`` from ``pool.lookup``
-                propagates as-is (it is already a ``ValueError``).
+            ValueError: If the namespace is the reserved ``gb`` name, has no
+                matching catalogue or has aliases requiring a mapping, the
+                step has no implementation for the active env, or two equally
+                specific implementations admit it.  A ``CatalogueError`` from
+                ``pool.lookup`` propagates as-is (it is already a
+                ``ValueError``).
         """
-        # Default catalogue "gb" resolves only in the space's own steps/,
-        # base_uris, and builtins - never in the pinned catalogues.
-        if namespace == "gb":
-            return None
+        # The reserved name "gb" is refused like any namespace no pinned
+        # catalogue has, with a hint at the unqualified form that uses the
+        # space's own steps.
+        if namespace == RESERVED_CATALOGUE_NAME:
+            raise ValueError(
+                f"Unresolvable space uri : the namespace "
+                f"{RESERVED_CATALOGUE_NAME!r} is reserved for a catalogue "
+                "published by the Granite.build project; an unqualified "
+                "space://steps/<step> resolves the space's own steps"
+            )
 
         first_name: Optional[str] = None
         first_major: Optional[int] = None
@@ -410,7 +404,8 @@ class SpaceURI(URI):
         A ``--with-step`` override or a recipe pin is a per-build directive,
         so it still applies to an unqualified ``space://steps/<name>``; the
         space's pinned catalogues never do.  When neither names the step,
-        ``None`` lets the caller resolve the default catalogue.
+        ``None`` lets the caller resolve the space's own steps (legacy
+        resolution).
 
         Args:
             after: The URI suffix with the leading ``steps/`` stripped.
@@ -436,12 +431,13 @@ class SpaceURI(URI):
     def _unqualified_catalogue_hint(uri_suffix: str, uristr: str) -> Optional[str]:
         """The qualified form to suggest when an unqualified step misses.
 
-        An unqualified ``space://steps/<name>`` resolves from the default
-        catalogue only.  When the default catalogue has no such step and
-        exactly one of the space's pinned catalogues does, the error should
-        point at the qualified ``space://steps/<catalogue>:<name>@<major>``
-        that would resolve it.  When several pinned catalogues have it the
-        choice is the user's, so no hint is given.
+        An unqualified ``space://steps/<name>`` resolves from the space's
+        own steps only (legacy resolution).  When the space's own steps have
+        no such step and exactly one of the space's pinned catalogues does,
+        the error should point at the qualified
+        ``space://steps/<catalogue>:<name>@<major>`` that would resolve it.
+        When several pinned catalogues have it the choice is the user's, so
+        no hint is given.
 
         Args:
             uri_suffix: The scheme-stripped ``steps/...`` suffix.
@@ -465,7 +461,7 @@ class SpaceURI(URI):
             if not namespace:
                 return None
             return (
-                f"step {name} is not in the default catalogue; did you mean "
+                f"step {name} is not in the space's own steps; did you mean "
                 f"{namespace}:{name}@{hit_major}?"
             )
         return None

@@ -21,7 +21,7 @@ from typing import NoReturn
 import click
 
 from gbcommon.catalogue.mappings import (
-    DEFAULT_CATALOGUE,
+    RESERVED_CATALOGUE_NAME,
     is_valid_namespace,
     is_valid_target,
 )
@@ -1378,8 +1378,12 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch, as_
             selected = _select_version(records, version)
             record, signer = _fetch_release(records, selected, trusts)
         catalogue = record.catalogue
-        if catalogue == "gb":
-            _fail("the catalogue name 'gb' is reserved for the default catalogue")
+        if catalogue == RESERVED_CATALOGUE_NAME:
+            _fail(
+                "the catalogue name "
+                f"{RESERVED_CATALOGUE_NAME!r} is reserved for the "
+                "Granite.build project"
+            )
         if as_name is not None:
             if name is not None and name != catalogue:
                 _fail(
@@ -1391,8 +1395,12 @@ def add(space_yaml, name, uri, records, version, trusts, credential, branch, as_
             # NAME is the local key too: a name other than the record's
             # catalogue aliases the catalogue under that local key.
             key = name or catalogue
-        if key == "gb":
-            _fail("the catalogue name 'gb' is reserved for the default catalogue")
+        if key == RESERVED_CATALOGUE_NAME:
+            _fail(
+                "the catalogue name "
+                f"{RESERVED_CATALOGUE_NAME!r} is reserved for the "
+                "Granite.build project"
+            )
         record_source = record.source
         if _is_source_uri(key):
             if not record_source:
@@ -1554,8 +1562,12 @@ def update(space_yaml, name, records, version, digest, trusts):
         old_entry.get("catalogue") or ("" if alias_source else old_name) or ""
     )
     record_source = record.source
-    if record.catalogue == "gb":
-        _fail("the catalogue name 'gb' is reserved for the default catalogue")
+    if record.catalogue == RESERVED_CATALOGUE_NAME:
+        _fail(
+            "the catalogue name "
+            f"{RESERVED_CATALOGUE_NAME!r} is reserved for the Granite.build "
+            "project"
+        )
     if expected and record.catalogue != expected:
         _fail(
             f"the new release names catalogue {record.catalogue}, not "
@@ -1685,8 +1697,11 @@ def _validate_mappings(mappings: dict, path: Path) -> None:
     for namespace, target in mappings.items():
         if not is_valid_namespace(namespace):
             _fail(f"{path}: invalid catalogue namespace {namespace!r}")
-        if namespace == DEFAULT_CATALOGUE:
-            _fail(f"{path}: the namespace {DEFAULT_CATALOGUE!r} is reserved")
+        if namespace == RESERVED_CATALOGUE_NAME:
+            _fail(
+                f"{path}: the namespace {RESERVED_CATALOGUE_NAME!r} is "
+                "reserved for the Granite.build project"
+            )
         if not is_valid_target(target):
             _fail(f"{path}: invalid mapping target {target!r}: a local key or a source uri")
 
@@ -1731,8 +1746,12 @@ def map(space_yaml, namespace, target):
     """
     if not is_valid_namespace(namespace):
         _fail(f"invalid catalogue namespace {namespace!r}")
-    if namespace == DEFAULT_CATALOGUE:
-        _fail(f"the namespace {DEFAULT_CATALOGUE!r} is reserved for the default catalogue")
+    if namespace == RESERVED_CATALOGUE_NAME:
+        _fail(
+            "the namespace "
+            f"{RESERVED_CATALOGUE_NAME!r} is reserved for the Granite.build "
+            "project"
+        )
     if not is_valid_target(target):
         _fail(f"invalid mapping target {target!r}: a local key or a source uri")
 

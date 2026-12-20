@@ -332,6 +332,7 @@ def test_released_git_catalogue_resolves_through_space_uri(tmp_path):
         "channel": "git",
         "digest": "",
         "pinned_by": "space",
+        "resolution": "catalogue",
         "namespace": "acme-eval",
         "local_name": "acme-eval",
         "source": released.source,
@@ -432,7 +433,7 @@ def test_qualified_catalogue_step_namespace_alias_error(tmp_path):
     assert "(unnamed)" in str(err.value)
 
 
-def test_unqualified_step_resolves_from_default_catalogue_only(tmp_path):
+def test_unqualified_step_resolves_from_the_spaces_own_steps_only(tmp_path):
     """Unqualified space://steps/<step> never searches pinned catalogues."""
     acme = _make_catalogue(
         tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}}
@@ -453,7 +454,7 @@ def test_unqualified_step_miss_hints_the_qualified_form(tmp_path):
 
     with pytest.raises(
         ValueError,
-        match=r"step s is not in the default catalogue; "
+        match=r"step s is not in the space's own steps; "
         r"did you mean acme-eval:s@1\?",
     ):
         _resolve("space://steps/s")
@@ -469,19 +470,22 @@ def test_unqualified_step_miss_with_several_catalogues_has_no_hint(tmp_path):
         _resolve("space://steps/s")
 
 
-def test_gb_namespace_qualified_resolves_none_falls_back_to_base_uris(tmp_path):
-    """space://steps/gb:<step> resolves to None (falls back to base_uris/builtins).
+def test_gb_namespace_qualified_is_refused_with_the_unqualified_hint(tmp_path):
+    """space://steps/gb:<step> is refused like any unknown namespace.
 
-    The 'gb' namespace is reserved for the default catalogue (space's own
-    steps/, base_uris, builtins) and never searches pinned catalogues.
+    The 'gb' name is reserved for a catalogue published by the Granite.build
+    project; no pinned catalogue may be named it. The error hints that the
+    unqualified space://steps/<step> resolves the space's own steps.
     """
     cat = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
     base = _base(tmp_path, "s")
     _use(base, _pool(tmp_path, cat))
 
-    # gb: prefix should not find the step in pinned catalogues
-    # It should fall back to base_uris
-    assert _marker(_resolve("space://steps/gb:s")) == "base:s"
+    with pytest.raises(ValueError) as err:
+        _resolve("space://steps/gb:s")
+    message = str(err.value)
+    assert "'gb' is reserved for a catalogue published by the Granite.build project" in message
+    assert "unqualified space://steps/<step> resolves the space's own steps" in message
 
 
 def test_invalid_catalogue_namespace_format(tmp_path):
@@ -570,13 +574,14 @@ def test_pool_lookup_namespace_alias_raises(tmp_path):
     assert "(unnamed)" in str(err.value)
 
 
-def test_pool_lookup_namespace_gb_returns_none(tmp_path):
-    """CataloguePool.lookup with namespace 'gb' returns None (default catalogue)."""
+def test_pool_lookup_namespace_gb_is_refused(tmp_path):
+    """CataloguePool.lookup with namespace 'gb' is refused (reserved name)."""
     acme = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
     pool = _pool(tmp_path, acme)
 
-    hit = pool.lookup("s", namespace="gb")
-    assert hit is None
+    with pytest.raises(CatalogueError) as err:
+        pool.lookup("s", namespace="gb")
+    assert "reserved for the Granite.build project" in str(err.value)
 
 
 def test_pool_lookup_namespace_with_major(tmp_path):

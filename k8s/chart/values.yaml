@@ -55,6 +55,7 @@ catalogues:
   storeDir: ""            # where fetched catalogue commits are kept; empty: <data dir>/catalogues
   allowedHosts: []        # hosts catalogues and record sources may be fetched from; empty refuses every git catalogue
   policy: fail            # fail: an unverified catalogue fails the build; warn: log and continue; off: verify nothing
+  spaceSteps: allow       # allow: an unqualified space://steps/<step> resolves the space's own steps (legacy); refuse: only builtins and qualified catalogue references
   requireApproval: false  # serve a released catalogue only with a verified approval (needs approvers and a policy other than off)
   trustedSigners: []      # YAML only: {name, public_key_file, catalogues} - signers whose release signatures are trusted
   recordSources: []       # YAML only: {uri, sources, approval_sources} - where each catalogue's release records are published

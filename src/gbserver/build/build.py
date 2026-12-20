@@ -34,6 +34,7 @@ from gbserver.types.buildconfig import (
     BuildFailure,
     has_jinja_syntax,
     may_be_file_uri,
+    space_steps_refusal,
 )
 from gbserver.types.constants import FILE_SCHEME
 from gbserver.types.stepconfig import (
@@ -516,6 +517,12 @@ class Build(BuildEntity):
                         if not target_step_uri.exists():
                             err = f"{err_prefix} the step URI {step.step_uri} doesn't exist"
                             errors.add(err=err, type=GBValidationErrorType.NOT_EXIST)
+                            continue
+                        refusal = space_steps_refusal(
+                            step.step_uri or "", target_step_uri
+                        )
+                        if refusal is not None:
+                            errors.add(err=f"{err_prefix} {refusal}")
                             continue
                         # if not target_step_uri.is_accessible():
                         #     err = f"{err_prefix} the step URI {step.step_uri} is not accessible"
