@@ -491,8 +491,9 @@ def _definition_at(repo: Path, tag: str, step_dir: str) -> object:
 
     listing = [
         line
-        for line in _git(repo, "ls-tree", "-r", "--name-only", tag, "--", step_dir)
-        .splitlines()
+        for line in _git(
+            repo, "ls-tree", "-r", "--name-only", tag, "--", f":(literal){step_dir}"
+        ).splitlines()
         if line
     ]
     candidates = sorted(
@@ -627,9 +628,21 @@ def release(repo_root, step_dir, key, out, source):
 
     repo = Path(repo_root)
     definition, _previous_version, tag = _run_check(repo, step_dir)
-    dirty = _git(repo, "status", "--porcelain", "--", step_dir)
+    # The release record names HEAD but hashes the step tree and every
+    # declared shared file from the working tree, so the dirty check must
+    # cover them all: a modified shared file would be signed as content of
+    # a commit that does not hold it.  Every pathspec is literal, so a step
+    # dir git would otherwise read as pathspec magic cannot retarget the
+    # check at another path.
+    dirty_paths = [f":(literal){step_dir}"] + [
+        f":(literal){shared}" for shared in definition.shared_files
+    ]
+    dirty = _git(repo, "status", "--porcelain", "--", *dirty_paths)
     if dirty:
-        _fail(f"the working tree is dirty for {step_dir}: {dirty.splitlines()[0]}")
+        _fail(
+            f"the working tree is dirty for {step_dir} or its shared files: "
+            f"{dirty.splitlines()[0]}"
+        )
     commit = _git(repo, "rev-parse", "HEAD")
     if not source:
         if "origin" not in _git(repo, "remote").split():

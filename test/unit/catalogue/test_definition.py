@@ -124,6 +124,13 @@ class TestParseDefinition:
         with pytest.raises(DefinitionError, match="definition.yaml: version:"):
             _parse(version=version)
 
+    @pytest.mark.parametrize("version", ["01.2.3", "1.02.3", "1.2.03"])
+    def test_version_rejects_leading_zeros(self, version: str):
+        # One spelling per version: an alias such as "01.2.3" must not
+        # reach a release record as a string-distinct "1.2.3".
+        with pytest.raises(DefinitionError, match="definition.yaml: version:"):
+            _parse(version=version)
+
     def test_version_major_mismatch(self):
         with pytest.raises(DefinitionError) as excinfo:
             _parse(version="2.0.0")

@@ -114,6 +114,26 @@ def test_parse_version_rejects_bad(version: object) -> None:
         parse_version(version)
 
 
+@pytest.mark.parametrize(
+    "version", ["01.2.3", "1.02.3", "1.2.03", "00.0.1", "1.2.030"]
+)
+def test_parse_version_rejects_leading_zeros(version: str) -> None:
+    # A version has exactly one spelling: "01.2.3" must not parse as an
+    # alias of "1.2.3" that a string comparison or tag lookup could miss.
+    with pytest.raises(ReleaseError, match="MAJOR.MINOR.PATCH"):
+        parse_version(version)
+
+
+def test_record_from_json_rejects_leading_zero_version() -> None:
+    record = _record(version="01.2.3")
+    with pytest.raises(ReleaseError, match="version:"):
+        StepReleaseRecord.from_json(record.to_canonical_json())
+
+
+def test_parse_tag_rejects_leading_zero_version() -> None:
+    assert parse_tag("eval/unitxt/v01.2.3") is None
+
+
 def test_bump_of() -> None:
     assert bump_of("1.2.3", "1.2.4") == "patch"
     assert bump_of("1.2.3", "1.3.0") == "minor"
@@ -396,6 +416,35 @@ def test_find_definition_file_rejects_several(tmp_path: Path) -> None:
     (definitions / "b.yaml").write_text(_definition(), encoding="utf-8")
     with pytest.raises(ReleaseError, match="more than one definition"):
         find_definition_file(tmp_path, "eval/unitxt")
+
+
+@pytest.mark.parametrize(
+    "step_dir",
+    [
+        "a\\..\\b",  # backslash: a separator on Windows, so this escapes
+        "a\\b",
+        ":(glob)eval",  # leading ':': git pathspec magic
+        ":foo",
+    ],
+)
+def test_find_definition_file_rejects_backslash_and_colon(step_dir: str) -> None:
+    with pytest.raises(ReleaseError, match="step dir must be"):
+        find_definition_file(Path("/repo"), step_dir)
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"dir": "a\\..\\b"}, "dir:"),
+        ({"dir": ":(glob)eval"}, "dir:"),
+    ],
+)
+def test_record_from_json_rejects_bad_step_dirs(
+    overrides: dict, match: str
+) -> None:
+    record = _record(**overrides)
+    with pytest.raises(ReleaseError, match=match):
+        StepReleaseRecord.from_json(record.to_canonical_json())
 
 
 def test_build_step_release_record(tmp_path: Path) -> None:

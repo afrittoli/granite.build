@@ -44,7 +44,10 @@ from gbcommon.catalogue.source import canonical_source
 
 STEP_RELEASE_SCHEMA = "gb-step-release/v1"
 
-_SEMVER_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+# No leading zeros: each numeric part is 0 or a number that does not start
+# with 0, so a version has exactly one spelling (no "01.2.3" alias of
+# "1.2.3" that string comparisons or tag lookups could miss).
+_SEMVER_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _CONTENT_HASH_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _IMAGE_REFERENCE_RE = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
@@ -335,7 +338,8 @@ class StepReleaseRecord:
         directory = obj["dir"]
         if not isinstance(directory, str) or not _is_step_dir(directory):
             raise ReleaseError(
-                "step release record: dir: must be a relative POSIX path without '..'"
+                "step release record: dir: must be a relative POSIX path "
+                "without '..', backslashes or a leading ':'"
             )
         content_hash = obj["content_hash"]
         if not isinstance(content_hash, str) or not _CONTENT_HASH_RE.fullmatch(
@@ -375,8 +379,16 @@ def _is_step_name(name: str) -> bool:
 
 
 def _is_step_dir(value: str) -> bool:
-    """Return whether ``value`` is a relative POSIX path without ``..``."""
+    """Return whether ``value`` is a relative POSIX path without ``..``.
+
+    Backslashes are refused outright (a ``\\`` would be a path separator on
+    Windows, so ``a\\..\\b`` could escape the repository root there), and so
+    is a leading ``:`` (git reads it as pathspec magic, which would make a
+    git pathspec name another path than the one read from the filesystem).
+    """
     if not value or value == "." or value.startswith("/"):
+        return False
+    if "\\" in value or value.startswith(":"):
         return False
     return ".." not in value.split("/")
 
@@ -400,7 +412,8 @@ def find_definition_file(repo_root: Path, step_dir: str) -> Path:
     """
     if not _is_step_dir(step_dir):
         raise ReleaseError(
-            f"step dir must be a relative POSIX path without '..': {step_dir!r}"
+            f"step dir must be a relative POSIX path without '..', backslashes "
+            f"or a leading ':': {step_dir!r}"
         )
     root = Path(repo_root)
     candidates: list[Path] = []

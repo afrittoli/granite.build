@@ -273,6 +273,95 @@ class TestStepRelease:
         assert not (tmp_path / "records/eval/unitxt/1.0.0.json").is_file()
         assert not git(repo, "tag", "--list", "eval/unitxt/v1.0.0")
 
+    def test_release_refuses_dirty_shared_file(self, tmp_path: Path) -> None:
+        # The record hashes the declared shared_files from the working tree
+        # while naming HEAD as the released commit, so a modified shared
+        # file outside the step directory must fail the dirty check too.
+        repo = _repo(tmp_path)
+        shared = repo / "common/lib.sh"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_text("echo shared\n", encoding="utf-8")
+        _write_definition(
+            repo, {**_definition(version="1.0.0"), "shared_files": ["common/lib.sh"]}
+        )
+        shared.write_text("echo dirty\n", encoding="utf-8")
+        private, _public = new_keypair(tmp_path, "sign")
+        result = _invoke(
+            [
+                "release",
+                str(repo),
+                "eval/unitxt",
+                "--key",
+                str(private),
+                "--out",
+                str(tmp_path / "records"),
+                "--source",
+                _SOURCE,
+            ]
+        )
+        assert result.exit_code == 1
+        assert "working tree is dirty" in result.stderr
+        assert not git(repo, "tag", "--list", "eval/unitxt/v1.0.0")
+
+    def test_release_shared_file_pathspec_magic_name(self, tmp_path: Path) -> None:
+        # A shared file whose name git would read as pathspec magic must be
+        # dirty-checked literally: the plain pathspec ':(glob)common/lib.sh'
+        # matches the path 'common/lib.sh', not the file of that literal
+        # name, so its modification would be signed as uncommitted content.
+        repo = _repo(tmp_path)
+        shared = repo / ":(glob)common/lib.sh"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_text("echo shared\n", encoding="utf-8")
+        _write_definition(
+            repo,
+            {
+                **_definition(version="1.0.0"),
+                "shared_files": [":(glob)common/lib.sh"],
+            },
+        )
+        shared.write_text("echo dirty\n", encoding="utf-8")
+        private, _public = new_keypair(tmp_path, "sign")
+        result = _invoke(
+            [
+                "release",
+                str(repo),
+                "eval/unitxt",
+                "--key",
+                str(private),
+                "--out",
+                str(tmp_path / "records"),
+                "--source",
+                _SOURCE,
+            ]
+        )
+        assert result.exit_code == 1
+        assert "working tree is dirty" in result.stderr
+
+    def test_release_refuses_step_dir_with_pathspec_magic(
+        self, tmp_path: Path
+    ) -> None:
+        # A step dir starting with ':' is git pathspec magic (and a
+        # backslash a Windows separator): both are refused outright, so the
+        # dirty check can never be retargeted at another path.
+        repo = _repo(tmp_path)
+        private, _public = new_keypair(tmp_path, "sign")
+        for step_dir in (":(glob)eval/unitxt", "a\\..\\b"):
+            result = _invoke(
+                [
+                    "release",
+                    str(repo),
+                    step_dir,
+                    "--key",
+                    str(private),
+                    "--out",
+                    str(tmp_path / "records"),
+                    "--source",
+                    _SOURCE,
+                ]
+            )
+            assert result.exit_code == 1
+            assert "step dir must be" in result.stderr
+
     def test_release_refuses_wrong_bump(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)
         _tag(repo, "1.0.0")

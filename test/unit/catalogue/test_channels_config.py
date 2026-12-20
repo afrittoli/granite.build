@@ -24,7 +24,7 @@ from gbserver.types.deployment import YAML_ONLY_FIELDS, GBServerDeploymentSettin
 ACME = {
     "name": "acme",
     "uri": "https://github.com/acme/channel.git",
-    "keys": ["SHA256:0f2a"],
+    "keys": ["ab" * 32],
 }
 
 
@@ -46,7 +46,7 @@ def test_minimal_entry():
     channel = _accepted()
     assert channel.name == "acme"
     assert channel.uri == "https://github.com/acme/channel.git"
-    assert channel.keys == ("SHA256:0f2a",)
+    assert channel.keys == ("ab" * 32,)
     # A gate left out admits nothing automatically and holds majors back.
     assert channel.gate == ChannelGate(
         auto_admit=None, manual_approval=False, checks=(), hold_majors=True
@@ -102,7 +102,7 @@ def test_invalid_name():
 
 def test_missing_uri():
     with pytest.raises(ValueError, match="uri must be a non-empty string"):
-        parse_accepted_channels([{"name": "acme", "keys": ["SHA256:0f2a"]}])
+        parse_accepted_channels([{"name": "acme", "keys": ["ab" * 32]}])
     assert "uri must be a non-empty string" in _reason({"uri": None})
 
 
@@ -112,11 +112,24 @@ def test_invalid_uri():
 
 
 def test_keys_non_empty():
-    for bad in (None, [], "SHA256:0f2a", [7]):
+    for bad in (None, [], "ab" * 32, [7]):
         assert "keys must list at least one" in _reason({"keys": bad})
-    assert "every fingerprint must be a non-empty string" in _reason(
-        {"keys": ["SHA256:0f2a", "  "]}
-    )
+
+
+def test_keys_fingerprint_format():
+    # A key must be a fingerprint in the form public_key_fingerprint
+    # produces (64 lowercase hex), so a typo'd key is refused here, not
+    # at the first refresh.
+    for bad in (
+        "SHA256:0f2a",
+        "ab" * 31,
+        "ab" * 33,
+        "AB" * 32,
+        "xy" * 32,
+        "  ",
+        "ab" * 31 + "g",
+    ):
+        assert "every fingerprint must be 64 lowercase hex" in _reason({"keys": [bad]})
 
 
 def test_duplicate_name():
@@ -177,7 +190,7 @@ def test_setting_accessor():
     with override_catalogue_settings(settings):
         assert accepted_channels() == [
             AcceptedChannel(
-                name="acme", uri=ACME["uri"], keys=("SHA256:0f2a",)
+                name="acme", uri=ACME["uri"], keys=("ab" * 32,)
             )
         ]
     settings = GBServerDeploymentSettings(
@@ -230,6 +243,23 @@ def test_parse_version():
         parse_version("2.")
 
 
+def test_parse_version_rejects_leading_zeros():
+    # One spelling per version: "02" is not an alias of "2".
+    for bad in ("02", "2.03", "02.1.3"):
+        with pytest.raises(ValueError):
+            parse_version(bad)
+
+
+def test_range_baseline_major():
+    # The smallest major a version in the range can have: the floor the
+    # hold_majors gate holds a first admission against.
+    assert parse_range(">=2").baseline_major == 2
+    assert parse_range(">=2,<3").baseline_major == 2
+    assert parse_range(">1").baseline_major == 1
+    assert parse_range("==2.5.0").baseline_major == 2
+    assert parse_range("<3").baseline_major == 0
+
+
 # admit_decision ----------------------------------------------------------
 
 
@@ -240,7 +270,8 @@ def _gate(**gate) -> ChannelGate:
 def test_admit_in_range():
     gate = _gate(auto_admit=">=2,<3")
     assert admit_decision(gate, "2.5.0", ["2.4.0"]) == "admit"
-    # With nothing admitted yet there is no major to hold against.
+    # With nothing admitted yet the baseline is the range's own floor
+    # (major 2), which 2.5.0 does not exceed.
     assert admit_decision(gate, "2.5.0", []) == "admit"
 
 
@@ -264,6 +295,23 @@ def test_hold_majors():
     assert admit_decision(relaxed, "3.0.0", ["2.4.0"]) == "admit"
 
 
+def test_hold_majors_on_first_admission():
+    # With nothing admitted yet, the baseline is the major of the range's
+    # lower bound: a channel whose admission state is empty (configured
+    # after publication, or reset) cannot be initialised at 99.x.
+    gate = _gate(auto_admit=">=2")
+    assert admit_decision(gate, "2.5.0", []) == "admit"
+    assert admit_decision(gate, "99.0.0", []) == "reject"
+    pending = _gate(auto_admit=">=2", manual_approval=True)
+    assert admit_decision(pending, "99.0.0", []) == "pending"
+    # Turned off, the first admission may be any major in range.
+    relaxed = _gate(auto_admit=">=2", hold_majors=False)
+    assert admit_decision(relaxed, "99.0.0", []) == "admit"
+    # A bounded range holds the same line: ">=2,<3" never admits 3.x.
+    bounded = _gate(auto_admit=">=2,<3")
+    assert admit_decision(bounded, "2.5.0", []) == "admit"
+
+
 def test_out_of_range():
     gate = _gate(auto_admit=">=2,<3")
     assert admit_decision(gate, "3.0.0", ["2.4.0"]) == "reject"
@@ -282,6 +330,16 @@ def test_admit_decision_bad_version():
         admit_decision(_gate(auto_admit=">=2"), "two", ["2.0.0"])
     with pytest.raises(ValueError):
         admit_decision(_gate(auto_admit=">=2"), "2.0.0", ["two"])
+
+
+def test_admit_decision_validates_version_without_range():
+    # The version is parsed even when no auto_admit range is set to match
+    # it against, so a malformed version never falls through to pending
+    # or reject silently.
+    with pytest.raises(ValueError):
+        admit_decision(_gate(), "2.x", [])
+    with pytest.raises(ValueError):
+        admit_decision(_gate(manual_approval=True), "latest", [])
 
 
 # parse_space_channels ----------------------------------------------------
