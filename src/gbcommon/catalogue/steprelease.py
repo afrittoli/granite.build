@@ -172,7 +172,9 @@ def required_bump(old: StepDefinition, new: StepDefinition) -> str:
     severity = diff_definitions(old, new).severity
     if severity >= Severity.BREAKING:
         return "major"
-    if severity >= Severity.ADDITIVE:
+    # Only a compatible addition is a minor bump: a behaviour change
+    # (contractdiff's BEHAVIOUR, e.g. a changed default) is a patch bump.
+    if severity is Severity.ADDITIVE:
         return "minor"
     return "patch"
 

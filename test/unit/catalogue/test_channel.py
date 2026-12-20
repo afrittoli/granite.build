@@ -444,7 +444,7 @@ def test_cli_check_refuses_bad_index(tmp_path: Path) -> None:
     root = _channel_dir(tmp_path, _index(channel="Acme"))
     result = _invoke(["check", str(root)])
     assert result.exit_code == 1
-    assert "channel: must match" in result.output
+    assert "channel: must match" in result.stderr
 
 
 def test_cli_sign_and_verify(tmp_path: Path) -> None:
@@ -467,7 +467,7 @@ def test_cli_verify_refuses_wrong_key(tmp_path: Path) -> None:
     _invoke(["sign", str(root), "--key", str(private)])
     result = _invoke(["verify", str(root), "--trust", str(other_public)])
     assert result.exit_code == 1
-    assert "verification failed" in result.output
+    assert "verification failed" in result.stderr
 
 
 def test_cli_verify_refuses_missing_signature(tmp_path: Path) -> None:

@@ -232,7 +232,8 @@ def test_required_bump_additive_is_minor() -> None:
 
 def test_required_bump_unchanged_contract_is_patch() -> None:
     old = _defn(_definition())
-    # A default change is a behaviour change: patch.
+    # contractdiff classifies a changed default as BEHAVIOUR, not ADDITIVE;
+    # only a compatible addition is a minor bump, so this is a patch.
     new = _defn(_definition(limit_default=1))
     assert required_bump(old, new) == "patch"
 

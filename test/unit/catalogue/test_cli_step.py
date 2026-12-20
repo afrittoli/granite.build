@@ -108,7 +108,9 @@ class TestStepCheck:
     def test_major_bump_allowed_for_addition(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)
         _tag(repo, "1.0.0")
-        _write_definition(repo, _definition(version="2.0.0", extra_field=True))
+        # A version 2.0.0 needs major 2 in the definition (the version's
+        # MAJOR must equal the major field); the addition rides along.
+        _write_definition(repo, _definition(version="2.0.0", major=2, extra_field=True))
         result = _invoke(["check", str(repo), "eval/unitxt"])
         assert result.exit_code == 0, result.output
 
@@ -118,8 +120,8 @@ class TestStepCheck:
         _write_definition(repo, _definition(version="1.0.1", limit_type="string"))
         result = _invoke(["check", str(repo), "eval/unitxt"])
         assert result.exit_code == 1
-        assert "requires a major bump" in result.output
-        assert "narrows type of `limit`" in result.output
+        assert "requires a major bump" in result.stderr
+        assert "narrows type of `limit`" in result.stderr
 
     def test_refuses_minor_bump_for_breaking_change(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)
@@ -127,7 +129,7 @@ class TestStepCheck:
         _write_definition(repo, _definition(version="1.1.0", limit_type="string"))
         result = _invoke(["check", str(repo), "eval/unitxt"])
         assert result.exit_code == 1
-        assert "requires a major bump" in result.output
+        assert "requires a major bump" in result.stderr
 
     def test_major_change_of_the_major_field(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)
@@ -143,7 +145,7 @@ class TestStepCheck:
         _tag(repo, "1.0.0")
         result = _invoke(["check", str(repo), "eval/unitxt"])
         assert result.exit_code == 1
-        assert "tag eval/unitxt/v1.0.0 already exists" in result.output
+        assert "tag eval/unitxt/v1.0.0 already exists" in result.stderr
 
     def test_refuses_missing_version(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)
@@ -152,7 +154,7 @@ class TestStepCheck:
         _write_definition(repo, definition)
         result = _invoke(["check", str(repo), "eval/unitxt"])
         assert result.exit_code == 1
-        assert "carries no version" in result.output
+        assert "carries no version" in result.stderr
 
     def test_refuses_lower_version(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)
@@ -160,7 +162,7 @@ class TestStepCheck:
         _write_definition(repo, _definition(version="1.0.9"))
         result = _invoke(["check", str(repo), "eval/unitxt"])
         assert result.exit_code == 1
-        assert "not higher than the previous release" in result.output
+        assert "not higher than the previous release" in result.stderr
 
     def test_picks_highest_previous_tag(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)
@@ -240,7 +242,7 @@ class TestStepRelease:
         assert _invoke(args).exit_code == 0
         result = _invoke(args)
         assert result.exit_code == 1
-        assert "tag eval/unitxt/v1.0.0 already exists" in result.output
+        assert "tag eval/unitxt/v1.0.0 already exists" in result.stderr
 
     def test_release_refuses_dirty_worktree(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)
@@ -262,7 +264,7 @@ class TestStepRelease:
             ]
         )
         assert result.exit_code == 1
-        assert "working tree is dirty" in result.output
+        assert "working tree is dirty" in result.stderr
         # Nothing was written and no tag was created.
         assert not (tmp_path / "records/eval/unitxt/1.0.0.json").is_file()
         assert not git(repo, "tag", "--list", "eval/unitxt/v1.0.0")
@@ -286,7 +288,7 @@ class TestStepRelease:
             ]
         )
         assert result.exit_code == 1
-        assert "requires a major bump" in result.output
+        assert "requires a major bump" in result.stderr
 
     def test_release_source_defaults_to_origin(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)
@@ -327,4 +329,4 @@ class TestStepRelease:
             ]
         )
         assert result.exit_code == 1
-        assert "no --source" in result.output
+        assert "no --source" in result.stderr

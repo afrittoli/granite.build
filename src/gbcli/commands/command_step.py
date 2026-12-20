@@ -486,6 +486,7 @@ def _definition_at(repo: Path, tag: str, step_dir: str) -> object:
 
     Exits with a one-line error when the tag holds no single definition.
     """
+    from gbcommon.catalogue.release import ReleaseError
     from gbcommon.catalogue.steprelease import definition_from_yaml
 
     listing = [
@@ -509,7 +510,10 @@ def _definition_at(repo: Path, tag: str, step_dir: str) -> object:
         )
     path = candidates[0]
     text = _git(repo, "show", f"{tag}:{path}")
-    return definition_from_yaml(text, f"{tag}:{path}")
+    try:
+        return definition_from_yaml(text, f"{tag}:{path}")
+    except ReleaseError as exc:
+        _fail(str(exc))
 
 
 def _run_check(repo: Path, step_dir: str) -> "tuple[object, str, str]":
@@ -561,7 +565,10 @@ def _run_check(repo: Path, step_dir: str) -> "tuple[object, str, str]":
             if old_definition.major == definition.major
             else None
         )
-        check_bump(previous_version, definition.version, required, changes)
+        try:
+            check_bump(previous_version, definition.version, required, changes)
+        except ReleaseError as exc:
+            _fail(str(exc))
     return definition, previous_version, tag
 
 

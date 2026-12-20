@@ -48,7 +48,10 @@ _CHANNEL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 _FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
 _STEP_SEGMENT_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _SEMVER_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
-_RANGE_CLAUSE_RE = re.compile(r"(>=|<=|==|>|<)\s*([0-9]+\.[0-9]+\.[0-9]+)")
+# A range clause: an operator followed by a version with 1 to 3 numeric
+# parts (``<2``, ``>=1.2``, ``==1.2.3``); a partial version is padded with
+# zeros when compared (``<2`` is ``<2.0.0``).
+_RANGE_CLAUSE_RE = re.compile(r"(>=|<=|==|>|<)\s*([0-9]+(?:\.[0-9]+){0,2})")
 
 _INDEX_KEYS = frozenset({"schema", "channel", "repositories"})
 _REPO_KEYS = frozenset({"uri", "signer", "records", "steps"})
@@ -74,6 +77,13 @@ def _is_step_name(name: str) -> bool:
     )
 
 
+def _bound_key(bound: str) -> "tuple[int, int, int]":
+    """Pad a partial range bound (``2``, ``1.2``) to a comparable triple."""
+    parts = [int(part) for part in bound.split(".")]
+    parts += [0] * (3 - len(parts))
+    return (parts[0], parts[1], parts[2])
+
+
 class VersionRange:
     """A comma-separated conjunction of ``>=, >, <=, <, ==`` clauses over semver.
 
@@ -86,8 +96,9 @@ class VersionRange:
 
         Args:
             text: The range syntax: comma-separated clauses, each an operator
-                (``>=``, ``>``, ``<=``, ``<`` or ``==``) followed by a
-                ``MAJOR.MINOR.PATCH`` version.
+                (``>=``, ``>``, ``<=``, ``<`` or ``==``) followed by a version
+                of one to three numeric parts; a partial version is padded
+                with zeros (``<2`` is ``<2.0.0``).
 
         Raises:
             ChannelError: If ``text`` is not a valid range.
@@ -103,7 +114,8 @@ class VersionRange:
             if not match:
                 raise ChannelError(
                     f"invalid range clause {clause!r}: must be one of "
-                    ">=, >, <=, <, == followed by MAJOR.MINOR.PATCH"
+                    ">=, >, <=, <, == followed by a version of 1 to 3 "
+                    "numeric parts"
                 )
             clauses.append((match.group(1), match.group(2)))
         self.clauses: tuple[tuple[str, str], ...] = tuple(clauses)
@@ -123,7 +135,7 @@ class VersionRange:
         try:
             parsed = parse_version(version)
             return all(
-                _RANGE_OPS[operator](parsed, parse_version(bound))
+                _RANGE_OPS[operator](parsed, _bound_key(bound))
                 for operator, bound in self.clauses
             )
         except ValueError as exc:
@@ -222,17 +234,19 @@ class ChannelIndex:
             entry: dict[str, Any] = {"uri": repo.uri, "signer": repo.signer}
             if repo.records:
                 entry["records"] = repo.records
-            steps: list[dict[str, Any]] = []
+            # Steps as a name -> spec mapping, in the same shape the YAML
+            # parser accepts, so from_json can round-trip the canonical form.
+            steps: dict[str, Any] = {}
             for name in sorted(repo.steps):
                 step = repo.steps[name]
-                item: dict[str, Any] = {"name": name}
+                item: dict[str, Any] = {}
                 if step.range:
                     item["range"] = step.range
                 else:
                     item["versions"] = list(step.versions)
                 if step.withdrawn:
                     item["withdrawn"] = list(step.withdrawn)
-                steps.append(item)
+                steps[name] = item
             entry["steps"] = steps
             repositories.append(entry)
         obj = {

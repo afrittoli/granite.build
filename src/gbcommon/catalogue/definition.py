@@ -244,7 +244,10 @@ def parse_definition(
         _fail(source, "major", "must be an integer >= 1")
 
     version = data.get("version")
-    if version is not None:
+    # An absent version is fine (the catalogue code reads it optionally); an
+    # explicit ``version: null`` is a mistake, so validate whenever the key
+    # is present.
+    if "version" in data:
         if not isinstance(version, str) or not _SEMVER_RE.fullmatch(version):
             _fail(source, "version", "must be MAJOR.MINOR.PATCH")
         version_major = int(version.split(".", 1)[0])
