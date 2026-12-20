@@ -336,7 +336,7 @@ def test_recipe_overlay_survives_overrides_and_recorded_commits(tmp_path, releas
 
 def _build_dir(tmp_path: Path, recipe: dict) -> Path:
     build_dir = tmp_path / "build"
-    build_dir.mkdir(exist_ok=True)
+    build_dir.mkdir(parents=True, exist_ok=True)
     (build_dir / RECIPE_FILE).write_text(yaml.safe_dump(recipe))
     return build_dir
 
@@ -384,6 +384,7 @@ def test_lineage_records_the_sha256_of_a_local_recipes_file(tmp_path, releases):
     digest = hashlib.sha256((build_dir / RECIPE_FILE).read_bytes()).hexdigest()
     with override_catalogue_settings(settings):
         install_recipe(build_dir)
+        _resolve(f"space://steps/{TOY_ACCURACY}")
         lineage = SpaceURI.catalogue_lineage(f"space://steps/{TOY_ACCURACY}")
     assert lineage["pinned_by"] == "recipe"
     assert lineage["recipe"]["source"] == "local"
@@ -406,7 +407,9 @@ def test_two_local_recipes_of_one_name_differ_by_sha256(tmp_path, releases):
         )
         with override_catalogue_settings(settings):
             install_recipe(build_dir)
+            _resolve(f"space://steps/{TOY_ACCURACY}")
             lineage = SpaceURI.catalogue_lineage(f"space://steps/{TOY_ACCURACY}")
+        assert lineage["pinned_by"] == "recipe"
         assert lineage["recipe"]["name"] == "eval-smoke"
         assert lineage["recipe"]["sha256"] == digests[-1]
     assert digests[0] != digests[1]

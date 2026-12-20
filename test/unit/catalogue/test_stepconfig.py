@@ -260,7 +260,6 @@ class TestConfigCoercion:
             properties={
                 "limit": {
                     "type": "integer",
-                    "minimum": 1,
                     "default": 10,
                     "description": "Number of examples.",
                 },
@@ -279,8 +278,14 @@ class TestConfigCoercion:
                 "opts": {
                     "type": "object",
                     "additionalProperties": False,
+                    "description": "Nested options.",
+                    "default": {"depth": 1},
                     "properties": {
-                        "depth": {"type": "integer", "default": 1}
+                        "depth": {
+                            "type": "integer",
+                            "default": 1,
+                            "description": "Tree depth.",
+                        }
                     },
                 },
             }
