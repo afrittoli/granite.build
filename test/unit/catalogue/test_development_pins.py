@@ -827,10 +827,14 @@ def _recording_runner(stored):
     """A stand-in runner whose build storage honours should_update."""
     from types import SimpleNamespace
 
+    state = {"row": stored}
+
     def update_fields(uuid, fields, should_update=None, **kwargs):
-        if should_update is not None and not should_update(stored):
+        # Like real storage: each update applies to the current row.
+        if should_update is not None and not should_update(state["row"]):
             return None
-        return stored.model_copy(update=fields)
+        state["row"] = state["row"].model_copy(update=fields)
+        return state["row"]
 
     return SimpleNamespace(
         stored_build=stored,
@@ -898,6 +902,10 @@ def test_a_restart_serves_the_commits_the_server_recorded(tmp_path):
         assert extract_archive(
             runner.stored_build.load_from_build_archive(), restarted
         )
+        # As every server extraction site does.
+        from gbserver.catalogue import drop_client_resolved_commits
+
+        drop_client_resolved_commits(restarted)
         assert not (restarted / RESOLVED_COMMITS_FILE).exists()
         SpaceURI.set_catalogues(space_pool())
         assert install_recorded_commits(runner.stored_build.resolved_commits)
