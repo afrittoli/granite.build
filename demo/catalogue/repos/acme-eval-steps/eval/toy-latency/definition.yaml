@@ -1,5 +1,6 @@
 name: eval/toy-latency
 major: 1
+version: 1.0.0
 description: Measure synthetic request latencies and write a p50/p95 report.
 config:
   type: object

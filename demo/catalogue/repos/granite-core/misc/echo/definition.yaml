@@ -1,5 +1,6 @@
 name: misc/echo
 major: 1
+version: 1.0.0
 description: Print a configurable message.
 config:
   type: object

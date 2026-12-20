@@ -1,5 +1,6 @@
 name: eval/toy-accuracy
 major: 1
+version: 1.0.0
 description: Score a toy model on synthetic examples and write an accuracy report.
 config:
   type: object

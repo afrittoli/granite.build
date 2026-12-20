@@ -1,0 +1,323 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Stand-in for a protected per-step release workflow.
+#
+#   bin/step-release-job <org>/<repo>
+#
+# The job runs against the working clone that bin/seed-repos keeps at
+# .state/work/<org>/<repo>, and refuses unless that clone is a clean main that
+# matches the public origin.  Every step in the repository is released on its
+# own version (gb step release): the signed step release record is committed
+# to the catalogue's records repository, <org>/<repo>-releases, as
+# <step>/<version>.json and .sig, and the annotated tag <step>/v<version> is
+# pushed to the catalogue repository itself.  Afterwards the channel index of
+# the channel the repository belongs to (channels/<channel>/channel.yaml in
+# this checkout) is checked and signed (gb channel sign) with the
+# organisation's CI key; the signed copy and its signature live in
+# .state/channels/<channel>/, so nothing in this checkout is written to.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib.sh
+source "$SCRIPT_DIR/lib.sh"
+
+RELEASER_NAME='Demo Step Release Job'
+RELEASER_EMAIL='step-release@demo.localhost'
+
+# The signer placeholder the demo channel indexes carry (64 zeros); it is
+# replaced with the real fingerprint of the organisation's CI public key
+# before the index is signed, because bin/demo-up generates a fresh key pair
+# per run.
+PLACEHOLDER_SIGNER='0000000000000000000000000000000000000000000000000000000000000000'
+
+TMP_DIR=''
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: bin/step-release-job <org>/<repo>
+
+  e.g. bin/step-release-job acme/eval-steps
+EOF
+}
+
+cleanup() {
+  if [[ -n "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+
+main() {
+  if [[ $# -ne 1 ]]; then
+    usage
+    exit 2
+  fi
+
+  local target=$1
+  local org=${target%%/*}
+  local repo=${target#*/}
+  if [[ -z "$org" || "$org" == "$target" || -z "$repo" || "$repo" == */* ]] \
+    || [[ ! "$org" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+    || [[ ! "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    usage
+    exit 2
+  fi
+
+  local work="$STATE_DIR/work/$org/$repo"
+  local records_repo="$repo-releases"
+  local records_work="$STATE_DIR/work/$org/$records_repo"
+  local token url head key channel channel_src
+  local release_dir record_src sig_src records_commit
+  local step_dirs=() tags=()
+
+  require_file "$STATE_DIR/public-git.token"
+  token=$(<"$STATE_DIR/public-git.token")
+  url=$(git_auth_url "$PUBLIC_GIT_URL" "$token" "$org/$repo.git")
+
+  check_clone "$work" "$token" "$url"
+  head=$(git -C "$work" rev-parse HEAD)
+
+  # The release signing key belongs to the organisation and is only read here.
+  case "$org" in
+    acme)    key="$STATE_DIR/keys/acme-ci.key" ;;
+    granite) key="$STATE_DIR/keys/granite-ci.key" ;;
+    *)       die "no release signing key configured for org '$org'" ;;
+  esac
+  require_file "$key"
+
+  # The channel the repository belongs to, and its index in this checkout.
+  case "$org/$repo" in
+    acme/eval-steps) channel=acme ;;
+    granite/core)    channel=gb ;;
+    *)               die "no channel configured for $org/$repo" ;;
+  esac
+  channel_src="$DEMO_DIR/channels/$channel"
+  require_file "$channel_src/channel.yaml"
+
+  # Step release records live in the same records repository a catalogue
+  # release uses, one <step>/<version>.json per step release.  Make sure it
+  # exists and that the working clone follows it before checking whether a
+  # step was released already.
+  ensure_forgejo_repo public-git "$org" "$records_repo"
+  local records_url
+  records_url=$(git_auth_url "$PUBLIC_GIT_URL" "$token" "$org/$records_repo.git")
+  prepare_records_clone "$records_work" "$records_url" "$token" \
+    "$org" "$repo"
+
+  TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/gb-step-release.XXXXXX")
+  trap cleanup EXIT
+
+  release_dir="$TMP_DIR/release"
+  mkdir -p "$release_dir"
+
+  # One step per directory holding a definition.yaml, in git's order.
+  local path
+  while IFS= read -r path; do
+    [[ -n "$path" ]] && step_dirs+=("${path%/*}")
+  done < <(git -C "$work" ls-files -- ':(glob)**/definition.yaml')
+  [[ ${#step_dirs[@]} -gt 0 ]] || die "no step definitions found in $org/$repo"
+
+  local step_dir identity name version
+  for step_dir in "${step_dirs[@]}"; do
+    identity=$(step_identity "$work" "$step_dir")
+    name=${identity%% *}
+    version=${identity##* }
+
+    # Check the fetched remote, not the local tree: a record left behind by
+    # an interrupted run that never reached the remote must not block a
+    # retry.
+    if git -C "$records_work" cat-file -e "origin/main:$name/$version.json" \
+        2>/dev/null; then
+      log "step $name $version already released at $name/$version.json in $org/$records_repo; skipping"
+      continue
+    fi
+
+    log "releasing step $name $version from $step_dir (commit $head) with ${key#"$DEMO_DIR/"}"
+    gb_cli step release "$work" "$step_dir" \
+      --key "$key" \
+      --out "$release_dir" \
+      --source "$PUBLIC_GIT_URL/$org/$repo"
+
+    record_src="$release_dir/$name/$version.json"
+    sig_src="$release_dir/$name/$version.sig"
+    [[ -f "$record_src" ]] || die "step release did not write $record_src"
+    [[ -f "$sig_src" ]] || die "step release did not write $sig_src"
+
+    mkdir -p "$records_work/$name"
+    cp "$record_src" "$records_work/$name/$version.json"
+    cp "$sig_src" "$records_work/$name/$version.sig"
+
+    git -C "$records_work" add -- "$name/$version.json" "$name/$version.sig"
+    git_commit_as "$records_work" "$RELEASER_NAME" "$RELEASER_EMAIL" \
+      "step release: $name $version (${head:0:7})"
+    tags+=("$name/v$version")
+  done
+
+  records_commit=''
+  if [[ ${#tags[@]} -gt 0 ]]; then
+    if ! git_with_token "$records_work" "$token" push -q origin main; then
+      die "failed to push the step release records to $org/$records_repo"
+    fi
+    records_commit=$(git -C "$records_work" rev-parse HEAD)
+    log "committed and pushed ${#tags[@]} step release record(s) as $records_commit to $org/$records_repo"
+
+    log "pushing release tags to $org/$repo"
+    if ! git_with_token "$work" "$token" \
+        push -q origin "${tags[@]/#/refs/tags/}"; then
+      die "failed to push the release tags to $org/$repo"
+    fi
+  else
+    log "every step of $org/$repo is already released; nothing to record"
+  fi
+
+  sign_channel "$channel" "$channel_src" "$key" "$org"
+
+  printf '\n'
+  printf 'released commit:  %s\n' "$head"
+  if [[ -n "$records_commit" ]]; then
+    printf 'records repo:     %s (%s)\n' \
+      "$PUBLIC_GIT_URL/$org/$records_repo" "$records_commit"
+    printf 'tags:             %s\n' "${tags[*]}"
+  fi
+  printf 'channel index:    %s\n' "$STATE_DIR/channels/$channel/channel.yaml"
+  printf 'channel signed:   %s\n' "$STATE_DIR/channels/$channel/channel.yaml.sig"
+}
+
+# step_identity ROOT STEP_DIR -- print the step's name and version, as the
+# release tooling reads them from the working tree.
+step_identity() {
+  local root=${1:?repository root required}
+  local step_dir=${2:?step directory required}
+
+  gb_python - "$root" "$step_dir" <<'PY'
+import sys
+from pathlib import Path
+
+from gbcommon.catalogue.steprelease import load_step_definition
+
+definition = load_step_definition(Path(sys.argv[1]), sys.argv[2])
+if not definition.version:
+    raise SystemExit(f"step {definition.ref} carries no version")
+print(definition.name, definition.version)
+PY
+}
+
+# sign_channel CHANNEL SOURCE_DIR KEY ORG -- check and sign the channel index.
+# The index is copied into .state/channels/<channel> with the placeholder
+# signer replaced by the fingerprint of the organisation's CI public key, so
+# the signed index and its signature never touch this checkout.
+sign_channel() {
+  local channel=${1:?channel required}
+  local source_dir=${2:?channel source directory required}
+  local key=${3:?private key required}
+  local org=${4:?organisation required}
+  local pub="$STATE_DIR/keys/$org-ci.pub"
+  local state_dir="$STATE_DIR/channels/$channel"
+  local fingerprint text
+
+  require_file "$pub"
+
+  fingerprint=$(gb_python - "$pub" <<'PY'
+import sys
+from pathlib import Path
+
+from gbcommon.catalogue.signing import public_key_fingerprint
+
+print(public_key_fingerprint(Path(sys.argv[1]).read_bytes()))
+PY
+  )
+
+  text=$(<"$source_dir/channel.yaml")
+  if [[ "$text" != *"$PLACEHOLDER_SIGNER"* ]]; then
+    die "$source_dir/channel.yaml does not carry the placeholder signer"
+  fi
+  text=${text//"$PLACEHOLDER_SIGNER"/"$fingerprint"}
+
+  mkdir -p "$state_dir"
+  printf '%s\n' "$text" > "$state_dir/channel.yaml"
+
+  log "checking channel $channel"
+  gb_cli channel check "$state_dir"
+  log "signing channel $channel with ${key#"$DEMO_DIR/"}"
+  gb_cli channel sign "$state_dir" --key "$key"
+}
+
+# prepare_records_clone WORK URL TOKEN ORG REPO -- make WORK a working clone
+# of <org>/<repo>-releases at origin/main.  An empty remote gets a branch with
+# the initial "records for <org>/<repo>" commit, so the first release has
+# something to push to; a populated remote is followed, like a fresh clone.
+prepare_records_clone() {
+  local work=${1:?working clone required}
+  local url=${2:?origin URL required}
+  local token=${3:?token required}
+  local org=${4:?organisation required}
+  local repo=${5:?catalogue repository required}
+  local records_repo="$repo-releases"
+  local branch
+
+  if [[ ! -d "$work/.git" ]]; then
+    rm -rf "$work"
+    mkdir -p "$work"
+    git -C "$work" init -q -b main
+  fi
+  set_git_remote "$work" origin "$url"
+
+  if ! git_with_token "$work" "$token" fetch -q origin; then
+    die "failed to fetch $org/$records_repo"
+  fi
+
+  branch=$(git -C "$work" symbolic-ref --quiet --short HEAD 2>/dev/null) || branch=''
+  if [[ "$branch" != main ]]; then
+    git -C "$work" checkout -q -B main
+  fi
+
+  if git -C "$work" rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
+    # The remote has history: main follows it, as it would after a clone.
+    git -C "$work" reset -q --hard origin/main
+  elif ! git -C "$work" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+    # The remote is empty: create the initial commit to push releases onto.
+    GIT_AUTHOR_NAME="$RELEASER_NAME" GIT_AUTHOR_EMAIL="$RELEASER_EMAIL" \
+    GIT_COMMITTER_NAME="$RELEASER_NAME" GIT_COMMITTER_EMAIL="$RELEASER_EMAIL" \
+      git -C "$work" commit -q --allow-empty -m "records for $org/$repo"
+  fi
+}
+
+# check_clone WORK TOKEN URL -- refuse unless WORK is clean main at origin/main.
+check_clone() {
+  local work=${1:?working clone required}
+  local token=${2:?token required}
+  local url=${3:?origin URL required}
+  local branch dirty local_head remote_head
+
+  [[ -d "$work/.git" ]] \
+    || die "refusing: no working clone at $work; run bin/seed-repos first"
+
+  branch=$(git -C "$work" symbolic-ref --quiet --short HEAD 2>/dev/null) || branch=''
+  if [[ "$branch" != main ]]; then
+    die "refusing: working clone is on '${branch:-a detached HEAD}', not main"
+  fi
+
+  dirty=$(git -C "$work" status --porcelain)
+  if [[ -n "$dirty" ]]; then
+    printf '%s\n' "$dirty" >&2
+    die "refusing: working clone has uncommitted changes"
+  fi
+
+  if ! git -C "$work" remote get-url origin >/dev/null 2>&1; then
+    die "refusing: working clone has no origin remote; run bin/seed-repos first"
+  fi
+  set_git_remote "$work" origin "$url"
+
+  if ! git_with_token "$work" "$token" fetch -q origin; then
+    die "refusing: cannot fetch origin"
+  fi
+
+  local_head=$(git -C "$work" rev-parse HEAD)
+  remote_head=$(git -C "$work" rev-parse --verify --quiet origin/main) \
+    || die "refusing: origin/main does not exist"
+  if [[ "$local_head" != "$remote_head" ]]; then
+    die "refusing: HEAD $local_head does not match origin/main $remote_head"
+  fi
+}
+
+main "$@"
