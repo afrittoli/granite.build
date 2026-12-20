@@ -26,6 +26,7 @@ from gbcommon.utils.template_refs import missing_variables, referenced_variables
 from gbserver.build.buildentity import BuildEntity
 from gbserver.build.step import STEP_FILE_NAME, Step
 from gbserver.catalogue.stepconfig import (
+    coerce_config_literals,
     config_env,
     config_env_collisions,
     config_sha256,
@@ -945,11 +946,14 @@ class TargetStep(BuildEntity):
         """Validate the definition-owned config of a catalogue step.
 
         The values are the merged ``config:`` keys outside
-        :data:`RESERVED_CONFIG_KEYS`. They are validated against the step's
-        ``definition.yaml`` schema (defaults are applied by
-        :func:`validate_config`); on success the effective values and their
-        ``GB_CONFIG_<NAME>`` encoding are kept for the launch, and the
-        lineage gains ``config_sha256``.
+        :data:`RESERVED_CONFIG_KEYS`. Under ``catalogue_config_coercion:
+        literal`` a string that is exactly a literal of the field's declared
+        type is converted to it first (:func:`coerce_config_literals`); the
+        values are then validated against the step's ``definition.yaml``
+        schema (defaults are applied by :func:`validate_config`); on success
+        the effective values and their ``GB_CONFIG_<NAME>`` encoding are
+        kept for the launch, and the lineage gains ``config_sha256`` of the
+        effective (converted) values.
 
         A ``base_uris`` step has no definition and is not checked.
 
@@ -968,6 +972,7 @@ class TargetStep(BuildEntity):
         if defn is None:
             return errors
         values = extract_config_values(self._merged_config_for_catalogue())
+        coerce_config_literals(defn.config, values)
         messages = validate_config(defn, values)
         for message in messages:
             errors.add(

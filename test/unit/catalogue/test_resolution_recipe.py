@@ -8,8 +8,10 @@ acme-eval 1.0.0 and 1.1.0 are released into one ``git+file`` bare repo; the
 space pins 1.1.0.  Nothing leaves the machine.
 """
 
+import hashlib
 import logging
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -137,11 +139,40 @@ def test_lineage_of_recipe_and_space_pins(tmp_path, releases):
         "uri": "",
         "commit": "",
         "path": "",
+        # no file backs this recipe (parse_recipe, not read_recipe)
+        "sha256": "",
     }
     assert accuracy["space_version"] == "1.1.0"
     assert accuracy["space_commit"] == releases["1.1.0"].commit
     assert latency["pinned_by"] == "space"
     assert "recipe" not in latency and "space_version" not in latency
+
+
+def test_lineage_of_a_pinned_recipe_keeps_uri_commit_path_and_adds_sha256(
+    tmp_path, releases
+):
+    """A recipe pinned from a repository records its file's sha256 too.
+
+    A pinned recipe (RCP-3's ``--recipe git+...@<commit>//<path>``) carries
+    the digest of the ``recipe.yaml`` bytes the server read; its uri, commit
+    and path stay as today (empty until RCP-3 lands).
+    """
+    digest = "b" * 64
+    recipe = replace(
+        parse_recipe(_recipe(releases["1.0.0"], [TOY_ACCURACY])),
+        source="pinned",
+        sha256=digest,
+    )
+    pool = _space_pool(tmp_path, releases).with_recipe(recipe)
+    lineage = pool.lookup(TOY_ACCURACY).lineage()
+    assert lineage["recipe"] == {
+        "name": "eval-smoke",
+        "source": "pinned",
+        "uri": "",
+        "commit": "",
+        "path": "",
+        "sha256": digest,
+    }
 
 
 def test_lineage_of_a_recipe_pin_when_the_space_follows_a_branch(tmp_path, releases):
@@ -342,6 +373,43 @@ def test_installed_recipe_resolves_space_uris_and_a_later_build_has_none(
         )
         lineage = SpaceURI.catalogue_lineage(f"space://steps/acme-eval:{TOY_ACCURACY}")
         assert lineage["pinned_by"] == "space"
+
+
+def test_lineage_records_the_sha256_of_a_local_recipes_file(tmp_path, releases):
+    """A local recipe's lineage carries the sha256 of its recipe.yaml bytes."""
+    settings = _settings(tmp_path, releases["1.1.0"])
+    SpaceURI.set_baseuris(["file:"], {})
+    SpaceURI.set_catalogues(_space_pool(tmp_path, releases, settings))
+    build_dir = _build_dir(tmp_path, _recipe(releases["1.0.0"], [TOY_ACCURACY]))
+    digest = hashlib.sha256((build_dir / RECIPE_FILE).read_bytes()).hexdigest()
+    with override_catalogue_settings(settings):
+        install_recipe(build_dir)
+        lineage = SpaceURI.catalogue_lineage(f"space://steps/{TOY_ACCURACY}")
+    assert lineage["pinned_by"] == "recipe"
+    assert lineage["recipe"]["source"] == "local"
+    assert lineage["recipe"]["sha256"] == digest
+
+
+def test_two_local_recipes_of_one_name_differ_by_sha256(tmp_path, releases):
+    """Two local recipes with the same name differ in lineage by their sha256."""
+    settings = _settings(tmp_path, releases["1.1.0"])
+    SpaceURI.set_baseuris(["file:"], {})
+    SpaceURI.set_catalogues(_space_pool(tmp_path, releases, settings))
+    digests = []
+    for recipe in (
+        _recipe(releases["1.0.0"], [TOY_ACCURACY]),
+        _recipe(releases["1.1.0"], [TOY_ACCURACY]),
+    ):
+        build_dir = _build_dir(tmp_path / f"build-{len(digests)}", recipe)
+        digests.append(
+            hashlib.sha256((build_dir / RECIPE_FILE).read_bytes()).hexdigest()
+        )
+        with override_catalogue_settings(settings):
+            install_recipe(build_dir)
+            lineage = SpaceURI.catalogue_lineage(f"space://steps/{TOY_ACCURACY}")
+        assert lineage["recipe"]["name"] == "eval-smoke"
+        assert lineage["recipe"]["sha256"] == digests[-1]
+    assert digests[0] != digests[1]
 
 
 def test_recipe_pins_are_refused_when_catalogues_are_disabled(tmp_path, releases):

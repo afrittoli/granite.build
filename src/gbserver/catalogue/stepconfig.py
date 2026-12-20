@@ -7,9 +7,11 @@
 The values a build may set for a step resolved from a catalogue are the
 top-level keys of the step's merged ``config:`` that are not framework or
 environment sections (:data:`gbserver.types.stepconfig.RESERVED_CONFIG_KEYS`).
-They are validated against the step's ``definition.yaml`` schema, which also
-supplies defaults, then exported to the launched step as ``GB_CONFIG_<NAME>``
-environment variables.
+Under ``catalogue_config_coercion: literal`` a string that is exactly a
+literal of the field's declared type is converted to it first
+(:func:`coerce_config_literals`). They are validated against the step's
+``definition.yaml`` schema, which also supplies defaults, then exported to
+the launched step as ``GB_CONFIG_<NAME>`` environment variables.
 """
 
 import hashlib
@@ -55,7 +57,74 @@ def extract_config_values(merged_config: Optional[Mapping[str, Any]]) -> Dict[st
     }
 
 
+def _coerce_literal(declared: Any, value: str) -> Any:
+    """The literal ``value`` converted to a type ``declared`` names, or itself.
+
+    A string that is exactly a literal of the declared type becomes that
+    value: an integer or number literal becomes a number, ``true`` and
+    ``false`` become booleans.  Any other string (``"20 items"``, ``"1e3"``,
+    ``""``) is returned unchanged, so it fails the schema check like any
+    other non-literal.
+    """
+    types = declared if isinstance(declared, list) else [declared]
+    if "boolean" in types and value in ("true", "false"):
+        return value == "true"
+    if "integer" in types and _INTEGER_LITERAL_RE.fullmatch(value):
+        return int(value)
+    if "number" in types and _NUMBER_LITERAL_RE.fullmatch(value):
+        return float(value) if "." in value else int(value)
+    return value
+
+
+def _coerce_config_literals(schema: Any, instance: Any) -> None:
+    """Convert the string literals ``schema``'s properties declare, in place.
+
+    Walks ``schema``'s ``properties`` alongside ``instance`` (a mapping),
+    like :func:`gbcommon.catalogue.definition._apply_defaults`, and recurses
+    into nested mappings.  Only mappings are touched; arrays and scalars are
+    left as they are.
+    """
+    if not isinstance(schema, dict) or not isinstance(instance, dict):
+        return
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return
+    for name, subschema in properties.items():
+        if name not in instance:
+            continue
+        value = instance[name]
+        if isinstance(subschema, dict) and isinstance(value, str):
+            value = _coerce_literal(subschema.get("type"), value)
+        instance[name] = value
+        _coerce_config_literals(subschema, value)
+
+
+def coerce_config_literals(schema: Any, values: Dict[str, Any]) -> None:
+    """Convert string literals to the type a config field's schema declares.
+
+    A migration aid for builds whose typed placeholders were quoted
+    (``limit: "$${LIMIT}"`` renders to the string ``"20"``): under
+    ``catalogue_config_coercion: literal`` (the default), a string is
+    converted when the field's declared type is integer, number or boolean
+    and the string is exactly a literal of that type, before the config is
+    checked against the schema.  Under ``off`` nothing is converted and the
+    string fails the check.  The converted values are what the step is
+    launched with and what lineage records.
+
+    Args:
+        schema: The definition's config schema.
+        values: The extracted config values, converted in place.
+    """
+    from gbserver.catalogue.settings import catalogue_settings
+
+    if catalogue_settings().catalogue_config_coercion != "literal":
+        return
+    _coerce_config_literals(schema, values)
+
+
 def config_env_name(name: str) -> str:
+    """Map a config property name to its ``GB_CONFIG_`` suffix.
+
     The name is upper-cased and every character outside ``[A-Z0-9]`` becomes
     ``_`` (``limit`` -> ``LIMIT``, ``foo-bar`` -> ``FOO_BAR``).
 
