@@ -18,6 +18,7 @@ from gbserver.api import event_subscribe as _event_subscribe  # noqa: F401
 from gbserver.api.artifacts import artifacts_api
 from gbserver.api.auth import AuthMiddleware
 from gbserver.api.auth_routes import auth_api
+from gbserver.api.channels import channels_api
 from gbserver.api.autotunex_proxy import AUTOTUNEX_URL
 from gbserver.api.autotunex_proxy import router as autotunex_router
 from gbserver.api.builds import builds_api
@@ -82,6 +83,7 @@ def read_deployment_config() -> dict:
 # would wrongly claim a token is required before the user has one.
 enable_api(root_api, f"{API_BASE_PATH}/auth", auth_api, advertise_auth=False)
 enable_api(root_api, f"{API_BASE_PATH}/artifacts", artifacts_api)
+enable_api(root_api, f"{API_BASE_PATH}/channels", channels_api)
 enable_api(root_api, f"{API_BASE_PATH}/builds", builds_api)
 enable_api(root_api, f"{API_BASE_PATH}/environments", queue_api)
 enable_api(root_api, f"{API_BASE_PATH}/files", files_api)

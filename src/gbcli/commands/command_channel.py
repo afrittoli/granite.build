@@ -1,23 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline ``gb channel`` commands.
+"""``gb channel`` commands.
 
-These run without a gbserver: they are what a channel maintainer runs.  The
-gbcommon.catalogue imports are deliberately inside the command functions so
-they never add to ``gb``'s startup cost.
+The ``check``, ``sign`` and ``verify`` commands run without a gbserver:
+they are what a channel maintainer runs.  The ``refresh``, ``approve``,
+``withdraw`` and ``status`` commands administer the server's channel cache
+over its REST API.  The gbcommon.catalogue imports are deliberately inside
+the command functions so they never add to ``gb``'s startup cost.
 """
 
+import re
 import sys
 from pathlib import Path
 from typing import NoReturn
 
 import click
 
+_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+
 
 def _fail(message: str) -> NoReturn:
     """Print a one-line error to stderr and exit 1."""
     click.echo(f"error: {' '.join(str(message).split())}", err=True)
     sys.exit(1)
+
+
+def _call(action: str, call, token: str):
+    """Run a channel admin call against the server, failing on its errors.
+
+    Args:
+        action: What the call does, for the error message.
+        call: The ``gbcli.utils.gbserver`` function to run.
+        token: The caller's gbserver token.
+    """
+    from gbcli.utils.gbserver import gbserver_error_reason
+    from gbcli.utils.gbserver_errors import GBServerHTTPError
+
+    try:
+        return call(token)
+    except GBServerHTTPError as exc:
+        _fail(f"cannot {action}: {gbserver_error_reason(exc.status_code, exc.detail)}")
 
 
 @click.group("channel")
@@ -119,3 +141,85 @@ def verify(directory, trust_file):
     except SignatureError as exc:
         _fail(str(exc))
     click.echo(f"verified channel {index.channel}; {len(index.repositories)} repositories")
+
+
+def _token() -> str:
+    """The caller's gbserver token (the channel admin commands need one)."""
+    from gbcli.utils.gbcredentials import get_user_token
+
+    return get_user_token()
+
+
+@cli.command()
+@click.argument("name")
+def refresh(name):
+    """Refresh the server's cache of the channel NAME (admin)."""
+    from gbcli.utils.gbserver import channel_refresh
+
+    result = _call(
+        f"refresh channel {name!r}",
+        lambda token: channel_refresh(token, name),
+        _token(),
+    )
+    states = [state for versions in result["versions"].values() for state in versions.values()]
+    counts = {state: states.count(state) for state in ("admitted", "pending", "rejected", "withdrawn")}
+    click.echo(f"refreshed {result['channel']} at {result['index_commit']}")
+    click.echo(
+        f"{counts['admitted']} admitted, {counts['pending']} pending, "
+        f"{counts['rejected']} rejected, {counts['withdrawn']} withdrawn"
+    )
+
+
+@cli.command()
+@click.argument("name")
+@click.argument("step")
+@click.argument("version")
+def approve(name, step, version):
+    """Approve a pending VERSION of the channel NAME's STEP (admin)."""
+    if not _VERSION_RE.fullmatch(version):
+        _fail("VERSION must be MAJOR.MINOR.PATCH")
+    from gbcli.utils.gbserver import channel_approve
+
+    _call(
+        f"approve {step} {version} of channel {name!r}",
+        lambda token: channel_approve(token, name, step, version),
+        _token(),
+    )
+    click.echo(f"approved {name} {step} {version}")
+
+
+@cli.command()
+@click.argument("name")
+@click.argument("step")
+@click.argument("version")
+@click.option("--reason", required=True, help="Why the version is withdrawn.")
+def withdraw(name, step, version, reason):
+    """Withdraw VERSION of the channel NAME's STEP, with a reason (admin)."""
+    if not _VERSION_RE.fullmatch(version):
+        _fail("VERSION must be MAJOR.MINOR.PATCH")
+    from gbcli.utils.gbserver import channel_withdraw
+
+    _call(
+        f"withdraw {step} {version} of channel {name!r}",
+        lambda token: channel_withdraw(token, name, step, version, reason),
+        _token(),
+    )
+    click.echo(f"withdrawn {name} {step} {version} ({reason})")
+
+
+@cli.command()
+@click.argument("name")
+def status(name):
+    """Print the channel NAME's versions and their admission state (admin)."""
+    from gbcli.utils.gbserver import channel_status
+
+    result = _call(
+        f"read the status of channel {name!r}",
+        lambda token: channel_status(token, name),
+        _token(),
+    )
+    click.echo(f"channel {result['channel']} at {result['index_commit']}")
+    for step, versions in sorted(result["versions"].items()):
+        click.echo(f"{step}:")
+        for version, state in sorted(versions.items()):
+            click.echo(f"  {version} {state}")

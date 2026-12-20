@@ -381,6 +381,135 @@ def list_git_records(uri: str) -> List[str]:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def resolve_head(
+    uri: str,
+    credential: Optional[GitToken] = None,
+    anonymous: bool = False,
+) -> str:
+    """The commit at the tip of the default branch of the repo at ``uri``.
+
+    Read with ``git ls-remote``, through the same URL and credential
+    attempts as :meth:`CatalogueStore.fetch`.
+
+    Args:
+        uri: The repo uri (``git+https``, ``git+ssh``, ``git+file`` or ``git+http`` on
+            loopback hosts only).
+        credential: As for :meth:`CatalogueStore.fetch`.
+        anonymous: As for :meth:`CatalogueStore.fetch`.
+
+    Returns:
+        The head commit, 40 lowercase hex.
+
+    Raises:
+        FetchError: If the repo cannot be reached.
+    """
+    work = Path(tempfile.mkdtemp(prefix="gb-records-"))
+    try:
+        errors: List[str] = []
+        for label, url, env in _fetch_urls(uri, credential, anonymous):
+            try:
+                out = _run_git(["ls-remote", "--", url, "HEAD"], work, env)
+            except FetchError as exc:
+                errors.append(f"{label}: {exc}")
+                continue
+            for line in out.decode("utf-8", "replace").splitlines():
+                commit, _, name = line.partition("\t")
+                if name.strip() == "HEAD" and len(commit) == 40:
+                    return commit.lower()
+            raise FetchError(f"no HEAD at {uri}")
+        raise FetchError("; ".join(errors) or f"cannot reach {uri}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def list_git_tags(
+    uri: str,
+    credential: Optional[GitToken] = None,
+    anonymous: bool = False,
+) -> List[str]:
+    """List the tag names of the repo at ``uri`` (``--refs``, so no peeled).
+
+    Read with ``git ls-remote``, through the same URL and credential
+    attempts as :meth:`CatalogueStore.fetch`.
+
+    Args:
+        uri: The repo uri (``git+https``, ``git+ssh``, ``git+file`` or ``git+http`` on
+            loopback hosts only).
+        credential: As for :meth:`CatalogueStore.fetch`.
+        anonymous: As for :meth:`CatalogueStore.fetch`.
+
+    Returns:
+        The tag names, sorted.
+
+    Raises:
+        FetchError: If the repo cannot be reached.
+    """
+    work = Path(tempfile.mkdtemp(prefix="gb-records-"))
+    try:
+        errors: List[str] = []
+        for label, url, env in _fetch_urls(uri, credential, anonymous):
+            try:
+                out = _run_git(["ls-remote", "--tags", "--refs", url], work, env)
+            except FetchError as exc:
+                errors.append(f"{label}: {exc}")
+                continue
+            names = []
+            for line in out.decode("utf-8", "replace").splitlines():
+                _commit, _, name = line.partition("\t")
+                name = name.strip()
+                if name.startswith("refs/tags/"):
+                    names.append(name[len("refs/tags/") :])
+            return sorted(names)
+        raise FetchError("; ".join(errors) or f"cannot reach {uri}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def fetch_commit_tree(uri: str, commit: str, target: Path) -> None:
+    """Fetch the tree of ``commit`` of the repo at ``uri`` into ``target``.
+
+    The same fetch as :meth:`CatalogueStore.fetch`, but the tree lands where
+    the caller wants it (a channel cache directory, say) instead of the
+    store's own layout.  Nothing is fetched twice: an existing ``target``
+    wins.
+
+    Args:
+        uri: The repo uri (``git+https``, ``git+ssh``, ``git+file`` or ``git+http`` on
+            loopback hosts only).
+        commit: The commit whose tree is fetched.
+        target: The directory the tree is installed in.
+
+    Raises:
+        FetchError: If the commit cannot be fetched.
+    """
+    target = Path(target)
+    if target.is_dir():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(dir=target.parent, prefix=".fetch-"))
+    try:
+        errors: List[str] = []
+        for label, url, env in _fetch_urls(uri):
+            try:
+                CatalogueStore._fetch_from(url, env, work, commit)
+            except FetchError as exc:
+                errors.append(f"{label}: {exc}")
+                shutil.rmtree(work, ignore_errors=True)
+                work.mkdir()
+                continue
+            shutil.rmtree(work / ".git", ignore_errors=True)
+            try:
+                os.rename(work, target)
+            except OSError:
+                # Another process installed the same tree first: keep theirs.
+                if not target.is_dir():
+                    raise
+            return
+        raise FetchError("; ".join(errors) or "no way to fetch")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def bundle_key(digest: str) -> str:
     """The store key of a pinned digest: ``sha256:<hex>`` -> ``sha256-<hex>``."""
     return digest.replace(":", "-", 1)
