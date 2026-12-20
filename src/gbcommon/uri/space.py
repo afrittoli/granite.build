@@ -7,6 +7,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict, Iterable, Iterator, List, Optional, Self, Tuple
 from urllib.parse import ParseResult, unquote, urlparse
 
@@ -190,8 +191,11 @@ class SpaceURI(URI):
     ) -> Optional[URI]:
         """Resolve the catalogue part of a ``steps/`` URI, if any.
 
-        A qualified ``steps/<catalogue>:<step>[@<major>][/<rest>]`` searches
-        only the catalogue whose record names the namespace.  An unqualified
+        A qualified ``steps/<catalogue>:<step>[@<major>][/<rest>]`` whose
+        namespace names a channel the space subscribes to resolves through
+        the space's channel pool (the channel's index at the commit the
+        space accepted); any other qualified reference searches only the
+        catalogue whose record names the namespace.  An unqualified
         ``steps/<step>[@<major>][/<rest>]`` never searches the space's pinned
         catalogues: only a build's ``--with-step`` override or recipe pin
         applies, and the caller then resolves the space's own steps (legacy
@@ -202,10 +206,10 @@ class SpaceURI(URI):
             uristr: The whole URI, for messages.
 
         Returns:
-            The step's URI, or ``None`` when no qualified catalogue or build
-            overlay serves it (the caller falls back to the space's own
-            steps; a qualified URI that names a catalogue never falls
-            back, it raises).
+            The step's URI, or ``None`` when no subscribed channel,
+            qualified catalogue or build overlay serves it (the caller falls
+            back to the space's own steps; a qualified URI that names a
+            channel or a catalogue never falls back, it raises).
 
         Raises:
             ValueError: If the namespace is invalid, a qualified URI's
@@ -213,9 +217,12 @@ class SpaceURI(URI):
             mapping, the step has no implementation for the active env, or two
             equally specific implementations admit it.
         """
+        channels = SpaceURI.current_channels()
         pool = getattr(SpaceURI._thread_local, "catalogues", None)
         after = SpaceURI._steps_suffix(uri_suffix)
-        if pool is None or after is None:
+        if after is None:
+            return None
+        if pool is None and channels is None:
             return None
 
         # Check if the first segment contains a ':' (qualified syntax)
@@ -234,11 +241,23 @@ class SpaceURI(URI):
                 )
             # Rebuild the 'after' for the step part
             after = step_rest + ("/" + "/".join(after.split("/")[1:]) if "/" in after else "")
+            # A namespace naming a channel the space subscribes to resolves
+            # through the channel pool, before any pinned catalogue and
+            # before the reserved-name refusal: the project channel is the
+            # subscribed channel ``gb``.
+            if channels is not None and channels.subscribes_to(namespace):
+                return SpaceURI._resolve_channel_step(
+                    channels, namespace, after, uristr
+                )
+            if pool is None:
+                return None
             return SpaceURI._resolve_qualified_catalogue_step(
                 namespace, after, uristr, pool
             )
         # Unqualified syntax: only the build's overlays, never the space's
         # pinned catalogues; the caller resolves the space's own steps.
+        if pool is None:
+            return None
         return SpaceURI._resolve_unqualified_catalogue_step(after, uristr, pool)
 
     @staticmethod
@@ -311,6 +330,134 @@ class SpaceURI(URI):
         raise ValueError(
             f"Unresolvable space uri : no step name matched in catalogue {namespace!r} of space {space_name!r}"
         )
+
+    @staticmethod
+    def _resolve_channel_step(
+        pool, channel: str, after: str, uristr: str
+    ) -> URI:
+        """Resolve a qualified ``steps/<channel>:<step>[@<major>][/<rest>]``.
+
+        The namespace names a channel the space subscribes to; the step
+        resolves through the channel's pool, at the versions the index the
+        space accepted offers.  The longest step name is tried first; a
+        shorter one is tried only when the channel serves no step of the
+        longer name (the remainder is then a sub-asset path inside the
+        step).  A channel reference never falls back to ``base_uris``.
+
+        Args:
+            pool: The ``ChannelPool`` of the space's subscriptions.
+            channel: The channel's name (the namespace of the reference).
+            after: The step part of the URI (e.g. ``eval/score@1/foo``).
+            uristr: The whole URI, for messages.
+
+        Returns:
+            The step's URI.
+
+        Raises:
+            ValueError: If no candidate name resolves; when every name
+                misses, the first (longest name) failure is re-raised, so
+                the message names the channel's offered and admitted
+                versions.  A ``CatalogueError`` from the pool's lookup
+                propagates as-is (it is already a ``ValueError``).
+        """
+        failure: Optional[ValueError] = None
+        for name, major, rest in SpaceURI._iter_step_name_major_rest(after, uristr):
+            try:
+                hit = pool.lookup(channel, name, major, None, None)
+            except ValueError as exc:
+                # CatalogueError is already a ValueError; remember the
+                # longest name's failure for when every candidate misses.
+                if failure is None:
+                    failure = exc
+                continue
+            return SpaceURI._channel_hit_uri(hit, rest, uristr)
+        if failure is not None:
+            raise failure
+        raise ValueError(f"Unresolvable space uri : {uristr}")
+
+    @staticmethod
+    def _channel_hit_uri(hit, rest: str, uristr: str) -> URI:
+        """Build the file URI of a channel hit and record its provenance.
+
+        Picks the implementation directory that admits the active env
+        (:meth:`_channel_implementation`), appends the sub-asset ``rest``
+        inside it, and records the lineage, step directory and tree root
+        for ``uristr``, as a catalogue hit records them.
+
+        Args:
+            hit: The ``ChannelHit`` for the step.
+            rest: The sub-asset path below the step (empty for a bare URI).
+            uristr: The whole URI, for messages and provenance keys.
+
+        Returns:
+            The step's file URI.
+
+        Raises:
+            ValueError: If the implementation has no admitting directory, or
+                ``rest`` escapes it / does not exist.
+        """
+        step_dir, template = SpaceURI._channel_implementation(hit)
+        uri = SpaceURI._step_uri_from_dir(step_dir, rest)
+        if uri is None:
+            raise ValueError(f"Unresolvable space uri : {uristr}")
+        SpaceURI._thread_local.catalogue_lineage = {
+            **getattr(SpaceURI._thread_local, "catalogue_lineage", {}),
+            uristr: hit.lineage(),
+        }
+        # For an implementation that has only a step-template.yaml, what
+        # the server needs to render its step.yaml when it serves the
+        # step (Step._render_step_template): the template, the tree its
+        # gb-includes resolve in, and the image reference.
+        if template is not None:
+            SpaceURI._thread_local.catalogue_step_templates = {
+                **getattr(SpaceURI._thread_local, "catalogue_step_templates", {}),
+                uristr: template,
+            }
+        # The step's directory in the channel's step tree, for callers that
+        # need its definition.yaml (the build-time config validation).
+        SpaceURI._thread_local.catalogue_step_dirs = {
+            **getattr(SpaceURI._thread_local, "catalogue_step_dirs", {}),
+            uristr: str(hit.path),
+        }
+        # The step tree's root, for copying the step's shared files.
+        SpaceURI._thread_local.catalogue_roots = {
+            **getattr(SpaceURI._thread_local, "catalogue_roots", {}),
+            uristr: str(hit.tree),
+        }
+        return uri
+
+    @staticmethod
+    def _channel_implementation(hit) -> Tuple[Path, Optional[dict]]:
+        """Pick the implementation dir of a channel step that admits the env.
+
+        Adapts the channel hit to what :meth:`_catalogue_implementation`
+        reads from a catalogue hit — the step's name, major and declared
+        images, its directory in the channel's verified step tree, and the
+        tree itself as the render root — so the same env gate, specificity
+        ranking and step-template rendering apply to a channel step.
+
+        Args:
+            hit: The ``ChannelHit`` for the step.
+
+        Returns:
+            ``(implementation directory, render record)``, the render record
+            None unless the implementation holds only a
+            ``step-template.yaml``.
+
+        Raises:
+            ValueError: If none, or several equally specific ones, admit the
+                env, or a template cannot be rendered.
+        """
+        view = SimpleNamespace(
+            step=SimpleNamespace(name=hit.step, major=hit.major, images=hit.images),
+            step_dir=hit.path,
+            catalogue=SimpleNamespace(
+                root=hit.tree,
+                entry=SimpleNamespace(key=hit.channel, uri=hit.repository),
+                record=None,
+            ),
+        )
+        return SpaceURI._catalogue_implementation(view, hit.step)
 
     @staticmethod
     def _iter_step_name_major_rest(
@@ -578,6 +725,22 @@ class SpaceURI(URI):
     def current_catalogues(cls):
         """The ``CataloguePool`` in force on this thread, or None."""
         return getattr(cls._thread_local, "catalogues", None)
+
+    @classmethod
+    def set_channels(cls, pool) -> None:
+        """Set the space's channel subscriptions (a ``ChannelPool``), or None.
+
+        A qualified ``space://steps/<channel>:<step>`` whose namespace names
+        one of the subscriptions resolves through the pool; the recorded
+        lineage and step directories of earlier lookups are kept (a
+        catalogue pool set alongside may still be reading them).
+        """
+        cls._thread_local.channels = pool
+
+    @classmethod
+    def current_channels(cls):
+        """The ``ChannelPool`` in force on this thread, or None."""
+        return getattr(cls._thread_local, "channels", None)
 
     @classmethod
     def catalogue_lineage(cls, uristr: str) -> Optional[Dict]:
@@ -1661,8 +1824,10 @@ class SpaceURI(URI):
     def set_baseuris(cls, base_uris: List[str], space_secrets: dict):
         cls._thread_local.space_secrets = space_secrets
         cls._thread_local.base_uris = base_uris
-        # A new space starts with no catalogues; set_catalogues adds them.
+        # A new space starts with no catalogues; set_catalogues adds them,
+        # and with no channel subscriptions; set_channels adds those.
         cls._thread_local.catalogues = None
+        cls._thread_local.channels = None
         cls._thread_local.catalogue_lineage = {}
         cls._thread_local.catalogue_step_dirs = {}
         cls._thread_local.catalogue_step_templates = {}

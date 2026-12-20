@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""The channel pool: channel-qualified resolution, narrowing, locks, lineage.
+
+Channel and step repos are working git repos under ``git+file://`` URIs,
+signed with keys from :func:`gbcommon.catalogue.signing.generate_keypair`,
+as in ``test_channel_cache.py``; nothing here touches the network.
+"""
+
+from pathlib import Path
+from urllib.parse import urlparse
+
+import pytest
+import yaml
+from libgbtest.catalogue import release_channel, release_step
+
+from gbcommon.catalogue.lockfile import LockEntry
+from gbcommon.catalogue.signing import public_key_fingerprint
+from gbcommon.uri.space import SpaceURI
+from gbcommon.uri.uri import URI
+from gbserver.catalogue.channel_cache import ADMITTED, PENDING, ChannelCache
+from gbserver.catalogue.channel_pool import ChannelPool
+from gbserver.catalogue.channels_config import (
+    AcceptedChannel,
+    ChannelGate,
+    Narrow,
+    SpaceChannel,
+    parse_accepted_channels,
+    parse_space_channels,
+    project_channel,
+)
+from gbserver.catalogue.errors import CatalogueError
+from gbserver.catalogue.semver_range import parse as parse_range
+
+pytestmark = pytest.mark.standalone
+
+STEP = "eval/score"
+SPACE = "demo"
+
+
+def _step_repo(tmp_path: Path, step: str = STEP, versions=()):
+    """A step repo whose every release carries a bash implementation.
+
+    Each version's tree holds ``<step>/definition.yaml`` and a
+    ``bash-v<major>`` implementation whose ``step.yaml`` implements the step
+    at that major and admits the ``Bash`` env, plus a marker naming the
+    version, so one release's resolution is told apart from another's.
+    """
+    released = release_step(tmp_path, step=step, versions=())
+    for version in versions:
+        major = int(version.split(".")[0])
+        impl = released.work / step / f"bash-v{major}"
+        impl.mkdir(parents=True, exist_ok=True)
+        (impl / "step.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": step.rsplit("/", 1)[-1],
+                    "version": "v1",
+                    "type": "custom",
+                    "implements": f"{step}@{major}",
+                    "environment_configs": {"Bash": {}},
+                }
+            )
+        )
+        (impl / "marker.txt").write_text(f"{step}:{version}")
+        released.release(version)
+    return released
+
+
+def _publish(channel, step, spec):
+    """Publish an index distributing ``step`` with the step spec (``spec``)."""
+    return channel.publish(
+        channel.index([step.repository_entry(steps={STEP: spec})]),
+        keys={public_key_fingerprint(step.public_key.read_bytes()): step.public_key},
+    )
+
+
+def _accepted(channel, gate=None):
+    """The channel as an ``accepted_channels`` entry, parsed and checked."""
+    entry = {
+        "name": channel.name,
+        "uri": channel.uri,
+        "keys": [channel.fingerprint],
+    }
+    if gate is not None:
+        entry["gate"] = gate
+    return parse_accepted_channels([entry])[0]
+
+
+def _pool(
+    tmp_path: Path,
+    step,
+    spec,
+    gate=None,
+    narrow=None,
+    space: str = SPACE,
+):
+    """A refreshed cache and the pool of a space subscribing to the channel.
+
+    The channel publishes ``spec`` (the step's index entry), the cache
+    refreshes it, the space accepts the index, and the pool subscribes to
+    the channel, narrowed by ``narrow`` when given.
+    """
+    channel = release_channel(tmp_path)
+    _publish(channel, step, spec)
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate=gate)
+    cache.refresh(accepted, [accepted])
+    cache.update_space(space, channel.name)
+    pool = ChannelPool(space, [SpaceChannel(name=channel.name, narrow=narrow)], cache)
+    return pool, channel, accepted, cache
+
+
+def test_lookup_picks_the_newest_admitted_version(tmp_path: Path) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0", "1.1.0"))
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0", "1.1.0"]}, gate={"auto_admit": ">=1"}
+    )
+
+    hit = pool.lookup(channel.name, STEP, 1)
+
+    assert hit.channel == channel.name
+    assert hit.step == STEP
+    assert hit.version == "1.1.0"
+    assert hit.major == 1
+    assert hit.repository == step.uri
+    assert len(hit.commit) == 40
+    assert hit.content_hash.startswith("sha256:")
+    # The hit carries the local checkout of the step tree at that commit,
+    # its content hash verified: the marker names the picked release.
+    assert (hit.path / "definition.yaml").is_file()
+    assert (hit.path / "bash-v1" / "marker.txt").read_text() == f"{STEP}:1.1.0"
+    assert hit.tree / STEP == hit.path
+
+
+def test_lookup_filters_by_major_and_requirement(tmp_path: Path) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0", "1.1.0", "2.0.0"))
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path,
+        step,
+        {"versions": ["1.0.0", "1.1.0", "2.0.0"]},
+        # hold_majors off, or the gate never admits the second major.
+        gate={"auto_admit": ">=1", "hold_majors": False},
+    )
+
+    assert pool.lookup(channel.name, STEP).version == "2.0.0"
+    assert pool.lookup(channel.name, STEP, 1).version == "1.1.0"
+    assert pool.lookup(channel.name, STEP, 2).version == "2.0.0"
+    assert pool.lookup(channel.name, STEP, 1, "<1.1").version == "1.0.0"
+    assert pool.lookup(channel.name, STEP, 1, ">=1.1").version == "1.1.0"
+
+
+def test_lookup_refuses_a_channel_the_space_does_not_subscribe_to(
+    tmp_path: Path,
+) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0"]}, gate={"auto_admit": ">=1"}
+    )
+
+    with pytest.raises(CatalogueError, match="subscribes to no channel") as refused:
+        pool.lookup("other", STEP, 1)
+    # The error names the subscriptions.
+    assert channel.name in str(refused.value)
+
+
+def test_lookup_honours_the_space_narrowing(tmp_path: Path) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0", "2.0.0"))
+    narrow = Narrow(steps=(STEP,), caps={STEP: parse_range("<2")})
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path,
+        step,
+        {"versions": ["1.0.0", "2.0.0"]},
+        gate={"auto_admit": ">=1", "hold_majors": False},
+        narrow=narrow,
+    )
+
+    # The cap keeps the lookup off 2.0.0, whatever the gate admitted.
+    assert pool.lookup(channel.name, STEP).version == "1.0.0"
+    with pytest.raises(CatalogueError, match="no version of"):
+        pool.lookup(channel.name, STEP, 2)
+
+    # A step outside the narrowing's steps list is no candidate either.
+    with pytest.raises(CatalogueError, match="no version of"):
+        pool.lookup(channel.name, "train/other", 1)
+
+
+def test_lookup_reads_the_index_the_space_accepted(tmp_path: Path) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    pool, channel, accepted, cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0"]}, gate={"auto_admit": ">=1"}
+    )
+
+    # A newer release is published and the server refreshes, but the space
+    # still accepts the old index: the lookup offers 1.0.0 only.
+    step.release("1.1.0")
+    _publish(channel, step, {"versions": ["1.0.0", "1.1.0"]})
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name)[STEP]["1.1.0"] == ADMITTED
+    assert pool.lookup(channel.name, STEP, 1).version == "1.0.0"
+
+    # Once the space accepts the new index, the lookup moves with it.
+    cache.update_space(SPACE, channel.name)
+    assert pool.lookup(channel.name, STEP, 1).version == "1.1.0"
+
+
+def test_no_candidate_error_names_offered_and_admitted(tmp_path: Path) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0", "2.0.0"))
+    # manual_approval: the held-back new major waits instead of being
+    # rejected, so it is offered but not admitted.
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path,
+        step,
+        {"versions": ["1.0.0", "2.0.0"]},
+        gate={"auto_admit": ">=1", "manual_approval": True},
+    )
+    assert pool.cache.admission(channel.name)[STEP]["2.0.0"] == PENDING
+
+    with pytest.raises(CatalogueError, match="no version of") as refused:
+        pool.lookup(channel.name, STEP, 2)
+    message = str(refused.value)
+    assert f"no version of {channel.name}/{STEP}@2 in this space" in message
+    assert f"channel {channel.name} offers [1.0.0, 2.0.0]" in message
+    assert "admitted [1.0.0]" in message
+    assert "gb space channels update / gb channel approve" in message
+
+
+def test_a_locked_version_is_used_when_still_a_candidate(tmp_path: Path) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0", "1.1.0"))
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0", "1.1.0"]}, gate={"auto_admit": ">=1"}
+    )
+
+    fresh = pool.lookup(channel.name, STEP, 1, "<1.1")
+    locked = LockEntry(
+        version=fresh.version,
+        commit=fresh.commit,
+        content_hash=fresh.content_hash,
+        repository=fresh.repository,
+    )
+    # The lock pins 1.0.0 even though 1.1.0 is the newest candidate.
+    hit = pool.lookup(channel.name, STEP, 1, None, locked)
+    assert hit.version == "1.0.0"
+    assert (hit.path / "bash-v1" / "marker.txt").read_text() == f"{STEP}:1.0.0"
+
+
+def test_a_locked_withdrawn_version_errors_naming_the_withdrawal(
+    tmp_path: Path,
+) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0", "1.1.0"))
+    pool, channel, _accepted_channel, cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0", "1.1.0"]}, gate={"auto_admit": ">=1"}
+    )
+    fresh = pool.lookup(channel.name, STEP, 1, "<1.1")
+    locked = LockEntry(
+        version=fresh.version,
+        commit=fresh.commit,
+        content_hash=fresh.content_hash,
+        repository=fresh.repository,
+    )
+
+    cache.withdraw(channel.name, STEP, "1.0.0", "broken upstream")
+    with pytest.raises(CatalogueError, match="withdrawn") as refused:
+        pool.lookup(channel.name, STEP, 1, None, locked)
+    assert "broken upstream" in str(refused.value)
+
+
+def test_a_lock_that_no_longer_matches_errors_naming_the_lock(
+    tmp_path: Path,
+) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0", "1.1.0"))
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0", "1.1.0"]}, gate={"auto_admit": ">=1"}
+    )
+
+    # A version the channel no longer offers the space.
+    gone = LockEntry(
+        version="1.2.0",
+        commit="0" * 40,
+        content_hash="sha256:" + "0" * 64,
+        repository=step.uri,
+    )
+    with pytest.raises(CatalogueError, match="the lock pins"):
+        pool.lookup(channel.name, STEP, 1, None, gone)
+
+    # The right version with a content hash the release record contradicts.
+    fresh = pool.lookup(channel.name, STEP, 1, "<1.1")
+    wrong_hash = LockEntry(
+        version=fresh.version,
+        commit=fresh.commit,
+        content_hash="sha256:" + "0" * 64,
+        repository=fresh.repository,
+    )
+    with pytest.raises(CatalogueError, match="the lock pins") as refused:
+        pool.lookup(channel.name, STEP, 1, None, wrong_hash)
+    assert "content hash" in str(refused.value)
+
+
+def test_lookup_verifies_the_content_hash_of_the_step_tree(
+    tmp_path: Path,
+) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0"]}, gate={"auto_admit": ">=1"}
+    )
+    first = pool.lookup(channel.name, STEP, 1)
+
+    # Tamper with the stored step tree: the lookup must refuse the release
+    # whose content hash no longer verifies.
+    (first.path / "bash-v1" / "marker.txt").write_text("tampered")
+    with pytest.raises(CatalogueError, match="does not verify"):
+        pool.lookup(channel.name, STEP, 1)
+
+
+def test_the_space_accepted_no_index_yet(tmp_path: Path) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    # The space never accepted an index of the channel.
+    pool = ChannelPool(SPACE, [SpaceChannel(name=channel.name)], cache)
+
+    with pytest.raises(CatalogueError, match="accepted no index"):
+        pool.lookup(channel.name, STEP, 1)
+
+
+def test_the_project_channel_is_accepted_by_default() -> None:
+    """The ``gb`` namespace needs no configured accepted channel to subscribe."""
+    subscriptions = parse_space_channels([{"name": "gb"}], [project_channel()])
+    assert subscriptions[0].name == "gb"
+    built = project_channel()
+    assert isinstance(built, AcceptedChannel)
+    assert built.gate == ChannelGate(
+        auto_admit=parse_range(">=1"), manual_approval=True
+    )
+
+
+def _resolve(uri: str, env: str = "Bash"):
+    """Resolve ``uri`` under an env class, as a build's targetstep does."""
+    with SpaceURI.with_current_env_class_name(env):
+        return URI.get_uri(uri)
+
+
+def _path(resolved) -> Path:
+    return Path(urlparse(resolved.uri.geturl()).path)
+
+
+@pytest.fixture(autouse=True)
+def _reset_space_uri():
+    yield
+    SpaceURI.set_channels(None)
+    SpaceURI.set_baseuris(["file:"], {})
+
+
+def test_a_subscribed_channel_reference_resolves_and_records_lineage(
+    tmp_path: Path,
+) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0", "1.1.0"))
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0", "1.1.0"]}, gate={"auto_admit": ">=1"}
+    )
+    hit = pool.lookup(channel.name, STEP, 1)
+    base = tmp_path / "base"
+    base.mkdir()
+    SpaceURI.set_baseuris([base.as_uri()], {})
+    SpaceURI.set_channels(pool)
+
+    uristr = f"space://steps/{channel.name}:{STEP}@1"
+    resolved = _resolve(uristr)
+
+    # The reference resolves to the picked release's implementation.
+    assert (_path(resolved) / "marker.txt").read_text() == f"{STEP}:1.1.0"
+    # The lineage targetstep records names the channel resolution.
+    lineage = SpaceURI.catalogue_lineage(uristr)
+    assert lineage["resolution"] == "channel"
+    assert lineage["channel"] == channel.name
+    assert lineage["step"] == STEP
+    assert lineage["major"] == 1
+    assert lineage["version"] == "1.1.0"
+    assert lineage["commit"] == hit.commit
+    assert lineage["content_hash"] == hit.content_hash
+    # The definition dir and the tree root are recorded for the build, as
+    # for a catalogue step (TargetStep loads the definition and copies the
+    # shared files from them).
+    assert SpaceURI.catalogue_step_dir(uristr) == str(hit.path)
+    assert SpaceURI.catalogue_root(uristr) == str(hit.tree)
+
+
+def test_the_project_channel_namespace_resolves_before_the_reserved_refusal(
+    tmp_path: Path,
+) -> None:
+    """A subscribed ``gb`` channel resolves through the channel pool.
+
+    The reserved-name refusal only applies to a namespace no subscribed
+    channel claims: the project channel is the subscribed channel ``gb``,
+    so a ``space://steps/gb:<step>`` reference resolves when the space
+    subscribes to it.
+    """
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    channel = release_channel(tmp_path, name="gb")
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    # The project channel's accepted config is built in; the test channel
+    # stands in for it with its own repo and keys.
+    accepted = AcceptedChannel(
+        name="gb",
+        uri=channel.uri,
+        keys=(channel.fingerprint,),
+        gate=ChannelGate(auto_admit=parse_range(">=1")),
+    )
+    cache.refresh(accepted, [accepted])
+    cache.update_space(SPACE, "gb")
+    pool = ChannelPool(SPACE, [SpaceChannel(name="gb")], cache)
+    base = tmp_path / "base"
+    base.mkdir()
+    SpaceURI.set_baseuris([base.as_uri()], {})
+    SpaceURI.set_channels(pool)
+
+    resolved = _resolve(f"space://steps/gb:{STEP}@1")
+    assert (_path(resolved) / "marker.txt").read_text() == f"{STEP}:1.0.0"
+    assert SpaceURI.catalogue_lineage(f"space://steps/gb:{STEP}@1")["channel"] == "gb"
+
+
+def test_an_unsubscribed_channel_keeps_the_catalogue_path(tmp_path: Path) -> None:
+    """A namespace no subscribed channel claims falls back to catalogues."""
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0"]}, gate={"auto_admit": ">=1"}
+    )
+    base = tmp_path / "base"
+    (base / "steps" / "s").mkdir(parents=True)
+    (base / "steps" / "s" / "step.yaml").write_text(
+        yaml.safe_dump({"name": "s", "environment_configs": {"Bash": {}}})
+    )
+    (base / "steps" / "s" / "marker.txt").write_text("base:s")
+    SpaceURI.set_baseuris([base.as_uri()], {})
+    # A channel pool is in force, but the space subscribes to no channel
+    # the reference names: nothing changes for the unqualified step.
+    SpaceURI.set_channels(pool)
+
+    resolved = _resolve("space://steps/s")
+    assert (_path(resolved) / "marker.txt").read_text() == "base:s"

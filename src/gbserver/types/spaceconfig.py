@@ -30,3 +30,8 @@ class SpaceConfig(Config):
     catalogue_mappings_locked: bool = False
     """Refuse a build's ``--catalogue`` mapping that differs from this space's
     ``catalogue_mappings:`` default for the same namespace."""
+    channels: Optional[List[Dict[str, Any]]] = Field(default=None)
+    """The channels the space subscribes to, served from the server's channel
+    cache at the index commits the space accepted; each is
+    ``{name, priority, schedule, narrow}`` (see
+    ``gbserver.catalogue.channels_config.parse_space_channels``)."""

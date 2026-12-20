@@ -15,7 +15,11 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Self, Union
 from urllib.parse import urlparse
 
-from gbcommon.catalogue.mappings import CatalogueMappingError, parse_catalogue_flag
+from gbcommon.catalogue.mappings import (
+    RESERVED_CATALOGUE_NAME,
+    CatalogueMappingError,
+    parse_catalogue_flag,
+)
 from gbcommon.types.constants import get_gb_home_dir
 from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
@@ -26,6 +30,13 @@ from gbserver.catalogue import (
     CatalogueResolver,
     catalogue_settings,
     parse_catalogue_entries,
+)
+from gbserver.catalogue.channel_cache import ChannelCache
+from gbserver.catalogue.channel_pool import ChannelPool
+from gbserver.catalogue.channels_config import (
+    accepted_channels,
+    parse_space_channels,
+    project_channel,
 )
 from gbserver.spaces.db_space import (
     is_db_uri,
@@ -301,6 +312,7 @@ class Space:
 
             SpaceURI.set_baseuris(base_uris=base_uris, space_secrets=self.secrets)
             self._set_catalogues()
+            self._set_channels()
             Assetstore.load_assetstores_from_dir(tmppath, secrets=self.secrets)
         finally:
             # Nothing reads the checkout after construction: space.yaml is parsed
@@ -385,6 +397,41 @@ class Space:
         )
         pool.load_records()
         SpaceURI.set_catalogues(pool)
+
+    def _set_channels(self: Self) -> None:
+        """Subscribe the space to its ``channels:`` for step resolution.
+
+        Every subscription must name a channel the deployment accepts; the
+        project channel ``gb`` is accepted as-is, its accepted config built
+        in (:func:`project_channel`), unless the deployment configures it
+        with keys of its own.  The subscriptions are served from the
+        server's channel cache, at the index commits the space accepted —
+        a space that accepted no index of a channel it subscribes to fails
+        the first build that resolves a step from it, naming the update to
+        run.
+        """
+        listed = self.space_config.channels
+        if not listed:
+            return
+        accepted = accepted_channels()
+        if not any(entry.name == RESERVED_CATALOGUE_NAME for entry in accepted):
+            # The project channel's accepted config is built in: a
+            # deployment configures it only to pin its own keys.
+            accepted = [*accepted, project_channel()]
+        try:
+            subscriptions = parse_space_channels(listed, accepted)
+        except ValueError as exc:
+            raise CatalogueError(
+                "channels",
+                f"space {self.space_config.name}: {exc}",
+            ) from exc
+        SpaceURI.set_channels(
+            ChannelPool(
+                self.space_config.name,
+                subscriptions,
+                ChannelCache.from_settings(),
+            )
+        )
 
     def unpack_dir(self: Self) -> Path:
         """This space's private dir for its unpacked db:// snapshots."""
