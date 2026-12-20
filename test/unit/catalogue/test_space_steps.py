@@ -26,7 +26,7 @@ from gbcommon.catalogue.mappings import (
     load_catalogue_mappings,
 )
 from gbcommon.uri.space import SpaceURI
-from gbcommon.uri.uri import URI
+from gbcommon.uri.uri import URI, UndefinedSpaceVariable
 from gbserver.build.build import Build
 from gbserver.build.space import Space
 from gbserver.build.targetstep import _step_resolution
@@ -176,6 +176,62 @@ def test_allow_keeps_space_steps_validator_and_monitor_refs():
     settings = GBServerDeploymentSettings(catalogue_space_steps="allow")
     with override_catalogue_settings(settings):
         reject_host_file_uri("space://steps/mystep", "validator_uri")
+
+
+def test_refuse_reports_an_undefined_space_variable_as_a_value_error(monkeypatch):
+    """Under refuse, a ref using an undefined space variable is a ValueError.
+
+    The refusal renders the reference with the same strict ``fill_template``
+    the resolver uses, so a ref naming a variable the space doesn't define
+    fails that render -- which would otherwise escape as a RuntimeError (or
+    an UndefinedSpaceVariable), not the ValueError ``reject_host_file_uri``
+    documents. The refusal stands, as a ValueError naming the field and the
+    undefined variable.
+    """
+    monkeypatch.setattr(
+        URI,
+        "get_space_config",
+        lambda: {"space": {"name": "sp", "variables": {"steps": "steps"}}},
+    )
+    settings = GBServerDeploymentSettings(catalogue_space_steps="refuse")
+    with override_catalogue_settings(settings):
+        for field in ("validator_uri", "monitor ref"):
+            with pytest.raises(ValueError, match=f"{field} .*undefined_step"):
+                reject_host_file_uri(
+                    "space://{{ space.variables.steps }}"
+                    "/{{ space.variables.undefined_step }}",
+                    field,
+                )
+
+
+def test_refuse_wraps_an_undefined_space_variable_error(monkeypatch):
+    """An UndefinedSpaceVariable raised by the render is wrapped the same way.
+
+    The render can fail the variable check before it fails the fill; that
+    exception is a ValueError already, but without the field name, so it is
+    re-raised with the field and the variable named too.
+    """
+    monkeypatch.setattr(
+        URI,
+        "get_space_config",
+        lambda: {"space": {"name": "sp", "variables": {"steps": "steps"}}},
+    )
+
+    def _raise(templ, data, strict=False):
+        raise UndefinedSpaceVariable(
+            "URI uses the space variable(s) undefined_step, which space 'sp' "
+            "does not define"
+        )
+
+    monkeypatch.setattr(
+        "gbserver.types.buildconfig.fill_template", _raise
+    )
+    settings = GBServerDeploymentSettings(catalogue_space_steps="refuse")
+    with override_catalogue_settings(settings):
+        with pytest.raises(ValueError, match="monitor ref .*undefined_step"):
+            reject_host_file_uri(
+                "space://{{ space.variables.undefined_step }}", "monitor ref"
+            )
 
 
 # -- catalogue_space_steps: build validation ----------------------------------

@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from gbcommon.uri.env import is_relative_env_uri
 from gbcommon.uri.space import GBSPACE_SCHEME, SPACE_SCHEME, STEPS_PREFIX, SpaceURI
-from gbcommon.uri.uri import URI
+from gbcommon.uri.uri import URI, UndefinedSpaceVariable, missing_space_variables
 from gbserver.catalogue.settings import catalogue_settings
 from gbserver.types.artifact import ArtifactType
 from gbserver.types.config import Config
@@ -59,13 +59,33 @@ def reject_host_file_uri(uri: Optional[str], field: str) -> None:
     Raises:
         ValueError: If the server is not STANDALONE and the URI is, or may render
             to, a ``file:`` URI, or (in any mode) the URI is an unqualified
-            ``space://steps/...`` reference under ``refuse``.
+            ``space://steps/...`` reference under ``refuse``. Also when that
+            check cannot render the reference because it uses a space variable
+            the space does not define (the render itself fails with
+            :class:`UndefinedSpaceVariable` or a template ``RuntimeError``,
+            which is reported here as a ``ValueError`` naming the variable).
     """
     if not is_standalone_server() and may_be_file_uri(uri, FILE_SCHEME):
         raise ValueError(
             f"{field} '{uri}': file: URIs are only allowed on a standalone server"
         )
-    refusal = space_steps_refusal(uri)
+    try:
+        refusal = space_steps_refusal(uri)
+    except (UndefinedSpaceVariable, RuntimeError) as exc:
+        # The refusal check renders the reference with the same strict
+        # fill_template the resolver applies; an undefined space variable
+        # fails that render. Refuse anyway (a reference that cannot be
+        # rendered cannot be shown to be allowed), but as the documented
+        # ValueError, naming the field and the variable.
+        missing = missing_space_variables(uri or "", URI.get_space_config())
+        if missing:
+            detail = (
+                f"uses the space variable(s) {', '.join(missing)}, which the "
+                "space does not define"
+            )
+        else:
+            detail = f"could not be rendered: {exc.__cause__ or exc}"
+        raise ValueError(f"{field} '{uri}': {detail}") from exc
     if refusal is not None:
         raise ValueError(f"{field} '{uri}': {refusal}")
 
