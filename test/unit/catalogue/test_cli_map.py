@@ -93,6 +93,24 @@ def test_map_refuses_reserved_gb_namespace(tmp_path: Path):
 
     assert result.exit_code == 1
     assert "reserved" in result.stderr
+    assert "Granite.build project" in result.stderr
+    assert space.read_bytes() == before
+
+
+def test_map_refuses_the_reserved_gb_target(tmp_path: Path):
+    """map refuses a target keyed 'gb': no entry may be keyed it."""
+    space = _space(
+        tmp_path,
+        "name: test\ncatalogues:\n  - name: acme\n    catalogue: acme-eval\n"
+        "    uri: git+https://example.com/acme/eval-steps\n"
+        "    version: 1.0.0\n    commit: aaaa\n",
+    )
+    before = space.read_bytes()
+
+    result = _invoke(["map", str(space), "acme-eval", "gb"])
+
+    assert result.exit_code == 1
+    assert "not a catalogue key in this space" in result.stderr
     assert space.read_bytes() == before
 
 

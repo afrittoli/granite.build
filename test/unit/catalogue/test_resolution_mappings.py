@@ -12,7 +12,7 @@ import yaml
 
 from gbcommon.catalogue.mappings import (
     CATALOGUE_MAPPINGS_FILE,
-    DEFAULT_CATALOGUE,
+    RESERVED_CATALOGUE_NAME,
     dump_catalogue_mappings,
     parse_catalogue_flags,
 )
@@ -386,7 +386,7 @@ def test_parse_catalogue_flags_rejects_invalid_namespace():
 
 def test_parse_catalogue_flags_rejects_reserved_namespace():
     """parse_catalogue_flags rejects the reserved 'gb' namespace."""
-    flags = ["gb=key"]
+    flags = [f"{RESERVED_CATALOGUE_NAME}=key"]
     with pytest.raises(ValueError, match="cannot be mapped"):
         parse_catalogue_flags(flags)
 

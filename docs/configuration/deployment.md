@@ -41,6 +41,7 @@ Nothing deployment-specific is built into the code: a shared server sets its own
 | `catalogue_trusted_signers` | (YAML only) | none | List of `{name, public_key_file, catalogues, sources}`: signers whose release signatures are trusted. `catalogues` lists the catalogue URIs the signer may sign; `sources` lists the git repos it may sign releases of, matched against the release record's signed `source`. Empty means any; a signer with neither is logged as a warning at startup. See below. |
 | `catalogue_record_sources` | (YAML only) | none | List of `{uri, sources}`: where the release record of the catalogue at `uri` is read from. See below. |
 | `catalogue_policy` | `GBSERVER_CATALOGUE_POLICY` | `fail` | `fail`; `warn` to log and record a verification failure in lineage and continue; `off` to fetch the pinned commit and verify nothing. |
+| `catalogue_space_steps` | `GBSERVER_CATALOGUE_SPACE_STEPS` | `allow` | `allow`: an unqualified `space://steps/<step>` resolves the space's own steps (legacy, unverified); `refuse`: a build using one for a step that is not a builtin is refused. See [Step namespaces](#step-namespaces). |
 | `catalogue_require_approval` | `GBSERVER_CATALOGUE_REQUIRE_APPROVAL` | `false` | Serve a released catalogue only with a verified approval of its release. Needs `catalogue_approvers` and a policy other than `off`; `file://` catalogues are refused. See below. |
 | `catalogue_approvers` | (YAML only) | none | List of `{name, public_key_file, catalogues, sources}`: approvers whose approval signatures are trusted, the same shape as `catalogue_trusted_signers`. |
 | `development_server` | `GBSERVER_DEVELOPMENT_SERVER` | `false` | Accept unsigned `file://` catalogues, branch pins and `--with-step` overrides. See [Development catalogue pins](#development-catalogue-pins). |
@@ -256,14 +257,16 @@ A build may carry a `recipe.yaml` (see
 
 ## Step namespaces
 
-A `space://steps/<step>` reference is unqualified and resolves from the **default catalogue** only:
-the space's own `steps/` directory, its `base_uris`, and the builtins. The default catalogue's
-namespace is `gb`. Pinning a catalogue in a space does not change what an unqualified reference
-means, so a catalogue never shadows a step the space already provides.
+A `space://steps/<step>` reference is unqualified and resolves the space's own steps only: the
+space's `steps/` directory, its `base_uris`, and the builtins. This is legacy step resolution,
+kept for migration. Nothing about it is verified, and a step served that way records
+`resolution: space` with `verified: false` in its lineage; a builtin records `resolution: builtin`.
+Pinning a catalogue in a space does not change what an unqualified reference means, so a catalogue
+never shadows a step the space already provides.
 
 A recipe pin or a `--with-step` override can serve an unqualified `space://steps/<name>` from a
-pinned non-`gb` catalogue for that build; the step's lineage records the namespace of the
-catalogue it actually came from.
+pinned catalogue for that build; the step's lineage records the namespace of the catalogue it
+actually came from.
 
 A step from a pinned catalogue is named in the qualified form, with the catalogue's namespace and
 the step's major version:
@@ -279,10 +282,26 @@ steps:
 
 The namespace is the `catalogue` name in the catalogue's release record. For a development pin,
 which has no release record, it is the `name` in the catalogue tree's `catalogue.yaml`. The
-`@<major>` part is optional; without it the highest major is used. The reserved namespace `gb`
-names the default catalogue, so `space://steps/gb:<step>@<major>` resolves exactly as the
-unqualified reference does. A qualified reference never falls back to the default catalogue: a
-step the named catalogue does not have fails the build.
+`@<major>` part is optional; without it the highest major is used. A qualified reference always
+means a pinned catalogue and never falls back to the space's own steps: a step the named catalogue
+does not have fails the build. Its lineage records `resolution: catalogue`. The namespace `gb` is
+reserved for a catalogue published by the Granite.build project; no space entry, alias, mapping or
+release record may use it, so `space://steps/gb:<step>@<major>` is refused like any namespace no
+pinned catalogue has, with a hint that the unqualified `space://steps/<step>` resolves the space's
+own steps.
+
+### Turning space steps off
+
+`catalogue_space_steps: refuse` turns the legacy path off: a build whose unqualified
+`space://steps/<step>` names a step that is not a builtin is refused when the build is validated,
+with a message that asks for a qualified catalogue reference. Builtin steps (for example `command`
+and `gbstep`) are always allowed. Set it on production servers, so every step of a build comes
+from a pinned catalogue or the builtins.
+
+The migration path: move a space's `steps/` into a catalogue, pinned by `file://` or a branch
+while developing it and released once it is stable; switch the build's references to the
+qualified `space://steps/<catalogue>:<step>@<major>` form; then set `catalogue_space_steps:
+refuse`. A space step keeps working until its references are switched.
 
 ### Aliases and mappings
 
@@ -304,7 +323,7 @@ never adds one, so production servers accept it as well as development servers.
 - `--disambiguate-by-commit` is off by default. When it is given, a recipe-pinned step may pick the
   candidate whose commit equals the recipe's pinned commit, instead of requiring a mapping. With no
   recipe commit to match, the reference is refused as it is without the flag.
-- The namespace `gb` is reserved and cannot be mapped.
+- The namespace `gb` is reserved for the Granite.build project and cannot be mapped.
 
 ```yaml
 # space.yaml: two entries name acme-eval; the saved mapping picks the second

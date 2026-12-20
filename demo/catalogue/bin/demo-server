@@ -13,8 +13,10 @@
 #
 # DEMO_SERVER_PROFILE selects a server under .state: "development" (the
 # default) accepts file:// catalogues, branch pins and --with-step overrides;
-# "production" sets development_server: false and refuses them. Each profile
-# has its own port, home, data, store and space.
+# "production" sets development_server: false and refuses them, and turns the
+# space-steps path off too (catalogue_space_steps: refuse), so every step of a
+# build comes from a pinned catalogue or the builtins. Each profile has its
+# own port, home, data, store and space.
 #
 # Everything it writes is under .state (git-ignored).
 set -euo pipefail
@@ -29,12 +31,17 @@ case "$SERVER_PROFILE" in
     SERVER_DIR="$STATE_DIR/server"
     DEVELOPMENT_SERVER=true
     CATALOGUE_REQUIRE_APPROVAL=false
+    CATALOGUE_SPACE_STEPS=allow
     ;;
   production)
     SERVER_PORT=${DEMO_SERVER_PORT_PRODUCTION:-8092}
     SERVER_DIR="$STATE_DIR/server-production"
     DEVELOPMENT_SERVER=false
     CATALOGUE_REQUIRE_APPROVAL=true
+    # Only the production profile refuses the space-steps path: every step of
+    # a build must name a pinned catalogue (qualified reference) or be a
+    # builtin.
+    CATALOGUE_SPACE_STEPS=refuse
     ;;
   *)
     die "unknown DEMO_SERVER_PROFILE: $SERVER_PROFILE (development or production)"
@@ -141,6 +148,7 @@ catalogues_enabled: true
 catalogue_store_dir: $SERVER_DIR/store
 catalogue_allowed_hosts: $allowed_hosts
 catalogue_policy: fail
+catalogue_space_steps: $CATALOGUE_SPACE_STEPS
 development_server: $DEVELOPMENT_SERVER
 catalogue_require_approval: $CATALOGUE_REQUIRE_APPROVAL
 catalogue_trusted_signers:

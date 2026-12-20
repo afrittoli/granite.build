@@ -36,7 +36,7 @@ A build directory may carry a `recipe.yaml` next to `build.yaml` that pins some 
 
 ### Step namespaces
 
-An unqualified `space://steps/<step>` resolves from the default catalogue only: the space's own `steps/`, its `base_uris` and the builtins. The default catalogue's namespace is `gb`, and pinning a catalogue never changes what an unqualified reference means. A step from a pinned catalogue is named in the qualified form `space://steps/<catalogue>:<step>@<major>`, where the namespace is the `catalogue` name in the release record and `@<major>` is optional (the highest major is used without it). A qualified reference never falls back to the default catalogue. When several of a space's entries name one namespace, the reference is refused until a mapping chooses one: `gb build start --catalogue NS=TARGET` maps it for that run, `gb catalogue map space.yaml NS TARGET` saves a default in the space's `catalogue_mappings:`, and `gb catalogue unmap space.yaml NS` removes it. `--disambiguate-by-commit` lets a recipe-pinned step pick the candidate whose commit equals the recipe's pinned commit. With `catalogue_mappings_locked: true` a run mapping that differs from the space default is refused. The CLI writes the build's mappings to `gb-catalogue-mappings.yaml` in the build archive and the server writes `gb-resolved-mappings.yaml` after the steps resolve.
+An unqualified `space://steps/<step>` resolves the space's own steps only (legacy resolution): the space's own `steps/`, its `base_uris` and the builtins, unverified; its lineage records `resolution: space` with `verified: false`, and a builtin records `resolution: builtin`. Pinning a catalogue never changes what an unqualified reference means. A step from a pinned catalogue is named in the qualified form `space://steps/<catalogue>:<step>@<major>`, where the namespace is the `catalogue` name in the release record and `@<major>` is optional (the highest major is used without it); a qualified reference always means a pinned catalogue, records `resolution: catalogue` in lineage, and never falls back to the space's own steps. The namespace `gb` is reserved for a catalogue published by the Granite.build project, so `space://steps/gb:<step>` is refused with a hint at the unqualified form. With `catalogue_space_steps: refuse` the server refuses, at build validation, an unqualified reference to a step that is not a builtin; the migration path is to move a space's `steps/` into a catalogue (a `file://` or branch pin while developing, a release once stable), switch the references to the qualified form, then turn space steps off. When several of a space's entries name one namespace, the reference is refused until a mapping chooses one: `gb build start --catalogue NS=TARGET` maps it for that run, `gb catalogue map space.yaml NS TARGET` saves a default in the space's `catalogue_mappings:`, and `gb catalogue unmap space.yaml NS` removes it. `--disambiguate-by-commit` lets a recipe-pinned step pick the candidate whose commit equals the recipe's pinned commit. With `catalogue_mappings_locked: true` a run mapping that differs from the space default is refused. The CLI writes the build's mappings to `gb-catalogue-mappings.yaml` in the build archive and the server writes `gb-resolved-mappings.yaml` after the steps resolve.
 
 ### Release channels and mirrors
 
@@ -44,7 +44,7 @@ Beside git, a catalogue can be pinned and released as a wheel or an OCI artifact
 
 ### Lineage fields
 
-Each catalogue step's lineage records where the step came from and what was verified about it: `catalogue`, `version`, `commit`, `major`, `content_hash`, `signer`, `verification`, `access` (public or private), `record_source`, `channel`, `digest`, `namespace`, `local_name`, and `mapping` with `target` and `origin` when a mapping chose the catalogue, plus the pin, override, approval and recipe fields described above. `gb build lineage` prints it for a build.
+Each catalogue step's lineage records where the step came from and what was verified about it: `catalogue`, `version`, `commit`, `major`, `content_hash`, `signer`, `verification`, `access` (public or private), `record_source`, `channel`, `digest`, `namespace`, `local_name`, `resolution` (`catalogue`, `space` or `builtin`; a space step adds `verified: false`), and `mapping` with `target` and `origin` when a mapping chose the catalogue, plus the pin, override, approval and recipe fields described above. `gb build lineage` prints it for a build.
 
 ## Security model
 
@@ -69,8 +69,9 @@ What is refused:
 - Plain-HTTP fetches (`pypi+http`, plain-`http` OCI registries, `git+http` pins and mirror locations) on any host that is not loopback.
 - Publishing commands aimed at public services (pypi.org, files.pythonhosted.org, docker.io, ghcr.io, quay.io, gcr.io, public.ecr.aws, mcr.microsoft.com and their subdomains).
 - On a production server (`development_server: false`): `file://` catalogues, branch pins and `--with-step` overrides, at space load or build validation.
+- Under `catalogue_space_steps: refuse`: an unqualified `space://steps/<step>` that is not a builtin, at build validation.
 - A recipe that pins a URI the space does not list, or a git pin without a commit.
-- A qualified reference to a namespace several entries name, until a mapping chooses one; the `gb` namespace cannot be mapped.
+- A qualified reference to a namespace several entries name, until a mapping chooses one; the `gb` namespace is reserved for the Granite.build project and cannot be mapped.
 - Shared-file links that point outside the catalogue tree.
 
 Under `catalogue_policy: off` no signature is checked, but the tree is still checked against the record the bundle carries. `warn` logs and records a verification failure in lineage and continues.
