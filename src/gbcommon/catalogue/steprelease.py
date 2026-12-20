@@ -207,7 +207,7 @@ def check_bump(
     actual = bump_of(old_version, new_version)
     if _BUMP_LEVELS[actual] < _BUMP_LEVELS[required]:
         message = (
-            f"version {new_version} is a {actual} bump but the changes require "
+            f"version {new_version} is a {actual} bump but the change requires "
             f"a {required} bump ({old_version} -> {new_version})"
         )
         if changes is not None and changes.changes:
