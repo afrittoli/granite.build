@@ -27,7 +27,7 @@ from gbcommon.catalogue.mappings import (
 )
 from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
-from gbserver.build.build import Build, _space_steps_refusal
+from gbserver.build.build import Build
 from gbserver.build.space import Space
 from gbserver.build.targetstep import _step_resolution
 from gbserver.build.targetsteprun import TargetStepRun
@@ -40,6 +40,7 @@ from gbserver.catalogue import (
     parse_catalogue_entries,
 )
 from gbserver.catalogue.config import check_record_identity
+from gbserver.types.buildconfig import reject_host_file_uri, space_steps_refusal
 from gbserver.types.constants import CODE_GBSERVER_BUILTINS_DIR
 from gbserver.types.deployment import GBServerDeploymentSettings
 
@@ -102,7 +103,7 @@ def test_refuse_rejects_an_unqualified_space_step(tmp_path):
     resolved = _file_uri(tmp_path)  # a base_uris step, not a builtin
     settings = GBServerDeploymentSettings(catalogue_space_steps="refuse")
     with override_catalogue_settings(settings):
-        refusal = _space_steps_refusal("space://steps/eval/toy-accuracy@1", resolved)
+        refusal = space_steps_refusal("space://steps/eval/toy-accuracy@1", resolved)
     assert refusal == (
         "step eval/toy-accuracy@1: space steps are turned off on this server "
         "(catalogue_space_steps: refuse); pin a catalogue that provides it and "
@@ -110,12 +111,33 @@ def test_refuse_rejects_an_unqualified_space_step(tmp_path):
     )
 
 
+def test_refuse_rejects_a_templated_space_step_ref(tmp_path):
+    """Under refuse, a template cannot hide an unqualified space step.
+
+    The refusal check renders the reference with the same ``fill_template``
+    the resolver uses, so all three bypass forms -- a templated ``steps/``
+    prefix, a Jinja comment dissolving into the URI, and a templated scheme
+    -- are refused like their plain form.
+    """
+    resolved = _file_uri(tmp_path)  # a base_uris step, not a builtin
+    settings = GBServerDeploymentSettings(catalogue_space_steps="refuse")
+    with override_catalogue_settings(settings):
+        for uri in (
+            "space://{{ 'steps' }}/mystep",
+            "space://steps/mystep{# : #}",
+            "{{ 'space' }}://steps/mystep",
+        ):
+            refusal = space_steps_refusal(uri, resolved)
+            assert refusal is not None, uri
+            assert "space steps are turned off on this server" in refusal
+
+
 def test_refuse_allows_a_builtin_step():
     """A builtin step is always allowed, whatever the setting."""
     resolved = _file_uri(CODE_GBSERVER_BUILTINS_DIR / "steps" / "bash")
     settings = GBServerDeploymentSettings(catalogue_space_steps="refuse")
     with override_catalogue_settings(settings):
-        assert _space_steps_refusal("space://steps/command", resolved) is None
+        assert space_steps_refusal("space://steps/command", resolved) is None
 
 
 def test_refuse_allows_a_qualified_catalogue_step(tmp_path):
@@ -123,7 +145,7 @@ def test_refuse_allows_a_qualified_catalogue_step(tmp_path):
     resolved = _file_uri(tmp_path)
     settings = GBServerDeploymentSettings(catalogue_space_steps="refuse")
     with override_catalogue_settings(settings):
-        assert _space_steps_refusal("space://steps/acme-eval:s@1", resolved) is None
+        assert space_steps_refusal("space://steps/acme-eval:s@1", resolved) is None
 
 
 def test_allow_keeps_the_space_steps_path(tmp_path):
@@ -131,7 +153,29 @@ def test_allow_keeps_the_space_steps_path(tmp_path):
     resolved = _file_uri(tmp_path)
     settings = GBServerDeploymentSettings(catalogue_space_steps="allow")
     with override_catalogue_settings(settings):
-        assert _space_steps_refusal("space://steps/s", resolved) is None
+        assert space_steps_refusal("space://steps/s", resolved) is None
+
+
+def test_refuse_rejects_a_space_steps_validator_or_monitor_ref():
+    """Under refuse, a validator_uri or monitor ref cannot be a space step.
+
+    A step.yaml ``validator_uri`` or monitor ``ref`` resolves through the
+    same space-steps path a build.yaml ``step_uri`` does, so under refuse an
+    unqualified ``space://steps/...`` ref is refused there too, rendered
+    first like the step check.
+    """
+    settings = GBServerDeploymentSettings(catalogue_space_steps="refuse")
+    with override_catalogue_settings(settings):
+        for field in ("validator_uri", "monitor ref"):
+            with pytest.raises(ValueError, match="space steps are turned off"):
+                reject_host_file_uri("space://{{ 'steps' }}/mystep", field)
+
+
+def test_allow_keeps_space_steps_validator_and_monitor_refs():
+    """The default setting keeps validator/monitor refs into space steps."""
+    settings = GBServerDeploymentSettings(catalogue_space_steps="allow")
+    with override_catalogue_settings(settings):
+        reject_host_file_uri("space://steps/mystep", "validator_uri")
 
 
 # -- catalogue_space_steps: build validation ----------------------------------
@@ -260,6 +304,27 @@ def test_validation_refuses_an_unqualified_space_step(tmp_path, monkeypatch):
     )
 
 
+def test_validation_refuses_a_templated_space_step_ref(tmp_path, monkeypatch):
+    """Under refuse, a templated step_uri cannot bypass the refusal.
+
+    The resolver renders the URI before resolving it, so the refusal check
+    runs on the rendered string too: the same step, referenced through a
+    template, is refused exactly like its plain form.
+    """
+    monkeypatch.setenv("GBSERVER_MODE", "standalone")
+    base = _base(tmp_path)
+    space_dir = _space_dir(tmp_path, base)
+    build_dir = _build_dir(tmp_path, f"space://{{{{ 'steps' }}}}/{_TOY_ACCURACY}")
+
+    errors = _validate(tmp_path, build_dir, space_dir)
+
+    assert any(
+        f"step {_TOY_ACCURACY}: space steps are turned off on this server "
+        "(catalogue_space_steps: refuse)" in error
+        for error in errors
+    )
+
+
 def test_validation_allows_a_builtin_step_under_refuse(tmp_path, monkeypatch):
     """A builtin step (command) is allowed under refuse."""
     monkeypatch.setenv("GBSERVER_MODE", "standalone")
@@ -362,6 +427,14 @@ def test_a_space_step_records_resolution_space():
     assert metadata == {"resolution": {"resolution": "space", "verified": False}}
 
 
+def test_a_file_step_records_resolution_file():
+    """A file step records resolution: file with verified: false."""
+    metadata = _recorded_metadata(
+        SimpleNamespace(catalogue_lineage=None, step_resolution="file")
+    )
+    assert metadata == {"resolution": {"resolution": "file", "verified": False}}
+
+
 def test_a_builtin_step_records_resolution_builtin():
     """A builtin step records resolution: builtin."""
     metadata = _recorded_metadata(
@@ -375,10 +448,15 @@ def test_a_step_without_a_resolution_records_nothing():
     assert _recorded_metadata(SimpleNamespace(catalogue_lineage=None)) == {}
 
 
-def test_step_resolution_classifies_a_resolved_uri(tmp_path):
-    """_step_resolution tells a builtin from a base_uris step by its path."""
+def test_step_resolution_classifies_a_step_reference(tmp_path):
+    """_step_resolution tells a builtin, a space step and a file step apart."""
     assert (
-        _step_resolution(_file_uri(CODE_GBSERVER_BUILTINS_DIR / "steps" / "bash"))
+        _step_resolution(
+            "space://steps/bash",
+            _file_uri(CODE_GBSERVER_BUILTINS_DIR / "steps" / "bash"),
+        )
         == "builtin"
     )
-    assert _step_resolution(_file_uri(tmp_path)) == "space"
+    assert _step_resolution("space://steps/s", _file_uri(tmp_path)) == "space"
+    assert _step_resolution("gb://steps/s", _file_uri(tmp_path)) == "space"
+    assert _step_resolution(tmp_path.resolve().as_uri(), _file_uri(tmp_path)) == "file"

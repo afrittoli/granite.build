@@ -616,7 +616,9 @@ class TargetStepRun(Run):
         so it lands in the step's lineage next to its config.  A step that
         did not come from a catalogue records how it resolved instead, under
         the ``resolution`` key: ``{"resolution": "space", "verified": false}``
-        for the space's own steps (legacy resolution) or
+        for the space's own steps (legacy resolution),
+        ``{"resolution": "file", "verified": false}`` for a step referenced
+        outside the space (a ``file://`` path or a direct git URI), or
         ``{"resolution": "builtin"}`` for a builtin.
         """
         lineage = getattr(targetstep, "catalogue_lineage", None)
@@ -636,7 +638,7 @@ class TargetStepRun(Run):
         if not resolution:
             return
         record = {"resolution": resolution}
-        if resolution == "space":
+        if resolution in ("space", "file"):
             record["verified"] = False
         self.dispatch_event(
             BuildEvent(

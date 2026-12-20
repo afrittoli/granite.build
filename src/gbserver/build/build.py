@@ -16,19 +16,13 @@ from urllib.parse import urlparse
 
 import yaml
 
-from gbcommon.uri.space import (
-    GBSPACE_SCHEME,
-    SPACE_SCHEME,
-    STEPS_PREFIX,
-    SpaceURI,
-)
+from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
 from gbserver.build.buildentity import BuildEntity
 from gbserver.build.space import Space
 from gbserver.build.target import Target
 from gbserver.catalogue import (
     CatalogueError,
-    catalogue_settings,
     install_build_mappings,
     install_recipe,
     install_recorded_commits,
@@ -40,8 +34,9 @@ from gbserver.types.buildconfig import (
     BuildFailure,
     has_jinja_syntax,
     may_be_file_uri,
+    space_steps_refusal,
 )
-from gbserver.types.constants import CODE_GBSERVER_BUILTINS_DIR, FILE_SCHEME
+from gbserver.types.constants import FILE_SCHEME
 from gbserver.types.stepconfig import (
     StepConfig,
     StepEnvironmentTypeConfig,
@@ -56,49 +51,6 @@ from gbserver.utils.utils import get_uuid
 logger = get_logger(__name__)
 
 BUILD_DIR = "build"
-
-
-def _space_steps_refusal(step_uri: str, resolved: URI) -> Optional[str]:
-    """The refusal for an unqualified space step under ``refuse``, or None.
-
-    ``catalogue_space_steps: refuse`` turns the space-steps path off: an
-    unqualified ``space://steps/<step>`` is legacy resolution (the space's
-    own steps, its ``base_uris`` and the builtins, unverified), kept for
-    migration.  A builtin step, and a step a build overlay (a ``--with-step``
-    override or a recipe pin) served from a catalogue, are still allowed;
-    every other unqualified reference is refused.  The check runs where the
-    server resolves the step, so a client cannot skip it.
-
-    Args:
-        step_uri: The step reference as written in the build.yaml.
-        resolved: The URI the reference resolved to.
-
-    Returns:
-        The error message, or ``None`` when the reference is allowed.
-    """
-    if catalogue_settings().catalogue_space_steps != "refuse":
-        return None
-    after = ""
-    for scheme in (SPACE_SCHEME, GBSPACE_SCHEME):
-        prefix = f"{scheme}://{STEPS_PREFIX}"
-        if step_uri.startswith(prefix):
-            after = step_uri[len(prefix) :]
-            break
-    if not after or ":" in after.split("/")[0]:
-        return None  # not an unqualified space step reference
-    if SpaceURI.catalogue_lineage(step_uri) is not None:
-        return None  # a build overlay served it from a catalogue
-    try:
-        path = Path(urlparse(str(resolved)).path).resolve()
-        path.relative_to(CODE_GBSERVER_BUILTINS_DIR.resolve())
-        return None  # a builtin step
-    except (OSError, ValueError):
-        pass
-    return (
-        f"step {after}: space steps are turned off on this server "
-        "(catalogue_space_steps: refuse); pin a catalogue that provides it "
-        "and write space://steps/<catalogue>:<step>@<major>"
-    )
 
 
 def _step_monitor_ref_errors(
@@ -566,7 +518,7 @@ class Build(BuildEntity):
                             err = f"{err_prefix} the step URI {step.step_uri} doesn't exist"
                             errors.add(err=err, type=GBValidationErrorType.NOT_EXIST)
                             continue
-                        refusal = _space_steps_refusal(
+                        refusal = space_steps_refusal(
                             step.step_uri or "", target_step_uri
                         )
                         if refusal is not None:

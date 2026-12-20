@@ -260,7 +260,9 @@ A build may carry a `recipe.yaml` (see
 A `space://steps/<step>` reference is unqualified and resolves the space's own steps only: the
 space's `steps/` directory, its `base_uris`, and the builtins. This is legacy step resolution,
 kept for migration. Nothing about it is verified, and a step served that way records
-`resolution: space` with `verified: false` in its lineage; a builtin records `resolution: builtin`.
+`resolution: space` with `verified: false` in its lineage; a step referenced outside the space
+(a `file://` path or a direct git URI) records `resolution: file`, also with `verified: false`;
+a builtin records `resolution: builtin`.
 Pinning a catalogue in a space does not change what an unqualified reference means, so a catalogue
 never shadows a step the space already provides.
 
@@ -294,9 +296,11 @@ own steps.
 
 `catalogue_space_steps: refuse` turns the legacy path off: a build whose unqualified
 `space://steps/<step>` names a step that is not a builtin is refused when the build is validated,
-with a message that asks for a qualified catalogue reference. Builtin steps (for example `command`
-and `gbstep`) are always allowed. Set it on production servers, so every step of a build comes
-from a pinned catalogue or the builtins.
+with a message that asks for a qualified catalogue reference. The reference is checked as the
+resolver renders it, so a template cannot hide the `steps/` prefix or supply the scheme, and a
+step.yaml `validator_uri` or monitor `ref` into `space://steps/...` is refused the same way.
+Builtin steps (for example `command` and `gbstep`) are always allowed. Set it on production
+servers, so every step of a build comes from a pinned catalogue or the builtins.
 
 The migration path: move a space's `steps/` into a catalogue, pinned by `file://` or a branch
 while developing it and released once it is stable; switch the build's references to the

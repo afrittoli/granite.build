@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 import yaml
 
 from gbcommon.catalogue.definition import StepDefinition, validate_config
-from gbcommon.uri.space import SpaceURI
+from gbcommon.uri.space import GBSPACE_SCHEME, SPACE_SCHEME, SpaceURI
 from gbcommon.uri.uri import URI
 from gbcommon.utils.template_refs import missing_variables, referenced_variables
 from gbserver.build.buildentity import BuildEntity
@@ -78,23 +78,33 @@ ENVIRONMENT_KEY = "environment"
 logger = get_logger(__name__)
 
 
-def _step_resolution(resolved: URI) -> str:
-    """How a non-catalogue step resolved: ``"builtin"`` or ``"space"``.
+def _step_resolution(step_uri: str, resolved: URI) -> str:
+    """How a non-catalogue step resolved: ``"builtin"``, ``"space"`` or ``"file"``.
 
     Args:
+        step_uri: The step reference as written in the build.yaml (rendered
+            here, since the reference may be a template).
         resolved: The URI the step reference resolved to.
 
     Returns:
         ``"builtin"`` when the step came from the builtins the server ships,
-        ``"space"`` when it came from the space's own steps (legacy
-        resolution: the space's own ``steps/``, its ``base_uris``).
+        ``"space"`` when the reference was a ``space://`` (or ``gb://``) URI
+        resolved through the space's own steps (legacy resolution: the
+        space's own ``steps/``, its ``base_uris``), and ``"file"`` when it
+        was written as anything else (a ``file://`` or bare-path reference,
+        or a direct git URI), resolved outside the space.  Neither a
+        ``space`` nor a ``file`` step is verified.
     """
     try:
         path = Path(urlparse(str(resolved)).path).resolve()
         path.relative_to(CODE_GBSERVER_BUILTINS_DIR.resolve())
         return "builtin"
     except (OSError, ValueError):
+        pass
+    rendered = fill_template(step_uri, URI.get_space_config())
+    if urlparse(rendered).scheme in (SPACE_SCHEME, GBSPACE_SCHEME):
         return "space"
+    return "file"
 
 
 class UndefinedEnvironmentVariable(ValueError):
@@ -404,12 +414,15 @@ class TargetStep(BuildEntity):
             lineage = SpaceURI.catalogue_lineage(str(targetstep.step_uri))
             self.catalogue_lineage = dict(lineage) if lineage else None
             # How the step resolved, for lineage: a catalogue step carries it
-            # in its catalogue record (``resolution: catalogue``); a space
-            # step or a builtin records it alone (None for catalogue steps).
+            # in its catalogue record (``resolution: catalogue``); a space,
+            # file or builtin step records it alone (None for catalogue
+            # steps).
             self.step_resolution: Optional[str] = (
                 None
                 if self.catalogue_lineage is not None
-                else _step_resolution(self.step.stepasset.uri)
+                else _step_resolution(
+                    targetstep.step_uri or "", self.step.stepasset.uri
+                )
             )
             # The definition.yaml contract, when the step came from a
             # catalogue; its config is validated in validate() and exported
