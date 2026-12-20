@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""The ``accepted_channels:`` server setting, its admission gate, and a
+space's ``channels:`` subscriptions."""
+
+import pytest
+
+from gbserver.catalogue.channels_config import (
+    PROJECT_CHANNEL_URI,
+    AcceptedChannel,
+    ChannelGate,
+    admit_decision,
+    accepted_channels,
+    parse_accepted_channels,
+    parse_space_channels,
+)
+from gbserver.catalogue.semver_range import parse as parse_range
+from gbserver.catalogue.semver_range import parse_version
+from gbserver.catalogue.settings import override_catalogue_settings
+from gbserver.types.deployment import YAML_ONLY_FIELDS, GBServerDeploymentSettings
+
+ACME = {
+    "name": "acme",
+    "uri": "https://github.com/acme/channel.git",
+    "keys": ["SHA256:0f2a"],
+}
+
+
+def _accepted(**entry) -> AcceptedChannel:
+    """Parse one entry, alone."""
+    return parse_accepted_channels([{**ACME, **entry}])[0]
+
+
+def _reason(entry: dict) -> str:
+    with pytest.raises(ValueError) as err:
+        _accepted(**entry)
+    return str(err.value)
+
+
+# parse_accepted_channels -------------------------------------------------
+
+
+def test_minimal_entry():
+    channel = _accepted()
+    assert channel.name == "acme"
+    assert channel.uri == "https://github.com/acme/channel.git"
+    assert channel.keys == ("SHA256:0f2a",)
+    # A gate left out admits nothing automatically and holds majors back.
+    assert channel.gate == ChannelGate(
+        auto_admit=None, manual_approval=False, checks=(), hold_majors=True
+    )
+
+
+def test_full_entry():
+    channel = _accepted(
+        gate={
+            "auto_admit": ">=2,<3",
+            "manual_approval": True,
+            "checks": ["trivy", "licence"],
+            "hold_majors": False,
+        }
+    )
+    assert channel.gate.auto_admit is not None
+    assert channel.gate.auto_admit.matches("2.5.0")
+    assert not channel.gate.auto_admit.matches("3.0.0")
+    assert channel.gate.manual_approval is True
+    assert channel.gate.checks == ("trivy", "licence")
+    assert channel.gate.hold_majors is False
+
+
+def test_empty_list():
+    assert parse_accepted_channels(None) == []
+    assert parse_accepted_channels([]) == []
+
+
+def test_not_a_list():
+    with pytest.raises(ValueError, match="accepted_channels must be a list"):
+        parse_accepted_channels({"name": "acme"})
+
+
+def test_entry_not_a_mapping():
+    with pytest.raises(ValueError, match="must be a mapping"):
+        parse_accepted_channels(["acme"])
+
+
+def test_unknown_field():
+    assert "unknown field 'colour'" in _reason({"colour": "blue"})
+
+
+def test_unknown_gate_field():
+    assert "unknown field 'colour'" in _reason(
+        {"gate": {"auto_admit": ">=2", "colour": "blue"}}
+    )
+
+
+def test_invalid_name():
+    for bad in (None, "", "Acme", "acme channel", "ac/me", 7):
+        assert "name must be a channel namespace" in _reason({"name": bad})
+
+
+def test_missing_uri():
+    with pytest.raises(ValueError, match="uri must be a non-empty string"):
+        parse_accepted_channels([{"name": "acme", "keys": ["SHA256:0f2a"]}])
+    assert "uri must be a non-empty string" in _reason({"uri": None})
+
+
+def test_invalid_uri():
+    for bad in ("https://acme/channel .git", "https://acme/chan\\nel"):
+        assert "uri must not hold whitespace or backslashes" in _reason({"uri": bad})
+
+
+def test_keys_non_empty():
+    for bad in (None, [], "SHA256:0f2a", [7]):
+        assert "keys must list at least one" in _reason({"keys": bad})
+    assert "every fingerprint must be a non-empty string" in _reason(
+        {"keys": ["SHA256:0f2a", "  "]}
+    )
+
+
+def test_duplicate_name():
+    other = {**ACME, "uri": "https://github.com/acme/other.git"}
+    with pytest.raises(ValueError, match="duplicate channel name 'acme'"):
+        parse_accepted_channels([ACME, other])
+
+
+def test_duplicate_uri():
+    other = {**ACME, "name": "acme-2"}
+    with pytest.raises(ValueError, match="duplicate channel uri"):
+        parse_accepted_channels([ACME, other])
+
+
+def test_gb_reserved():
+    assert "reserved for the project channel" in _reason(
+        {"name": "gb", "uri": "https://github.com/acme/channel.git"}
+    )
+
+
+def test_gb_project_channel():
+    channel = _accepted(name="gb", uri=PROJECT_CHANNEL_URI)
+    assert channel.name == "gb"
+
+
+def test_gate_bad_types():
+    assert "auto_admit must be a version range string" in _reason(
+        {"gate": {"auto_admit": 2}}
+    )
+    assert "auto_admit" in _reason({"gate": {"auto_admit": ">=two"}})
+    assert "manual_approval must be true or false" in _reason(
+        {"gate": {"manual_approval": "no"}}
+    )
+    assert "hold_majors must be true or false" in _reason(
+        {"gate": {"hold_majors": 1}}
+    )
+    assert "checks must be a list of check names" in _reason(
+        {"gate": {"checks": "trivy"}}
+    )
+    assert "every check must be a name" in _reason(
+        {"gate": {"checks": ["trivy", ""]}}
+    )
+
+
+def test_gate_none_is_the_default():
+    assert _accepted(gate=None).gate == ChannelGate()
+
+
+# The setting, read the way catalogue server settings are ----------------
+
+
+def test_setting_is_yaml_only():
+    assert "accepted_channels" in YAML_ONLY_FIELDS
+
+
+def test_setting_accessor():
+    settings = GBServerDeploymentSettings(accepted_channels=[ACME])
+    with override_catalogue_settings(settings):
+        assert accepted_channels() == [
+            AcceptedChannel(
+                name="acme", uri=ACME["uri"], keys=("SHA256:0f2a",)
+            )
+        ]
+    settings = GBServerDeploymentSettings(
+        accepted_channels=[{"name": "gb", "keys": []}]
+    )
+    with override_catalogue_settings(settings):
+        with pytest.raises(ValueError, match="keys"):
+            accepted_channels()
+
+
+# semver_range ------------------------------------------------------------
+
+
+def test_range_operators():
+    assert parse_range("==2.1.3").matches("2.1.3")
+    assert not parse_range("==2.1.3").matches("2.1.4")
+    assert parse_range(">=2.0.0").matches("2.0.0")
+    assert parse_range(">=2.0.0").matches("3.1.0")
+    assert not parse_range(">=2.0.0").matches("1.9.9")
+    assert parse_range(">2.0.0").matches("2.0.1")
+    assert not parse_range(">2.0.0").matches("2.0.0")
+    assert parse_range("<=2.0.0").matches("2.0.0")
+    assert not parse_range("<=2.0.0").matches("2.0.1")
+    assert parse_range("<2.0.0").matches("1.9.9")
+    assert not parse_range("<2.0.0").matches("2.0.0")
+
+
+def test_range_conjunction_and_padding():
+    # Partial versions are padded with zeros: ">=2,<3" admits every 2.x.
+    two_x = parse_range(">=2,<3")
+    assert two_x.matches("2.0.0")
+    assert two_x.matches("2.99.1")
+    assert not two_x.matches("1.9.9")
+    assert not two_x.matches("3.0.0")
+    # Whitespace around a clause is ignored.
+    assert parse_range(">=2.0.0, <3.0.0").matches("2.5.0")
+
+
+def test_range_errors():
+    for bad in ("", "   ", None, "2.0.0", ">= ", "=>2", ">=2.0.0.0", ">=v2"):
+        with pytest.raises(ValueError):
+            parse_range(bad)
+
+
+def test_parse_version():
+    assert parse_version("2") == (2, 0, 0)
+    assert parse_version("2.1") == (2, 1, 0)
+    assert parse_version("2.1.3") == (2, 1, 3)
+    with pytest.raises(ValueError):
+        parse_version("2.")
+
+
+# admit_decision ----------------------------------------------------------
+
+
+def _gate(**gate) -> ChannelGate:
+    return _accepted(gate=gate or None).gate
+
+
+def test_admit_in_range():
+    gate = _gate(auto_admit=">=2,<3")
+    assert admit_decision(gate, "2.5.0", ["2.4.0"]) == "admit"
+    # With nothing admitted yet there is no major to hold against.
+    assert admit_decision(gate, "2.5.0", []) == "admit"
+
+
+def test_admit_pending_for_checks():
+    gate = _gate(auto_admit=">=2,<3", checks=["trivy"])
+    assert admit_decision(gate, "2.5.0", ["2.4.0"]) == "pending"
+
+
+def test_hold_majors():
+    gate = _gate(auto_admit=">=2")
+    # A new major is never auto-admitted; without manual approval it is
+    # rejected, with it the version waits.
+    assert admit_decision(gate, "3.0.0", ["2.4.0"]) == "reject"
+    pending = _gate(auto_admit=">=2", manual_approval=True)
+    assert admit_decision(pending, "3.0.0", ["2.4.0"]) == "pending"
+    # An equal or lower major is not held back.
+    assert admit_decision(gate, "2.9.9", ["2.4.0", "2.9.0"]) == "admit"
+    assert admit_decision(gate, "2.0.1", ["2.4.0"]) == "admit"
+    # Turned off, a new major in range is admitted.
+    relaxed = _gate(auto_admit=">=2", hold_majors=False)
+    assert admit_decision(relaxed, "3.0.0", ["2.4.0"]) == "admit"
+
+
+def test_out_of_range():
+    gate = _gate(auto_admit=">=2,<3")
+    assert admit_decision(gate, "3.0.0", ["2.4.0"]) == "reject"
+    pending = _gate(auto_admit=">=2,<3", manual_approval=True)
+    assert admit_decision(pending, "3.0.0", ["2.4.0"]) == "pending"
+
+
+def test_no_range():
+    assert admit_decision(_gate(), "2.5.0", ["2.4.0"]) == "reject"
+    manual = _gate(manual_approval=True)
+    assert admit_decision(manual, "2.5.0", ["2.4.0"]) == "pending"
+
+
+def test_admit_decision_bad_version():
+    with pytest.raises(ValueError):
+        admit_decision(_gate(auto_admit=">=2"), "two", ["2.0.0"])
+    with pytest.raises(ValueError):
+        admit_decision(_gate(auto_admit=">=2"), "2.0.0", ["two"])
+
+
+# parse_space_channels ----------------------------------------------------
+
+
+def _space(raw, accepted=None):
+    return parse_space_channels(
+        raw, accepted if accepted is not None else [_accepted()]
+    )
+
+
+def _space_reason(entry: dict, accepted=None) -> str:
+    with pytest.raises(ValueError) as err:
+        _space([entry], accepted)
+    return str(err.value)
+
+
+def _narrow_reason(narrow: dict) -> str:
+    with pytest.raises(ValueError) as err:
+        _space([{"name": "acme", "narrow": narrow}])
+    return str(err.value)
+
+
+def test_space_subscription():
+    (channel,) = _space(
+        [
+            {
+                "name": "acme",
+                "priority": 10,
+                "schedule": "0 6 * * *",
+                "narrow": {
+                    "steps": ["train", "evaluate"],
+                    "caps": {"train": "<3"},
+                },
+            }
+        ]
+    )
+    assert channel.name == "acme"
+    assert channel.priority == 10
+    assert channel.schedule == "0 6 * * *"
+    assert channel.narrow is not None
+    assert channel.narrow.steps == ("train", "evaluate")
+    assert channel.narrow.caps["train"].matches("2.9.0")
+    assert not channel.narrow.caps["train"].matches("3.0.0")
+
+
+def test_space_minimal_subscription():
+    (channel,) = _space([{"name": "acme"}])
+    assert channel.priority is None
+    assert channel.schedule == ""
+    assert channel.narrow is None
+
+
+def test_space_empty_list():
+    assert _space(None) == []
+    assert _space([]) == []
+
+
+def test_space_not_a_list():
+    with pytest.raises(ValueError, match="channels must be a list"):
+        _space({"name": "acme"})
+
+
+def test_space_entry_not_a_mapping():
+    with pytest.raises(ValueError, match="must be a mapping"):
+        _space(["acme"])
+
+
+def test_space_unknown_field():
+    assert "unknown field 'colour'" in _space_reason(
+        {"name": "acme", "colour": "blue"}
+    )
+
+
+def test_space_name_required():
+    assert "name must be a channel name" in _space_reason({"priority": 1})
+
+
+def test_space_name_must_be_accepted():
+    assert "not an accepted channel" in _space_reason(
+        {"name": "other", "priority": 1}
+    )
+    # With no channel accepted, every name is refused.
+    assert "not an accepted channel" in _space_reason(
+        {"name": "acme"}, accepted=[]
+    )
+
+
+def test_space_unique_priorities():
+    with pytest.raises(ValueError, match="priority: 1 is already used"):
+        _space([{"name": "acme", "priority": 1}, {"name": "acme", "priority": 1}])
+    # Priorities left unset never collide.
+    assert len(_space([{"name": "acme"}, {"name": "acme"}])) == 2
+
+
+def test_space_priority_type():
+    for bad in ("1", 1.5, True):
+        assert "priority must be an integer" in _space_reason(
+            {"name": "acme", "priority": bad}
+        )
+
+
+def test_space_schedule():
+    assert "schedule must be a non-empty string" in _space_reason(
+        {"name": "acme", "schedule": " "}
+    )
+    assert "schedule must be a non-empty string" in _space_reason(
+        {"name": "acme", "schedule": 6}
+    )
+
+
+def test_space_narrow():
+    assert "narrow must be a mapping" in _narrow_reason(["train"])
+    assert "unknown field 'colour'" in _narrow_reason(
+        {"steps": ["train"], "colour": "blue"}
+    )
+    for bad in (None, [], "", "train"):
+        assert "steps must list at least one step name" in _narrow_reason(
+            {"steps": bad}
+        )
+    assert "every step must be a non-empty string" in _narrow_reason(
+        {"steps": ["train", ""]}
+    )
+    assert "caps must be a mapping of step to range" in _narrow_reason(
+        {"steps": ["train"], "caps": ["<3"]}
+    )
+    assert "must be a version range string" in _narrow_reason(
+        {"steps": ["train"], "caps": {"train": 3}}
+    )
+    assert "train" in _narrow_reason(
+        {"steps": ["train"], "caps": {"train": "<three"}}
+    )

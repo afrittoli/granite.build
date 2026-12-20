@@ -388,6 +388,14 @@ class GBServerDeploymentSettings(BaseModel):
     name the pinned commit).  Its signers, record sources, approvals and
     store key stay the pin's.  A private pin is never mirrored."""
 
+    accepted_channels: List[Dict[str, Any]] = []
+    """Channels this server accepts catalogues from (YAML only): each entry
+    holds a channel's ``name`` (its namespace), ``uri`` (its repository),
+    ``keys`` (the public key fingerprints allowed to sign its
+    ``channel.yaml``) and ``gate`` (how its new versions are admitted).
+    Parsed and checked by
+    :func:`gbserver.catalogue.channels_config.parse_accepted_channels`."""
+
     catalogue_policy: CataloguePolicy = "fail"
     """``fail``: a catalogue that does not verify fails the build; ``warn``: the
     failure is logged and recorded in lineage, and the build continues; ``off``:
@@ -490,6 +498,7 @@ YAML_ONLY_FIELDS = {
     "catalogue_record_sources",
     "catalogue_approvers",
     "catalogue_mirrors",
+    "accepted_channels",
 }
 
 _BOOL_FIELDS = {
