@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for :mod:`gbcommon.catalogue.steprelease`."""
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from gbcommon.catalogue.contenthash import step_content_hash
+from gbcommon.catalogue.contractdiff import Change, ContractDiff, Severity
+from gbcommon.catalogue.definition import StepDefinition, parse_definition
+from gbcommon.catalogue.release import ReleaseError
+from gbcommon.catalogue.signing import SignatureError, generate_keypair
+from gbcommon.catalogue.steprelease import (
+    STEP_RELEASE_SCHEMA,
+    StepReleaseRecord,
+    build_step_release_record,
+    bump_of,
+    check_bump,
+    definition_from_yaml,
+    find_definition_file,
+    parse_tag,
+    parse_version,
+    required_bump,
+    sign_step_release,
+    tag_for,
+    verify_step_release,
+    verify_step_tree,
+)
+
+_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+_SOURCE = "https://git.example.com/acme/eval-steps"
+
+
+def _definition(
+    name: str = "eval/unitxt",
+    major: int = 1,
+    version: str | None = "1.0.0",
+    limit_default: int = 0,
+) -> str:
+    """Render a minimal valid definition.yaml."""
+    data: dict = {
+        "name": name,
+        "major": major,
+        "description": "A test step.",
+        "config": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Instances per task.",
+                    "default": limit_default,
+                }
+            },
+        },
+    }
+    if version is not None:
+        data["version"] = version
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+def _defn(text: str) -> StepDefinition:
+    """Parse a definition from YAML text."""
+    return parse_definition(yaml.safe_load(text), source="definition.yaml")
+
+
+def _step(
+    root: Path,
+    directory: str = "eval/unitxt",
+    definition: str | None = None,
+    implementation: str = "print('hello')\n",
+) -> None:
+    """Add a step definition and an implementation file to ``root``."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / directory).mkdir(parents=True, exist_ok=True)
+    (root / directory / "definition.yaml").write_text(
+        definition or _definition(), encoding="utf-8"
+    )
+    (root / directory / "main.py").write_text(implementation, encoding="utf-8")
+
+
+def _record(**overrides: object) -> StepReleaseRecord:
+    """Build a valid step release record, with optional overrides."""
+    data: dict = {
+        "step": "eval/unitxt",
+        "version": "1.2.0",
+        "source": _SOURCE,
+        "commit": _COMMIT,
+        "dir": "eval/unitxt",
+        "content_hash": "sha256:" + "ab" * 32,
+        "images": (),
+    }
+    data.update(overrides)
+    return StepReleaseRecord(**data)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# versions and bumps
+# ---------------------------------------------------------------------------
+
+
+def test_parse_version() -> None:
+    assert parse_version("2.3.0") == (2, 3, 0)
+    assert parse_version("0.0.1") == (0, 0, 1)
+
+
+@pytest.mark.parametrize("version", ["1.2", "v1.2.3", "1.2.3.4", "1.2.x", "", None, 1])
+def test_parse_version_rejects_bad(version: object) -> None:
+    with pytest.raises(ReleaseError, match="MAJOR.MINOR.PATCH"):
+        parse_version(version)
+
+
+def test_bump_of() -> None:
+    assert bump_of("1.2.3", "1.2.4") == "patch"
+    assert bump_of("1.2.3", "1.3.0") == "minor"
+    assert bump_of("1.2.3", "2.0.0") == "major"
+    assert bump_of("1.2.3", "2.1.0") == "major"
+
+
+@pytest.mark.parametrize(
+    "old,new", [("1.2.3", "1.2.3"), ("1.2.3", "1.2.2"), ("2.0.0", "1.9.9")]
+)
+def test_bump_of_rejects_non_increase(old: str, new: str) -> None:
+    with pytest.raises(ReleaseError, match="not higher than the previous release"):
+        bump_of(old, new)
+
+
+# ---------------------------------------------------------------------------
+# tags
+# ---------------------------------------------------------------------------
+
+
+def test_tag_for() -> None:
+    assert tag_for("eval/unitxt", "2.3.0") == "eval/unitxt/v2.3.0"
+    assert tag_for("train", "0.1.0") == "train/v0.1.0"
+
+
+def test_tag_for_rejects_bad_step() -> None:
+    with pytest.raises(ReleaseError, match="step name"):
+        tag_for("Eval/unitxt", "2.3.0")
+
+
+def test_tag_for_rejects_bad_version() -> None:
+    with pytest.raises(ReleaseError, match="MAJOR.MINOR.PATCH"):
+        tag_for("eval/unitxt", "2.3")
+
+
+def test_parse_tag() -> None:
+    assert parse_tag("eval/unitxt/v2.3.0") == ("eval/unitxt", "2.3.0")
+    assert parse_tag("train/v0.1.0") == ("train", "0.1.0")
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "eval/unitxt/2.3.0",  # no v prefix
+        "eval/unitxt/v2.3",  # not semver
+        "v1.2.3",  # no step part
+        "eval/unitxt/latest",  # not a version
+        "Eval/unitxt/v1.2.3",  # invalid step name
+        "eval/unitxt",  # no version part
+        "",
+    ],
+)
+def test_parse_tag_rejects(tag: str) -> None:
+    assert parse_tag(tag) is None
+
+
+def test_tag_round_trip() -> None:
+    step, version = "eval/unitxt", "2.3.0"
+    assert parse_tag(tag_for(step, version)) == (step, version)
+
+
+# ---------------------------------------------------------------------------
+# required_bump and check_bump
+# ---------------------------------------------------------------------------
+
+
+def test_required_bump_breaking_is_major() -> None:
+    old = _defn(_definition())
+    # Narrows the type of `limit`: a breaking change.
+    breaking = yaml.safe_dump(
+        {
+            "name": "eval/unitxt",
+            "major": 1,
+            "version": "1.1.0",
+            "description": "A test step.",
+            "config": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "string", "description": "Instances per task."}
+                },
+            },
+        },
+        sort_keys=False,
+    )
+    new = _defn(breaking)
+    assert required_bump(old, new) == "major"
+
+
+def test_required_bump_additive_is_minor() -> None:
+    old = _defn(_definition())
+    additive = yaml.safe_dump(
+        {
+            "name": "eval/unitxt",
+            "major": 1,
+            "version": "1.1.0",
+            "description": "A test step.",
+            "config": {
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "Instances per task.",
+                        "default": 0,
+                    },
+                    "batch": {
+                        "type": "integer",
+                        "description": "Batch size.",
+                    },
+                },
+            },
+        },
+        sort_keys=False,
+    )
+    assert required_bump(old, _defn(additive)) == "minor"
+
+
+def test_required_bump_unchanged_contract_is_patch() -> None:
+    old = _defn(_definition())
+    # A default change is a behaviour change: patch.
+    new = _defn(_definition(limit_default=1))
+    assert required_bump(old, new) == "patch"
+
+
+def test_required_bump_major_change_is_major() -> None:
+    old = _defn(_definition())
+    new = _defn(_definition(major=2, version="2.0.0"))
+    assert required_bump(old, new) == "major"
+
+
+def test_required_bump_rejects_different_steps() -> None:
+    with pytest.raises(ValueError, match="different names"):
+        required_bump(_defn(_definition()), _defn(_definition(name="eval/other")))
+
+
+def test_check_bump_allows_equal_and_higher() -> None:
+    check_bump("1.0.0", "1.0.1", "patch")
+    check_bump("1.0.0", "1.1.0", "patch")
+    check_bump("1.0.0", "2.0.0", "patch")
+    check_bump("1.0.0", "1.1.0", "minor")
+    check_bump("1.0.0", "2.0.0", "minor")
+    check_bump("1.0.0", "2.0.0", "major")
+
+
+def test_check_bump_refuses_lower_bump() -> None:
+    changes = ContractDiff(
+        (Change(Severity.BREAKING, "config.limit", "narrows type of `limit`"),)
+    )
+    with pytest.raises(ReleaseError) as excinfo:
+        check_bump("1.2.0", "1.2.1", "major", changes)
+    message = str(excinfo.value)
+    assert "requires a major bump" in message
+    assert "1.2.0 -> 1.2.1" in message
+    assert "narrows type of `limit`" in message
+
+
+def test_check_bump_refuses_minor_when_major_required() -> None:
+    with pytest.raises(ReleaseError, match="requires a major bump"):
+        check_bump("1.2.0", "1.3.0", "major")
+
+
+def test_check_bump_refuses_patch_when_minor_required() -> None:
+    with pytest.raises(ReleaseError, match="requires a minor bump"):
+        check_bump("1.2.0", "1.2.1", "minor")
+
+
+def test_check_bump_refuses_downgrade() -> None:
+    with pytest.raises(ReleaseError, match="not higher than the previous release"):
+        check_bump("1.3.0", "1.2.9", "patch")
+
+
+def test_check_bump_rejects_bad_required() -> None:
+    with pytest.raises(ReleaseError, match="must be one of"):
+        check_bump("1.0.0", "1.0.1", "huge")
+
+
+# ---------------------------------------------------------------------------
+# record serialisation
+# ---------------------------------------------------------------------------
+
+
+def test_record_round_trip() -> None:
+    record = _record(images=("localhost:5001/acme/toy@sha256:" + "cd" * 32,))
+    parsed = StepReleaseRecord.from_json(record.to_canonical_json())
+    assert parsed == record
+
+
+def test_record_canonical_json_is_deterministic() -> None:
+    record = _record()
+    obj = json.loads(record.to_canonical_json())
+    assert obj["schema"] == STEP_RELEASE_SCHEMA
+    # Keys sorted, separators compact.
+    assert record.to_canonical_json() == json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"step": "Eval/unitxt"}, "step:"),
+        ({"version": "1.2"}, "version:"),
+        ({"source": ""}, "source:"),
+        ({"source": "https://git.example.com/acme/eval-steps.git"}, "canonical"),
+        ({"commit": "abc"}, "commit:"),
+        ({"dir": "../escape"}, "dir:"),
+        ({"content_hash": "deadbeef"}, "content_hash:"),
+        ({"images": ("ubuntu:latest",)}, "images:"),
+    ],
+)
+def test_record_from_json_rejects_bad_fields(
+    overrides: dict, match: str
+) -> None:
+    record = _record(**overrides)
+    with pytest.raises(ReleaseError, match=match):
+        StepReleaseRecord.from_json(record.to_canonical_json())
+
+
+def test_record_from_json_rejects_bad_schema() -> None:
+    data = json.loads(_record().to_canonical_json())
+    data["schema"] = "gb-step-release/v0"
+    with pytest.raises(ReleaseError, match="schema must be"):
+        StepReleaseRecord.from_json(json.dumps(data).encode("utf-8"))
+
+
+def test_record_from_json_rejects_unknown_key() -> None:
+    data = json.loads(_record().to_canonical_json())
+    data["extra"] = "nope"
+    with pytest.raises(ReleaseError, match="unknown key 'extra'"):
+        StepReleaseRecord.from_json(json.dumps(data).encode("utf-8"))
+
+
+def test_record_from_json_rejects_missing_key() -> None:
+    data = json.loads(_record().to_canonical_json())
+    del data["commit"]
+    with pytest.raises(ReleaseError, match="missing key 'commit'"):
+        StepReleaseRecord.from_json(json.dumps(data).encode("utf-8"))
+
+
+def test_record_from_json_rejects_bad_json() -> None:
+    with pytest.raises(ReleaseError, match="not valid JSON"):
+        StepReleaseRecord.from_json(b"{nope")
+    with pytest.raises(ReleaseError, match="not valid UTF-8"):
+        StepReleaseRecord.from_json(b"\xff\xfe")
+
+
+# ---------------------------------------------------------------------------
+# building and verifying
+# ---------------------------------------------------------------------------
+
+
+def test_find_definition_file_prefers_definition_yaml(tmp_path: Path) -> None:
+    _step(tmp_path)
+    assert find_definition_file(tmp_path, "eval/unitxt") == (
+        tmp_path / "eval/unitxt" / "definition.yaml"
+    )
+
+
+def test_find_definition_file_in_definitions_dir(tmp_path: Path) -> None:
+    _step(tmp_path)
+    (tmp_path / "eval/unitxt" / "definition.yaml").unlink()
+    definitions = tmp_path / "eval/unitxt" / "definitions"
+    definitions.mkdir()
+    (definitions / "unitxt.yaml").write_text(_definition(), encoding="utf-8")
+    assert find_definition_file(tmp_path, "eval/unitxt") == definitions / "unitxt.yaml"
+
+
+def test_find_definition_file_rejects_missing(tmp_path: Path) -> None:
+    _step(tmp_path)
+    (tmp_path / "eval/unitxt" / "definition.yaml").unlink()
+    with pytest.raises(ReleaseError, match="no definition.yaml found"):
+        find_definition_file(tmp_path, "eval/unitxt")
+
+
+def test_find_definition_file_rejects_several(tmp_path: Path) -> None:
+    _step(tmp_path)
+    definitions = tmp_path / "eval/unitxt" / "definitions"
+    definitions.mkdir()
+    (definitions / "a.yaml").write_text(_definition(), encoding="utf-8")
+    (definitions / "b.yaml").write_text(_definition(), encoding="utf-8")
+    with pytest.raises(ReleaseError, match="more than one definition"):
+        find_definition_file(tmp_path, "eval/unitxt")
+
+
+def test_build_step_release_record(tmp_path: Path) -> None:
+    _step(tmp_path)
+    record = build_step_release_record(
+        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
+    )
+    expected = step_content_hash(tmp_path, "eval/unitxt", (), ())
+    assert record == _record(
+        version="1.0.0", content_hash=expected, images=()
+    )
+
+
+def test_build_step_release_record_requires_version(tmp_path: Path) -> None:
+    _step(tmp_path, definition=_definition(version=None))
+    with pytest.raises(ReleaseError, match="carries no version"):
+        build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+
+
+def test_build_step_release_record_rejects_bad_commit(tmp_path: Path) -> None:
+    _step(tmp_path)
+    with pytest.raises(ReleaseError, match="commit must be"):
+        build_step_release_record(tmp_path, "eval/unitxt", "abc", source=_SOURCE)
+
+
+def test_build_step_release_record_canonicalises_source(tmp_path: Path) -> None:
+    _step(tmp_path)
+    record = build_step_release_record(
+        tmp_path,
+        "eval/unitxt",
+        _COMMIT,
+        source=f"{_SOURCE}.git",
+    )
+    assert record.source == _SOURCE
+
+
+def test_verify_step_tree_matches(tmp_path: Path) -> None:
+    _step(tmp_path)
+    record = build_step_release_record(
+        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
+    )
+    verify_step_tree(tmp_path, record)
+
+
+def test_verify_step_tree_refuses_tampered_tree(tmp_path: Path) -> None:
+    _step(tmp_path)
+    record = build_step_release_record(
+        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
+    )
+    (tmp_path / "eval/unitxt" / "main.py").write_text(
+        "print('tampered')\n", encoding="utf-8"
+    )
+    with pytest.raises(ReleaseError, match="content hash mismatch"):
+        verify_step_tree(tmp_path, record)
+
+
+def test_verify_step_tree_refuses_other_version(tmp_path: Path) -> None:
+    _step(tmp_path)
+    record = build_step_release_record(
+        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
+    )
+    _step(tmp_path, definition=_definition(version="1.0.1"))
+    with pytest.raises(ReleaseError, match="names version"):
+        verify_step_tree(tmp_path, record)
+
+
+def test_sign_and_verify_step_release(tmp_path: Path) -> None:
+    _step(tmp_path)
+    record = build_step_release_record(
+        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
+    )
+    private, public = tmp_path / "k.pem", tmp_path / "k.pub"
+    generate_keypair(private, public)
+    signature = sign_step_release(record, private.read_bytes())
+    verified = verify_step_release(
+        record.to_canonical_json(), signature, public.read_bytes(), tmp_path
+    )
+    assert verified == record
+
+
+def test_verify_step_release_refuses_wrong_key(tmp_path: Path) -> None:
+    _step(tmp_path)
+    record = build_step_release_record(
+        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
+    )
+    private, public = tmp_path / "k.pem", tmp_path / "k.pub"
+    other_private, other_public = tmp_path / "o.pem", tmp_path / "o.pub"
+    generate_keypair(private, public)
+    generate_keypair(other_private, other_public)
+    signature = sign_step_release(record, other_private.read_bytes())
+    with pytest.raises(SignatureError, match="verification failed"):
+        verify_step_release(
+            record.to_canonical_json(), signature, public.read_bytes(), tmp_path
+        )
+
+
+def test_verify_step_release_refuses_tampered_record(tmp_path: Path) -> None:
+    _step(tmp_path)
+    record = build_step_release_record(
+        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
+    )
+    private, public = tmp_path / "k.pem", tmp_path / "k.pub"
+    generate_keypair(private, public)
+    signature = sign_step_release(record, private.read_bytes())
+    tampered = _record(
+        version="9.9.9", content_hash=record.content_hash
+    ).to_canonical_json()
+    with pytest.raises(SignatureError):
+        verify_step_release(tampered, signature, public.read_bytes(), tmp_path)
+
+
+def test_definition_from_yaml() -> None:
+    defn = definition_from_yaml(_definition(), "tag:eval/unitxt/definition.yaml")
+    assert defn.name == "eval/unitxt"
+    assert defn.version == "1.0.0"
+
+
+def test_definition_from_yaml_rejects_bad_yaml() -> None:
+    with pytest.raises(ReleaseError, match="invalid YAML"):
+        definition_from_yaml("name: [unclosed\n", "tag:x")
+    with pytest.raises(ReleaseError, match="unknown key"):
+        definition_from_yaml("name: 1\nextra: x\n", "tag:x")

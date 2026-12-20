@@ -110,6 +110,30 @@ class TestParseDefinition:
         assert defn.inputs == {}
         assert defn.outputs == {}
 
+    def test_version(self):
+        defn = _parse(version="1.2.3")
+        assert defn.version == "1.2.3"
+
+    def test_version_optional(self):
+        assert _parse().version is None
+
+    @pytest.mark.parametrize(
+        "version", ["1.2", "1.2.3.4", "v1.2.3", "1.2.x", 1, True, None]
+    )
+    def test_invalid_version(self, version: object):
+        with pytest.raises(DefinitionError, match="definition.yaml: version:"):
+            _parse(version=version)
+
+    def test_version_major_mismatch(self):
+        with pytest.raises(DefinitionError) as excinfo:
+            _parse(version="2.0.0")
+        assert str(excinfo.value) == (
+            "definition.yaml: version: major 2 differs from the major field 1"
+        )
+
+    def test_version_major_agrees(self):
+        assert _parse(major=2, version="2.0.0").version == "2.0.0"
+
     def test_optional_fields(self):
         defn = _parse(
             deprecated=True,

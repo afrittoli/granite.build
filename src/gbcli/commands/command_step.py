@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import subprocess
 import sys
 import time
-from typing import Dict, List
+from pathlib import Path
+from typing import Dict, List, NoReturn
 
 import click
 from tabulate import tabulate
@@ -14,7 +16,7 @@ from gbcli.commands.command_auth import str_exc_chain
 from gbcli.commands.common_options import (
     common_options,
     enforce_version_check,
-    pass_context_and_reject_standalone,
+    reject_standalone,
 )
 from gbcli.utils.gbconstants import (
     CLIPBOARD_CHAR,
@@ -27,13 +29,18 @@ from gbcli.utils.utils import render_plain, render_pretty, step_uri_notation
 
 
 @click.group("step")
-@pass_context_and_reject_standalone
-def cli(ctx):
-    """Work with steps"""
+def cli():
+    """Work with steps.
+
+    The server-backed subcommands (list, describe) are guarded against
+    standalone mode individually: the offline release subcommands (check,
+    release) must run without a gbserver.
+    """
 
 
 @cli.command()
 @click.pass_context
+@reject_standalone
 @click.option("--space", help="Space name.")
 @click.option("--step-repo", help="Step GitHub repository URL.")
 @click.option(
@@ -153,6 +160,7 @@ def list(
 
 @cli.command()
 @click.pass_context
+@reject_standalone
 @click.argument("step_name", required=True)
 @click.option("--space", help="Space name.")
 @click.option("--step-repo", help="Step GitHub repository URL.")
@@ -390,3 +398,258 @@ def describe(
 #     """Create a step from existing script. Sets up a new launcher to use. Adds to the step registry for this space."""
 #     click.echo("This command is not yet available.")
 #     ctx.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Offline step release commands (no gbserver needed)
+# ---------------------------------------------------------------------------
+
+
+def _fail(message: str) -> NoReturn:
+    """Print a one-line error to stderr and exit 1."""
+    click.echo(f"error: {' '.join(str(message).split())}", err=True)
+    sys.exit(1)
+
+
+def _git(repo: Path, *args: str) -> str:
+    """Run git in ``repo``; return its stdout, exiting on failure.
+
+    Args:
+        repo: The git repository to run in.
+        *args: The git arguments.
+
+    Exits with a one-line error when git fails.
+    """
+    done = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if done.returncode != 0:
+        detail = done.stderr.strip() or done.stdout.strip() or "(no output)"
+        _fail(f"git {' '.join(args)} in {repo} failed: {detail}")
+    return done.stdout.strip()
+
+
+def _previous_release(
+    repo: Path, step: str, step_dir: str
+) -> "tuple[str, object] | None":
+    """The highest previous release of ``step`` in ``repo``.
+
+    Args:
+        repo: The git repository.
+        step: The step name.
+        step_dir: The step's directory, where the tagged definition is read.
+
+    Returns:
+        ``(version, StepDefinition)`` of the highest ``<step>/v*`` tag, or
+        None when the step has no release yet.  The definition is read from
+        the tag's tree.
+
+    Exits with a one-line error when git fails or the tagged tree holds no
+        single definition for the step.
+    """
+    from gbcommon.catalogue.steprelease import parse_tag
+
+    listing = _git(repo, "tag", "--list", f"{step}/v*")
+    best_tag = ""
+    best_version = ""
+    for tag in listing.splitlines():
+        parsed = parse_tag(tag)
+        if parsed and parsed[0] == step:
+            version = parsed[1]
+            if not best_version or _version_key(version) > _version_key(best_version):
+                best_version, best_tag = version, tag
+    if not best_tag:
+        return None
+    return best_version, _definition_at(repo, best_tag, step_dir)
+
+
+def _version_key(version: str) -> "tuple[int, int, int]":
+    """The numeric parts of a semver version (errors exit the CLI)."""
+    from gbcommon.catalogue.steprelease import parse_version
+
+    try:
+        return parse_version(version)
+    except ValueError as exc:
+        _fail(str(exc))
+
+
+def _definition_at(repo: Path, tag: str, step_dir: str) -> object:
+    """Load a step's definition from a tagged tree.
+
+    Args:
+        repo: The git repository.
+        tag: The release tag to read from.
+        step_dir: Where to look for the definition in the tagged tree.
+
+    Exits with a one-line error when the tag holds no single definition.
+    """
+    from gbcommon.catalogue.steprelease import definition_from_yaml
+
+    listing = [
+        line
+        for line in _git(repo, "ls-tree", "-r", "--name-only", tag, "--", step_dir)
+        .splitlines()
+        if line
+    ]
+    candidates = sorted(
+        line
+        for line in listing
+        if line == f"{step_dir}/definition.yaml"
+        or (line.startswith(f"{step_dir}/definitions/") and line.endswith(".yaml"))
+    )
+    if not candidates:
+        _fail(f"no definition found under {step_dir!r} at {tag}")
+    if len(candidates) > 1:
+        _fail(
+            f"{tag} holds more than one definition under {step_dir!r}: "
+            + ", ".join(candidates)
+        )
+    path = candidates[0]
+    text = _git(repo, "show", f"{tag}:{path}")
+    return definition_from_yaml(text, f"{tag}:{path}")
+
+
+def _run_check(repo: Path, step_dir: str) -> "tuple[object, str, str]":
+    """Check that the step at ``step_dir`` is ready to release.
+
+    Loads the definition, requires its version, refuses an existing tag for
+    it, and checks the version bump against the highest previous release of
+    the step.
+
+    Returns:
+        ``(definition, previous_version, tag)``; ``previous_version`` is ""
+        for a first release.
+
+    Exits with a one-line error when any check fails.
+    """
+    from gbcommon.catalogue.contractdiff import diff_definitions
+    from gbcommon.catalogue.release import ReleaseError
+    from gbcommon.catalogue.steprelease import (
+        check_bump,
+        load_step_definition,
+        required_bump,
+        tag_for,
+    )
+
+    try:
+        definition = load_step_definition(repo, step_dir)
+    except ReleaseError as exc:
+        _fail(str(exc))
+    if definition.version is None:
+        _fail(
+            f"step {definition.ref} carries no version; a step release needs "
+            "a version in its definition"
+        )
+    tag = tag_for(definition.name, definition.version)
+    if _git(repo, "tag", "--list", tag):
+        _fail(f"tag {tag} already exists")
+    previous = _previous_release(repo, definition.name, step_dir)
+    previous_version = ""
+    if previous is not None:
+        previous_version, old_definition = previous
+        try:
+            required = required_bump(old_definition, definition)
+        except ValueError as exc:
+            _fail(str(exc))
+        # diff_definitions only compares within a major; a change of the
+        # major field is itself the major bump required_bump classified.
+        changes = (
+            diff_definitions(old_definition, definition)
+            if old_definition.major == definition.major
+            else None
+        )
+        check_bump(previous_version, definition.version, required, changes)
+    return definition, previous_version, tag
+
+
+@cli.command()
+@click.argument("repo_root", type=click.Path(file_okay=False))
+@click.argument("step_dir")
+def check(repo_root, step_dir):
+    """Check that the step at STEP_DIR is ready to release.
+
+    Loads the step's definition, finds the highest previous release tag of
+    the step in the local git repo, checks the version bump the contract
+    change requires, and that the release tag does not exist yet.
+    """
+    definition, previous_version, tag = _run_check(Path(repo_root), step_dir)
+    if previous_version:
+        click.echo(
+            f"previous release {definition.name} {previous_version}; "
+            f"this release {definition.version} ({tag})"
+        )
+    else:
+        click.echo(f"first release of {definition.name} {definition.version} ({tag})")
+    click.echo(f"ok {definition.ref} at {step_dir}")
+
+
+@cli.command()
+@click.argument("repo_root", type=click.Path(file_okay=False))
+@click.argument("step_dir")
+@click.option(
+    "--key",
+    required=True,
+    type=click.Path(dir_okay=False),
+    help="The PEM private key to sign the step release record with.",
+)
+@click.option(
+    "--out",
+    required=True,
+    type=click.Path(file_okay=False),
+    help="Directory to write the step release record and signature into.",
+)
+@click.option(
+    "--source",
+    help="The git URI of the repo the release is cut from; defaults to the "
+    "origin remote. Stored canonical in the signed record.",
+)
+def release(repo_root, step_dir, key, out, source):
+    """Build, sign and tag a release of the step at STEP_DIR.
+
+    Runs the same checks as ``gb step check``, builds and signs the step
+    release record at the HEAD commit, writes it to
+    ``<out>/<step>/<version>.json`` and ``.sig``, and creates the local
+    annotated tag ``<step>/v<version>`` (nothing is pushed).
+    """
+    from gbcommon.catalogue.release import ReleaseError
+    from gbcommon.catalogue.signing import SignatureError, sign_blob
+    from gbcommon.catalogue.steprelease import build_step_release_record
+
+    repo = Path(repo_root)
+    definition, _previous_version, tag = _run_check(repo, step_dir)
+    dirty = _git(repo, "status", "--porcelain", "--", step_dir)
+    if dirty:
+        _fail(f"the working tree is dirty for {step_dir}: {dirty.splitlines()[0]}")
+    commit = _git(repo, "rev-parse", "HEAD")
+    if not source:
+        if "origin" not in _git(repo, "remote").split():
+            _fail("no --source given and the repo has no origin remote")
+        source = _git(repo, "remote", "get-url", "origin")
+    try:
+        record = build_step_release_record(repo, step_dir, commit, source=source)
+        private_pem = Path(key).read_bytes()
+    except ReleaseError as exc:
+        _fail(str(exc))
+    except OSError as exc:
+        _fail(f"cannot read private key: {exc}")
+    record_path = Path(out) / record.step / f"{record.version}.json"
+    signature_path = record_path.with_suffix(".sig")
+    if record_path.exists():
+        _fail(f"{record_path} already exists")
+    record_bytes = record.to_canonical_json()
+    try:
+        signature = sign_blob(record_bytes, private_pem)
+    except SignatureError as exc:
+        _fail(str(exc))
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    record_path.write_bytes(record_bytes)
+    signature_path.write_text(signature + "\n", encoding="ascii")
+    _git(repo, "tag", "-a", tag, "-m", f"step release {record.step} {record.version}")
+    click.echo(str(record_path))
+    click.echo(str(signature_path))
+    click.echo(f"tagged {tag} at {commit}")
+    click.echo(f"source {record.source}")
+    click.echo(f"content hash {record.content_hash}")

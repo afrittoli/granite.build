@@ -30,10 +30,14 @@ IO_TYPES: tuple[str, ...] = ("dataset", "fileset", "model", "bucket")
 # A step name is [a-z0-9][a-z0-9_-]* segments joined by "/".
 _SEGMENT_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
+# A step version is semver MAJOR.MINOR.PATCH (no pre-release or build parts).
+_SEMVER_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+
 _TOP_LEVEL_KEYS = frozenset(
     {
         "name",
         "major",
+        "version",
         "description",
         "deprecated",
         "replaced_by",
@@ -72,6 +76,9 @@ class StepDefinition:
     Attributes:
         name: The path-like step name, e.g. ``eval/unitxt``.
         major: The step's major number; changes only on a breaking change.
+        version: The step's full version, ``MAJOR.MINOR.PATCH``; its MAJOR
+            must equal :attr:`major`.  Optional: the step-release tooling
+            requires it, the catalogue code reads it when present.
         description: What the step does, for step users.
         config: The JSON Schema (draft 2020-12, type object) of the config.
         inputs: The step's inputs, by name.
@@ -87,6 +94,7 @@ class StepDefinition:
     config: dict[str, Any]
     inputs: dict[str, IOSpec]
     outputs: dict[str, IOSpec]
+    version: str | None = None
     deprecated: bool = False
     replaced_by: str | None = None
     shared_files: tuple[str, ...] = ()
@@ -235,6 +243,18 @@ def parse_definition(
     if isinstance(major, bool) or not isinstance(major, int) or major < 1:
         _fail(source, "major", "must be an integer >= 1")
 
+    version = data.get("version")
+    if version is not None:
+        if not isinstance(version, str) or not _SEMVER_RE.fullmatch(version):
+            _fail(source, "version", "must be MAJOR.MINOR.PATCH")
+        version_major = int(version.split(".", 1)[0])
+        if version_major != major:
+            _fail(
+                source,
+                "version",
+                f"major {version_major} differs from the major field {major}",
+            )
+
     if "description" not in data:
         _fail(source, "description", "missing")
     description = data["description"]
@@ -281,6 +301,7 @@ def parse_definition(
     return StepDefinition(
         name=name,
         major=major,
+        version=version,
         description=description,
         config=config,
         inputs=inputs,

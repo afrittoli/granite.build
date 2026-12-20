@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""Channel indexes: the signed list of steps a channel distributes.
+
+A channel replaces a catalogue as the unit of distribution: it is a signed
+index, maintained by channel maintainers outside any deployed system, that
+lists repositories and the step versions it distributes.  The channel name
+is the namespace of every step in its repositories; a repository belongs to
+one channel.
+
+The index is a ``channel.yaml`` at the channel repo's root::
+
+    channel: acme
+    repositories:
+      - uri: https://github.com/acme/eval-steps.git
+        signer: <public key fingerprint that signs this repo's step releases>
+        records: <URI of the step release records location>   # optional
+        steps:
+          eval/score:
+            versions: ["2.3.0", "2.4.1"]     # exact list, or
+          eval/judge:
+            range: ">=1.2,<2"                # a range; one of the two
+            withdrawn: ["1.3.0"]             # optional
+
+Signing covers the canonical JSON form of the parsed index, so a reformatted
+``channel.yaml`` that parses the same still verifies.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping
+
+import yaml
+
+from gbcommon.catalogue.signing import sign_blob, verify_blob
+from gbcommon.catalogue.source import same_source
+from gbcommon.catalogue.steprelease import parse_version
+
+CHANNEL_INDEX_SCHEMA = "gb-channel-index/v1"
+
+_CHANNEL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+_FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
+_STEP_SEGMENT_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
+_SEMVER_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+_RANGE_CLAUSE_RE = re.compile(r"(>=|<=|==|>|<)\s*([0-9]+\.[0-9]+\.[0-9]+)")
+
+_INDEX_KEYS = frozenset({"schema", "channel", "repositories"})
+_REPO_KEYS = frozenset({"uri", "signer", "records", "steps"})
+_STEP_KEYS = frozenset({"versions", "range", "withdrawn"})
+
+_RANGE_OPS = {
+    ">=": lambda a, b: a >= b,
+    ">": lambda a, b: a > b,
+    "<=": lambda a, b: a <= b,
+    "<": lambda a, b: a < b,
+    "==": lambda a, b: a == b,
+}
+
+
+class ChannelError(ValueError):
+    """Raised when a channel index cannot be parsed or verified."""
+
+
+def _is_step_name(name: str) -> bool:
+    """Return whether ``name`` is '/'-joined ``[a-z0-9][a-z0-9_-]*`` segments."""
+    return bool(name) and all(
+        _STEP_SEGMENT_RE.fullmatch(segment) for segment in name.split("/")
+    )
+
+
+class VersionRange:
+    """A comma-separated conjunction of ``>=, >, <=, <, ==`` clauses over semver.
+
+    Attributes:
+        clauses: The ``(operator, version)`` pairs, in the order written.
+    """
+
+    def __init__(self, text: str):
+        """Parse a range such as ``">=1.2,<2"``.
+
+        Args:
+            text: The range syntax: comma-separated clauses, each an operator
+                (``>=``, ``>``, ``<=``, ``<`` or ``==``) followed by a
+                ``MAJOR.MINOR.PATCH`` version.
+
+        Raises:
+            ChannelError: If ``text`` is not a valid range.
+        """
+        if not isinstance(text, str) or not text.strip():
+            raise ChannelError(f"range must be a non-empty string: {text!r}")
+        clauses: list[tuple[str, str]] = []
+        for part in text.split(","):
+            clause = part.strip()
+            if not clause:
+                raise ChannelError(f"range has an empty clause: {text!r}")
+            match = _RANGE_CLAUSE_RE.fullmatch(clause)
+            if not match:
+                raise ChannelError(
+                    f"invalid range clause {clause!r}: must be one of "
+                    ">=, >, <=, <, == followed by MAJOR.MINOR.PATCH"
+                )
+            clauses.append((match.group(1), match.group(2)))
+        self.clauses: tuple[tuple[str, str], ...] = tuple(clauses)
+
+    def matches(self, version: str) -> bool:
+        """Return whether ``version`` satisfies every clause of the range.
+
+        Args:
+            version: A ``MAJOR.MINOR.PATCH`` version.
+
+        Returns:
+            Whether the version is in the range.
+
+        Raises:
+            ChannelError: If ``version`` is not ``MAJOR.MINOR.PATCH``.
+        """
+        try:
+            parsed = parse_version(version)
+            return all(
+                _RANGE_OPS[operator](parsed, parse_version(bound))
+                for operator, bound in self.clauses
+            )
+        except ValueError as exc:
+            raise ChannelError(str(exc)) from exc
+
+    def __str__(self) -> str:
+        return ",".join(f"{op}{version}" for op, version in self.clauses)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, VersionRange) and other.clauses == self.clauses
+
+    def __hash__(self) -> int:
+        return hash(self.clauses)
+
+
+@dataclass(frozen=True)
+class ChannelStep:
+    """The versions of one step a channel distributes from one repository.
+
+    Attributes:
+        versions: The exact versions distributed; empty when ``range`` is set.
+        range: A :class:`VersionRange` syntax string, empty when ``versions``
+            is set.  Exactly one of the two is set.
+        withdrawn: Versions listed elsewhere in the entry but not distributed.
+    """
+
+    versions: tuple[str, ...] = ()
+    range: str = ""
+    withdrawn: tuple[str, ...] = ()
+
+    def matches(self, version: str) -> bool:
+        """Return whether the entry distributes ``version``.
+
+        A ``versions`` entry distributes exactly the listed versions; a
+        ``range`` entry distributes every version in the range.  A withdrawn
+        version is never distributed.
+
+        Raises:
+            ChannelError: If ``version`` is not ``MAJOR.MINOR.PATCH``.
+        """
+        try:
+            parse_version(version)
+        except ValueError as exc:
+            raise ChannelError(str(exc)) from exc
+        if version in self.withdrawn:
+            return False
+        if self.range:
+            return VersionRange(self.range).matches(version)
+        return version in self.versions
+
+
+@dataclass(frozen=True)
+class ChannelRepository:
+    """One repository a channel distributes steps from.
+
+    Attributes:
+        uri: The repository URI.
+        signer: The fingerprint of the public key that signs this repo's
+            step releases.
+        records: The URI of the step release records location; empty means
+            the repository itself.
+        steps: The steps distributed from this repository, by name.
+    """
+
+    uri: str
+    signer: str
+    records: str = ""
+    steps: Mapping[str, ChannelStep] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ChannelIndex:
+    """A parsed channel index.
+
+    Attributes:
+        channel: The channel name, the namespace of every step it
+            distributes.
+        repositories: The repositories, in file order.
+    """
+
+    channel: str
+    repositories: tuple[ChannelRepository, ...]
+
+    def to_canonical_json(self) -> bytes:
+        """Return the canonical JSON encoding of this index.
+
+        Keys are sorted, separators are compact, steps are ordered by name
+        and the ``schema`` tag is included, so the bytes depend only on the
+        index's content.
+
+        Returns:
+            The UTF-8 encoded canonical JSON.
+        """
+        repositories: list[dict[str, Any]] = []
+        for repo in self.repositories:
+            entry: dict[str, Any] = {"uri": repo.uri, "signer": repo.signer}
+            if repo.records:
+                entry["records"] = repo.records
+            steps: list[dict[str, Any]] = []
+            for name in sorted(repo.steps):
+                step = repo.steps[name]
+                item: dict[str, Any] = {"name": name}
+                if step.range:
+                    item["range"] = step.range
+                else:
+                    item["versions"] = list(step.versions)
+                if step.withdrawn:
+                    item["withdrawn"] = list(step.withdrawn)
+                steps.append(item)
+            entry["steps"] = steps
+            repositories.append(entry)
+        obj = {
+            "schema": CHANNEL_INDEX_SCHEMA,
+            "channel": self.channel,
+            "repositories": repositories,
+        }
+        return json.dumps(
+            obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+
+    @classmethod
+    def from_json(cls, data: bytes) -> ChannelIndex:
+        """Parse and validate a channel index from its JSON encoding.
+
+        Args:
+            data: The UTF-8 encoded JSON index.
+
+        Returns:
+            The validated index.
+
+        Raises:
+            ChannelError: If the bytes are not valid JSON or any field does
+                not follow the channel index format.
+        """
+        try:
+            text = bytes(data).decode("utf-8")
+        except (TypeError, UnicodeDecodeError) as exc:
+            raise ChannelError(f"channel index is not valid UTF-8: {exc}") from exc
+        try:
+            obj = json.loads(text)
+        except ValueError as exc:
+            raise ChannelError(f"channel index is not valid JSON: {exc}") from exc
+        return _parse_index(obj, "channel index")
+
+    def step(self, name: str) -> tuple[ChannelRepository, ChannelStep]:
+        """Return the repository and entry that distribute ``name``.
+
+        Args:
+            name: The step name.
+
+        Returns:
+            ``(repository, step)``.
+
+        Raises:
+            KeyError: If no repository of the channel distributes the step.
+        """
+        for repo in self.repositories:
+            if name in repo.steps:
+                return repo, repo.steps[name]
+        raise KeyError(f"step not found in channel {self.channel!r}: {name}")
+
+
+def _fail(source: str, field: str, message: str) -> None:
+    """Raise a :class:`ChannelError` naming the source and the field."""
+    where = f"{source}: {field}" if field else source
+    raise ChannelError(f"{where}: {message}")
+
+
+def _parse_index(data: Any, source: str) -> ChannelIndex:
+    """Validate a parsed channel index mapping.
+
+    Args:
+        data: The parsed mapping (from YAML or JSON).
+        source: The name of the source, used in error messages.
+
+    Returns:
+        The validated index.
+
+    Raises:
+        ChannelError: If ``data`` does not follow the channel index format.
+    """
+    if not isinstance(data, dict):
+        _fail(source, "channel", "expected a mapping")
+    unknown = set(data) - _INDEX_KEYS
+    if unknown:
+        _fail(source, sorted(unknown, key=str)[0], "unknown key")
+    if "schema" in data and data["schema"] != CHANNEL_INDEX_SCHEMA:
+        _fail(source, "schema", f"must be {CHANNEL_INDEX_SCHEMA!r}")
+    if "channel" not in data:
+        _fail(source, "channel", "missing")
+    channel = data["channel"]
+    if not isinstance(channel, str) or not _CHANNEL_NAME_RE.fullmatch(channel):
+        _fail(source, "channel", "must match [a-z0-9][a-z0-9-]*")
+    if "repositories" not in data:
+        _fail(source, "repositories", "missing")
+    repositories_value = data["repositories"]
+    if not isinstance(repositories_value, list):
+        _fail(source, "repositories", "must be a list")
+    repositories: list[ChannelRepository] = []
+    seen_uris: list[str] = []
+    seen_steps: dict[str, str] = {}
+    for index, value in enumerate(repositories_value):
+        where = f"{source}: repositories[{index}]"
+        repositories.append(
+            _parse_repository(value, where, seen_uris, seen_steps)
+        )
+    return ChannelIndex(channel=channel, repositories=tuple(repositories))
+
+
+def _parse_repository(
+    value: Any,
+    where: str,
+    seen_uris: list[str],
+    seen_steps: dict[str, str],
+) -> ChannelRepository:
+    """Validate one ``repositories`` entry.
+
+    Args:
+        value: The parsed entry.
+        where: The entry's location, for error messages.
+        seen_uris: URIs of the repositories already parsed; a duplicate is
+            refused.
+        seen_steps: Step names already distributed by another repository,
+            filled in by this parse; a duplicate across the channel is
+            refused.
+
+    Returns:
+        The validated repository.
+
+    Raises:
+        ChannelError: If the entry does not follow the format.
+    """
+    if not isinstance(value, dict):
+        _fail(where, "", "expected a mapping")
+    unknown = set(value) - _REPO_KEYS
+    if unknown:
+        _fail(where, sorted(unknown, key=str)[0], "unknown key")
+    if "uri" not in value:
+        _fail(where, "uri", "missing")
+    uri = value["uri"]
+    if not isinstance(uri, str) or not uri.strip():
+        _fail(where, "uri", "must be a non-empty string")
+    for seen in seen_uris:
+        if uri == seen or same_source(uri, seen):
+            _fail(where, "uri", f"{uri!r} is already listed in this channel")
+    seen_uris.append(uri)
+    if "signer" not in value:
+        _fail(where, "signer", "missing")
+    signer = value["signer"]
+    if not isinstance(signer, str) or not _FINGERPRINT_RE.fullmatch(signer):
+        _fail(
+            where,
+            "signer",
+            "must be a public key fingerprint (64 lowercase hex characters)",
+        )
+    records = value.get("records", "")
+    if records is None:
+        records = ""
+    if not isinstance(records, str):
+        _fail(where, "records", "must be a string")
+    if not records.strip() and records:
+        _fail(where, "records", "must be a non-empty string")
+    steps_value = value.get("steps")
+    if steps_value is None:
+        steps_value = {}
+    if not isinstance(steps_value, dict):
+        _fail(where, "steps", "must be a mapping of step name to spec")
+    steps: dict[str, ChannelStep] = {}
+    for name, spec in steps_value.items():
+        if not isinstance(name, str) or not _is_step_name(name):
+            _fail(
+                where,
+                "steps",
+                f"step name must be '/'-joined segments of [a-z0-9][a-z0-9_-]*: "
+                f"{name!r}",
+            )
+        steps[name] = _parse_step(spec, f"{where}.steps.{name}")
+        if name in seen_steps:
+            _fail(
+                where,
+                f"steps.{name}",
+                f"step {name!r} is already distributed from {seen_steps[name]!r}",
+            )
+        seen_steps[name] = uri
+    return ChannelRepository(uri=uri, signer=signer, records=records, steps=steps)
+
+
+def _parse_step(value: Any, where: str) -> ChannelStep:
+    """Validate one step spec of a repository's ``steps`` mapping.
+
+    Args:
+        value: The parsed spec.
+        where: The spec's location, for error messages.
+
+    Returns:
+        The validated step entry.
+
+    Raises:
+        ChannelError: If the spec does not follow the format.
+    """
+    if not isinstance(value, dict):
+        _fail(where, "", "expected a mapping")
+    unknown = set(value) - _STEP_KEYS
+    if unknown:
+        _fail(where, sorted(unknown, key=str)[0], "unknown key")
+    has_versions, has_range = "versions" in value, "range" in value
+    if has_versions and has_range:
+        _fail(where, "versions/range", "give exactly one of versions or range")
+    if not has_versions and not has_range:
+        _fail(where, "versions/range", "one of versions or range is required")
+    versions: tuple[str, ...] = ()
+    range_text = ""
+    if has_versions:
+        versions_value = value["versions"]
+        if not isinstance(versions_value, list) or not versions_value:
+            _fail(where, "versions", "must be a non-empty list of versions")
+        for version in versions_value:
+            if not isinstance(version, str) or not _SEMVER_RE.fullmatch(version):
+                _fail(
+                    where,
+                    "versions",
+                    f"must be MAJOR.MINOR.PATCH versions: {version!r}",
+                )
+        versions = tuple(versions_value)
+    else:
+        range_text = value["range"]
+        if not isinstance(range_text, str):
+            _fail(where, "range", "must be a string")
+        try:
+            VersionRange(range_text)
+        except ChannelError as exc:
+            _fail(where, "range", str(exc))
+    withdrawn_value = value.get("withdrawn", [])
+    if withdrawn_value is None:
+        withdrawn_value = []
+    if not isinstance(withdrawn_value, list):
+        _fail(where, "withdrawn", "must be a list of versions")
+    for version in withdrawn_value:
+        if not isinstance(version, str) or not _SEMVER_RE.fullmatch(version):
+            _fail(
+                where,
+                "withdrawn",
+                f"must be MAJOR.MINOR.PATCH versions: {version!r}",
+            )
+    return ChannelStep(
+        versions=versions, range=range_text, withdrawn=tuple(withdrawn_value)
+    )
+
+
+def parse_channel_index(data: Any, source: str = "channel.yaml") -> ChannelIndex:
+    """Parse and validate a channel index mapping.
+
+    Args:
+        data: The parsed channel.yaml mapping.
+        source: The name of the source file, used in error messages.
+
+    Returns:
+        The validated index.
+
+    Raises:
+        ChannelError: If ``data`` does not follow the channel index format.
+    """
+    return _parse_index(data, source)
+
+
+def load_channel_index(root: Path) -> ChannelIndex:
+    """Load and validate the ``channel.yaml`` at ``root``.
+
+    Args:
+        root: The channel repo root directory.
+
+    Returns:
+        The parsed index.
+
+    Raises:
+        ChannelError: If the file is missing, is not valid YAML, or does not
+            follow the channel index format.
+    """
+    path = Path(root) / "channel.yaml"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ChannelError(f"{path}: cannot read channel index: {exc}") from exc
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ChannelError(f"{path}: invalid YAML: {exc}") from exc
+    return _parse_index(data, str(path))
+
+
+def sign_channel_index(index: ChannelIndex, private_key_pem: bytes) -> str:
+    """Sign a channel index's canonical JSON.
+
+    Args:
+        index: The index to sign.
+        private_key_pem: The PEM encoded PKCS#8 ECDSA P-256 private key.
+
+    Returns:
+        The base64 encoded signature.
+
+    Raises:
+        SignatureError: If the key cannot be loaded or is not ECDSA P-256.
+    """
+    return sign_blob(index.to_canonical_json(), private_key_pem)
+
+
+def verify_channel_index(
+    index: ChannelIndex, signature_b64: str, public_key_pem: bytes
+) -> None:
+    """Verify a channel index signature.
+
+    Args:
+        index: The parsed index whose canonical JSON was signed.
+        signature_b64: The base64 encoded signature.
+        public_key_pem: The PEM encoded SubjectPublicKeyInfo public key.
+
+    Raises:
+        SignatureError: On any failure: malformed base64, malformed key, a
+            key of the wrong type, or a signature that does not verify.
+    """
+    verify_blob(index.to_canonical_json(), signature_b64, public_key_pem)
