@@ -11,6 +11,7 @@ path off, and every step records how it resolved in its lineage.
 """
 
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List
@@ -137,6 +138,7 @@ def test_allow_keeps_the_space_steps_path(tmp_path):
 
 #: The demo toy step, a complete custom step for the Bash env class.
 _TOY_ACCURACY = "eval/toy-accuracy"
+_REPO = Path(__file__).resolve().parents[3]
 _DEMO_STEPS = _REPO / "demo" / "catalogue" / "repos" / "acme-eval-steps"
 
 
