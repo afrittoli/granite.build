@@ -194,6 +194,7 @@ def parse_accepted_channels(raw: Optional[List[Any]]) -> List[AcceptedChannel]:
         _check_mapping(item, where)
         _check_fields(item, _ENTRY_FIELDS, where)
         name = _check_name(item.get("name"), where)
+        keys = _check_keys(item.get("keys"), where)
         uri = _check_uri(item.get("uri"), where)
         if name in names:
             raise ValueError(
@@ -211,7 +212,6 @@ def parse_accepted_channels(raw: Optional[List[Any]]) -> List[AcceptedChannel]:
                 f"the project channel; configure it with uri "
                 f"{PROJECT_CHANNEL_URI!r}, or not at all"
             )
-        keys = _check_keys(item.get("keys"), where)
         gate = _check_gate(item.get("gate"), where)
         names[name] = uri
         uris[uri] = name
@@ -331,12 +331,17 @@ def _check_uri(value: Any, where: str) -> str:
 
 
 def _check_keys(value: Any, where: str) -> Tuple[str, ...]:
-    if not isinstance(value, (list, tuple)) or not value:
+    if (
+        not isinstance(value, (list, tuple))
+        or not value
+        or not all(isinstance(key, str) for key in value)
+    ):
         raise ValueError(
-            f"{where}: keys must list at least one public key fingerprint"
+            f"{where}: keys must list at least one public key fingerprint "
+            f"(a non-empty string), got {value!r}"
         )
     for key in value:
-        if not isinstance(key, str) or not key.strip():
+        if not key.strip():
             raise ValueError(
                 f"{where}: keys: every fingerprint must be a non-empty string"
             )
@@ -377,7 +382,9 @@ def _check_gate(value: Any, where: str) -> ChannelGate:
         checks = tuple(checks)
     else:
         raise ValueError(f"{where}: gate: checks must be a list of check names")
-    hold_majors = _check_gate_bool(value.get("hold_majors"), where, "hold_majors")
+    hold_majors = _check_gate_bool(
+        value.get("hold_majors"), where, "hold_majors", default=True
+    )
     return ChannelGate(
         auto_admit=auto_admit,
         manual_approval=manual_approval,
@@ -386,9 +393,9 @@ def _check_gate(value: Any, where: str) -> ChannelGate:
     )
 
 
-def _check_gate_bool(value: Any, where: str, name: str) -> bool:
+def _check_gate_bool(value: Any, where: str, name: str, default: bool = False) -> bool:
     if value is None:
-        return False
+        return default
     if type(value) is not bool:
         raise ValueError(f"{where}: gate: {name} must be true or false")
     return value
