@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""The ``accepted_channels:`` server setting, and a space's ``channels:``.
+
+A *channel* is a repository a catalogue comes through, signed with keys the
+server configures.  The deployment's ``accepted_channels:`` list (YAML only)
+names every channel the server accepts, the public key fingerprints allowed
+to sign its ``channel.yaml``, and the gate that decides how its new versions
+are admitted on refresh.  A space subscribes to accepted channels with a
+``channels:`` list of its space.yaml::
+
+    accepted_channels:
+      - name: acme                      # channel namespace
+        uri: https://github.com/acme/channel.git
+        keys: [<public key fingerprint>, ...]
+        gate:
+          auto_admit: ">=2,<3"          # versions in range admitted on refresh
+          manual_approval: false        # versions outside the range wait
+          checks: [trivy, licence]      # required checks (stub registry)
+          hold_majors: true             # a new major is never auto-admitted
+
+    channels:                           # a space.yaml
+      - name: acme
+        priority: 10
+        schedule: "0 6 * * *"
+        narrow:
+          steps: [train, evaluate]
+          caps:
+            train: "<3"
+"""
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Literal, Optional, Tuple
+
+from gbcommon.catalogue.mappings import RESERVED_CATALOGUE_NAME
+from gbserver.catalogue.semver_range import Range, parse_version
+from gbserver.catalogue.semver_range import parse as parse_range
+from gbserver.catalogue.settings import catalogue_settings
+
+#: The URI of the project channel: the only channel that may be configured
+#: under the reserved ``gb`` name.  A placeholder until the channel exists.
+PROJECT_CHANNEL_URI = "https://github.com/ibm-granite/granite-build.git"
+
+_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+#: The fields an ``accepted_channels:`` entry may have.
+_ENTRY_FIELDS = frozenset({"name", "uri", "keys", "gate"})
+#: The fields a ``gate:`` may have.
+_GATE_FIELDS = frozenset({"auto_admit", "manual_approval", "checks", "hold_majors"})
+#: The fields a ``channels:`` entry of a space.yaml may have.
+_SUBSCRIPTION_FIELDS = frozenset({"name", "priority", "schedule", "narrow"})
+#: The fields a ``narrow:`` may have.
+_NARROW_FIELDS = frozenset({"steps", "caps"})
+
+#: What :func:`admit_decision` may decide about a new channel version.
+AdmitDecision = Literal["admit", "pending", "reject"]
+
+
+@dataclass(frozen=True)
+class ChannelGate:
+    """How new versions of a channel are admitted on refresh.
+
+    Attributes:
+        auto_admit: The range of versions admitted automatically; None when
+            the channel has no range, so every new version waits for an
+            approval or is rejected.
+        manual_approval: Whether a version the range does not admit waits
+            for an approval instead of being rejected.
+        checks: Names of the checks a version must pass before it is
+            admitted (a stub registry for now).
+        hold_majors: Whether a version whose major is greater than every
+            admitted major is never admitted automatically.
+    """
+
+    auto_admit: Optional[Range] = None
+    manual_approval: bool = False
+    checks: Tuple[str, ...] = ()
+    hold_majors: bool = True
+
+
+@dataclass(frozen=True)
+class AcceptedChannel:
+    """One channel this server accepts catalogues from.
+
+    Attributes:
+        name: The channel's namespace.
+        uri: The channel repository's URI.
+        keys: Fingerprints of the public keys allowed to sign the channel's
+            ``channel.yaml``.
+        gate: How the channel's new versions are admitted.
+    """
+
+    name: str
+    uri: str
+    keys: Tuple[str, ...]
+    gate: ChannelGate = field(default_factory=ChannelGate)
+
+
+@dataclass(frozen=True)
+class Narrow:
+    """The steps of a channel a space subscribes to, and their version caps.
+
+    Attributes:
+        steps: The step names subscribed to.
+        caps: A step's version range cap; a resolution above the cap is
+            refused, whatever the gate admitted.
+    """
+
+    steps: Tuple[str, ...]
+    caps: Dict[str, Range] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SpaceChannel:
+    """One channel of a space.yaml ``channels:`` list.
+
+    Attributes:
+        name: The accepted channel's name.
+        priority: The channel's priority among the space's subscriptions;
+            None when the space does not set one.
+        schedule: When the channel is refreshed (a cron expression the
+            server reads elsewhere); empty when unset.
+        narrow: The steps subscribed to, and their version caps; None when
+            the subscription takes the whole channel.
+    """
+
+    name: str
+    priority: Optional[int] = None
+    schedule: str = ""
+    narrow: Optional[Narrow] = None
+
+
+def admit_decision(
+    gate: ChannelGate, version: str, previous_admitted: List[str]
+) -> AdmitDecision:
+    """Decide how a gate treats a new ``version`` of its channel.
+
+    A version inside ``auto_admit`` is admitted, unless ``hold_majors`` holds
+    it back: its major is greater than every previously admitted major (with
+    none admitted yet there is nothing to hold it against).  A version the
+    range does not admit (or holds back) waits for an approval when
+    ``manual_approval`` is set, else it is rejected.  A version the range
+    admits but whose gate names required checks is ``pending``: the caller
+    runs the checks and admits the version when they pass.
+
+    Args:
+        gate: The channel's gate.
+        version: The new version, one to three dot-separated numbers.
+        previous_admitted: The channel's versions already admitted.
+
+    Returns:
+        ``"admit"``, ``"pending"`` or ``"reject"``.
+
+    Raises:
+        ValueError: If ``version`` or an admitted version is not one to
+            three dot-separated numbers.
+    """
+    in_range = gate.auto_admit is not None and gate.auto_admit.matches(version)
+    held = False
+    if gate.hold_majors and previous_admitted:
+        held = parse_version(version)[0] > max(
+            parse_version(admitted)[0] for admitted in previous_admitted
+        )
+    if in_range and not held:
+        # The checks are reported separately: the caller runs them.
+        return "pending" if gate.checks else "admit"
+    return "pending" if gate.manual_approval else "reject"
+
+
+def parse_accepted_channels(raw: Optional[List[Any]]) -> List[AcceptedChannel]:
+    """Validate the ``accepted_channels:`` list of a deployment config.
+
+    Args:
+        raw: The list as loaded from YAML (None when absent).
+
+    Returns:
+        The accepted channels, in order.
+
+    Raises:
+        ValueError: If the list is not a list, an entry is not a mapping or
+            holds an unknown field, or an entry breaks one of the rules:
+            names are channel namespaces and unique, URIs unique, the
+            reserved ``gb`` name only names the project channel, keys
+            non-empty.  Every message names the entry and the field.
+    """
+    channels: List[AcceptedChannel] = []
+    names: Dict[str, str] = {}
+    uris: Dict[str, str] = {}
+    for index, item in enumerate(_entries(raw, "accepted_channels")):
+        where = f"accepted_channels entry {_label(item, index)!r}"
+        _check_mapping(item, where)
+        _check_fields(item, _ENTRY_FIELDS, where)
+        name = _check_name(item.get("name"), where)
+        uri = _check_uri(item.get("uri"), where)
+        if name in names:
+            raise ValueError(
+                f"{where}: name: duplicate channel name {name!r} "
+                f"(already configured with uri {names[name]!r})"
+            )
+        if uri in uris:
+            raise ValueError(
+                f"{where}: uri: duplicate channel uri {uri!r} "
+                f"(already configured as {uris[uri]!r})"
+            )
+        if name == RESERVED_CATALOGUE_NAME and uri != PROJECT_CHANNEL_URI:
+            raise ValueError(
+                f"{where}: name: the channel name {name!r} is reserved for "
+                f"the project channel; configure it with uri "
+                f"{PROJECT_CHANNEL_URI!r}, or not at all"
+            )
+        keys = _check_keys(item.get("keys"), where)
+        gate = _check_gate(item.get("gate"), where)
+        names[name] = uri
+        uris[uri] = name
+        channels.append(AcceptedChannel(name=name, uri=uri, keys=keys, gate=gate))
+    return channels
+
+
+def accepted_channels() -> List[AcceptedChannel]:
+    """The channels this deployment accepts (the setting, parsed and checked)."""
+    return parse_accepted_channels(catalogue_settings().accepted_channels)
+
+
+def parse_space_channels(
+    raw: Optional[List[Any]], accepted: List[AcceptedChannel]
+) -> List[SpaceChannel]:
+    """Validate a space.yaml ``channels:`` list against accepted channels.
+
+    Args:
+        raw: The ``channels:`` list as loaded from YAML (None when absent).
+        accepted: The deployment's accepted channels; every subscription
+            must name one.
+
+    Returns:
+        The subscriptions, in order.
+
+    Raises:
+        ValueError: If the list is not a list, an entry is not a mapping or
+            holds an unknown field, its name is missing or not an accepted
+            channel, or two entries set the same priority.  Every message
+            names the entry and the field.
+    """
+    accepted_names = {channel.name for channel in accepted}
+    subscriptions: List[SpaceChannel] = []
+    priorities: Dict[int, str] = {}
+    for index, item in enumerate(_entries(raw, "channels")):
+        where = f"channels entry {_label(item, index)!r}"
+        _check_mapping(item, where)
+        _check_fields(item, _SUBSCRIPTION_FIELDS, where)
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"{where}: name must be a channel name")
+        if name not in accepted_names:
+            raise ValueError(
+                f"{where}: name: {name!r} is not an accepted channel "
+                f"(accepted: {', '.join(sorted(accepted_names)) or 'none'})"
+            )
+        priority = item.get("priority")
+        if priority is not None:
+            if isinstance(priority, bool) or not isinstance(priority, int):
+                raise ValueError(f"{where}: priority must be an integer")
+            if priority in priorities:
+                raise ValueError(
+                    f"{where}: priority: {priority} is already used by "
+                    f"channel {priorities[priority]!r}"
+                )
+            priorities[priority] = name
+        schedule = item.get("schedule")
+        if schedule is not None and (
+            not isinstance(schedule, str) or not schedule.strip()
+        ):
+            raise ValueError(f"{where}: schedule must be a non-empty string")
+        narrow = _check_narrow(item.get("narrow"), where)
+        subscriptions.append(
+            SpaceChannel(
+                name=name,
+                priority=priority,
+                schedule=schedule or "",
+                narrow=narrow,
+            )
+        )
+    return subscriptions
+
+
+def _entries(raw: Optional[List[Any]], kind: str) -> List[Any]:
+    """The entries of a YAML list, [] when absent; a non-list is refused."""
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"{kind} must be a list")
+    return list(raw)
+
+
+def _label(item: Any, index: int) -> str:
+    """An entry's name, else its position, for error messages."""
+    name = item.get("name") if isinstance(item, dict) else None
+    if isinstance(name, str) and name:
+        return name
+    return f"#{index}"
+
+
+def _check_mapping(item: Any, where: str) -> None:
+    if not isinstance(item, dict):
+        raise ValueError(f"{where} must be a mapping")
+
+
+def _check_fields(item: Dict[str, Any], allowed: frozenset, where: str) -> None:
+    unknown = sorted(str(key) for key in item if key not in allowed)
+    if unknown:
+        raise ValueError(f"{where}: unknown field {unknown[0]!r}")
+
+
+def _check_name(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not _NAME_RE.fullmatch(value):
+        raise ValueError(
+            f"{where}: name must be a channel namespace "
+            f"([a-z0-9][a-z0-9-]*), got {value!r}"
+        )
+    return value
+
+
+def _check_uri(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{where}: uri must be a non-empty string")
+    if any(c.isspace() or c == "\\" or ord(c) < 0x20 for c in value):
+        raise ValueError(f"{where}: uri must not hold whitespace or backslashes")
+    return value
+
+
+def _check_keys(value: Any, where: str) -> Tuple[str, ...]:
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ValueError(
+            f"{where}: keys must list at least one public key fingerprint"
+        )
+    for key in value:
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(
+                f"{where}: keys: every fingerprint must be a non-empty string"
+            )
+    return tuple(value)
+
+
+def _check_gate(value: Any, where: str) -> ChannelGate:
+    if value is None:
+        return ChannelGate()
+    if not isinstance(value, dict):
+        raise ValueError(f"{where}: gate must be a mapping")
+    _check_fields(value, _GATE_FIELDS, f"{where}: gate")
+    auto_admit = None
+    if value.get("auto_admit") is not None:
+        text = value["auto_admit"]
+        if not isinstance(text, str):
+            raise ValueError(
+                f"{where}: gate: auto_admit must be a version range string, "
+                f"got {text!r}"
+            )
+        try:
+            auto_admit = parse_range(text)
+        except ValueError as exc:
+            raise ValueError(f"{where}: gate: auto_admit: {exc}") from exc
+    manual_approval = _check_gate_bool(
+        value.get("manual_approval"), where, "manual_approval"
+    )
+    checks = value.get("checks")
+    if checks is None:
+        checks = ()
+    elif isinstance(checks, (list, tuple)):
+        for check in checks:
+            if not isinstance(check, str) or not check:
+                raise ValueError(
+                    f"{where}: gate: checks: every check must be a name "
+                    f"(a non-empty string)"
+                )
+        checks = tuple(checks)
+    else:
+        raise ValueError(f"{where}: gate: checks must be a list of check names")
+    hold_majors = _check_gate_bool(value.get("hold_majors"), where, "hold_majors")
+    return ChannelGate(
+        auto_admit=auto_admit,
+        manual_approval=manual_approval,
+        checks=checks,
+        hold_majors=hold_majors,
+    )
+
+
+def _check_gate_bool(value: Any, where: str, name: str) -> bool:
+    if value is None:
+        return False
+    if type(value) is not bool:
+        raise ValueError(f"{where}: gate: {name} must be true or false")
+    return value
+
+
+def _check_narrow(value: Any, where: str) -> Optional[Narrow]:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f"{where}: narrow must be a mapping")
+    _check_fields(value, _NARROW_FIELDS, f"{where}: narrow")
+    steps = value.get("steps")
+    if not isinstance(steps, (list, tuple)) or not steps:
+        raise ValueError(f"{where}: narrow: steps must list at least one step name")
+    for step in steps:
+        if not isinstance(step, str) or not step:
+            raise ValueError(
+                f"{where}: narrow: steps: every step must be a non-empty string"
+            )
+    raw_caps = value.get("caps")
+    if raw_caps is None:
+        raw_caps = {}
+    if not isinstance(raw_caps, dict):
+        raise ValueError(f"{where}: narrow: caps must be a mapping of step to range")
+    caps: Dict[str, Range] = {}
+    for step, text in raw_caps.items():
+        if not isinstance(step, str) or not step:
+            raise ValueError(f"{where}: narrow: caps: every cap must name a step")
+        if not isinstance(text, str):
+            raise ValueError(
+                f"{where}: narrow: caps: the cap on {step!r} must be a "
+                f"version range string, got {text!r}"
+            )
+        try:
+            caps[step] = parse_range(text)
+        except ValueError as exc:
+            raise ValueError(f"{where}: narrow: caps: {step!r}: {exc}") from exc
+    return Narrow(steps=tuple(steps), caps=caps)
