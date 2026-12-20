@@ -1,0 +1,15 @@
+# The gb channel: the project channel, distributing the steps the granite
+# core repository on the demo public git host provides.  The signer is a
+# placeholder: the demo's signing keys are generated per run by bin/demo-up,
+# so bin/step-release-job replaces it with the fingerprint of the granite-ci
+# public key before checking and signing the index.
+channel: gb
+repositories:
+  - uri: http://127.0.0.1:3001/granite/core.git
+    signer: "0000000000000000000000000000000000000000000000000000000000000000"
+    records: http://127.0.0.1:3001/granite/core-releases.git
+    steps:
+      data/toy-download:
+        range: ">=1,<2"
+      misc/echo:
+        versions: ["1.0.0"]

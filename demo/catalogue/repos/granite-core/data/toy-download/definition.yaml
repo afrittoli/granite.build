@@ -1,5 +1,6 @@
 name: data/toy-download
 major: 1
+version: 1.0.0
 description: Write a small synthetic three-column dataset as CSV.
 config:
   type: object

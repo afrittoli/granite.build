@@ -1,0 +1,15 @@
+# The acme channel: the step versions Acme distributes from its eval-steps
+# repository on the demo public git host.  The signer is a placeholder: the
+# demo's signing keys are generated per run by bin/demo-up, so
+# bin/step-release-job replaces it with the fingerprint of the acme-ci public
+# key before checking and signing the index.
+channel: acme
+repositories:
+  - uri: http://127.0.0.1:3001/acme/eval-steps.git
+    signer: "0000000000000000000000000000000000000000000000000000000000000000"
+    records: http://127.0.0.1:3001/acme/eval-steps-releases.git
+    steps:
+      eval/toy-accuracy:
+        range: ">=1,<2"
+      eval/toy-latency:
+        versions: ["1.0.0"]
