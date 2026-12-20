@@ -379,12 +379,15 @@ them to try a catalogue change before it is released.
   replaces it with a release pin.
 
   The first run of a build records the commit each branch pin and `@<branch>` override resolved
-  to, in a `gb-resolved-commits.yaml` file that the server adds to the stored build archive. A
+  to in server-side storage, on the stored build itself, written once and never overwritten. A
   restart or automatic retry of that build serves the recorded commits, so every run of one build
-  sees the same trees; a new build follows the branch to its current head. A record is used only
-  for an entry with the same URI and branch. Build validation (`gb build start` before submitting,
-  `POST /builds/validate`) resolves the branch head on its own, so the build that runs can see a
-  later commit than the validation did if the branch moved in between.
+  sees the same trees; a new build follows the branch to its current head. For display, the
+  server also writes a `gb-resolved-commits.yaml` to the stored build archive; nothing reads it
+  back — a copy found in an extracted archive, including one a client put there, is always
+  deleted. A record is used only for an entry with the same URI and branch. Build validation
+  (`gb build start` before submitting, `POST /builds/validate`) resolves the branch head on its
+  own, so the build that runs can see a later commit than the validation did if the branch moved
+  in between.
 - A **per-build override**: `gb build start --with-step <step-name>=<catalogue-uri>` (repeatable)
   makes `space://steps/<step-name>` resolve from that catalogue for this build only, before the
   space's `catalogues:` list, and leaves every other step alone. The catalogue URI is a

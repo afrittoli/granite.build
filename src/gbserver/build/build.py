@@ -303,6 +303,7 @@ class Build(BuildEntity):
             Callable[[str], Optional[dict[str, list[str]]]]
         ] = None,
         recorded_mappings: Optional[Dict[str, Dict[str, str]]] = None,
+        recorded_commits: Optional[Dict[str, Dict[str, Dict[str, str]]]] = None,
         **kwargs,
     ) -> None:
         if build_id is None:
@@ -355,7 +356,10 @@ class Build(BuildEntity):
             # be in force before any target resolves its steps.
             install_step_overrides(new_build_dir)
             # A restart serves the branch commits its first run recorded.
-            install_recorded_commits(new_build_dir)
+            # The record comes from server-side storage, which the runner
+            # passes explicitly; the gb-resolved-commits.yaml in the build
+            # directory is a display copy only, never read back.
+            install_recorded_commits(recorded_commits or {})
             # The recipe's pins (recipe.yaml in the archive) apply to this
             # build only; a build without one clears a previous build's.
             install_recipe(new_build_dir)
