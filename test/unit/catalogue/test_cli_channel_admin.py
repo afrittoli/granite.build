@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""The ``gb channel`` admin commands and the server endpoints behind them.
+
+The commands are driven with :class:`click.testing.CliRunner` against the
+REST client helpers patched at ``gbcli.utils.gbserver`` (the same seam the
+other CLI command tests use), and the endpoints are called directly with a
+fake request (the pattern of the API tests), with the channel cache rooted
+at a temporary store through the settings override.
+"""
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from click.testing import CliRunner
+from fastapi import HTTPException
+from libgbtest.catalogue import (
+    new_keypair,
+    release_channel,
+    release_step,
+)
+
+from gbcommon.catalogue.channel import load_channel_index, sign_channel_index
+from gbcommon.catalogue.signing import public_key_fingerprint
+from gbcli.commands.command_channel import cli as channel_cli
+from gbcli.commands.command_space import cli as space_cli
+from gbcli.utils import gbcredentials as gbcredentials_module
+from gbcli.utils import gbserver as gbserver_client
+from gbcli.utils.gbserver_errors import GBServerHTTPError
+from gbserver.api import channels as channels_api
+from gbserver.catalogue.channel_cache import (
+    ADMITTED,
+    PENDING,
+    ChannelCache,
+)
+from gbserver.catalogue.channels_config import SpaceChannel
+from gbserver.catalogue.settings import override_catalogue_settings
+from gbserver.types.deployment import GBServerDeploymentSettings
+
+pytestmark = pytest.mark.standalone
+
+STEP = "eval/score"
+
+
+def _invoke(group, args):
+    return CliRunner(mix_stderr=False).invoke(group, [str(a) for a in args])
+
+
+def _fake_request(login: str = "admin") -> SimpleNamespace:
+    return SimpleNamespace(
+        state=SimpleNamespace(
+            data={"user": SimpleNamespace(login=login, email=f"{login}@example.com")}
+        )
+    )
+
+
+def _publish(channel, step, spec, **kwargs):
+    """Publish an index distributing ``step`` with the step spec (``spec``)."""
+    return channel.publish(
+        channel.index([step.repository_entry(steps={STEP: spec})]),
+        keys={public_key_fingerprint(step.public_key.read_bytes()): step.public_key},
+        **kwargs,
+    )
+
+
+def _settings(tmp_path: Path, channel, gate=None) -> GBServerDeploymentSettings:
+    entry = {
+        "name": channel.name,
+        "uri": channel.uri,
+        "keys": [channel.fingerprint],
+    }
+    if gate is not None:
+        entry["gate"] = gate
+    return GBServerDeploymentSettings(
+        catalogue_store_dir=str(tmp_path / "store"),
+        accepted_channels=[entry],
+    )
+
+
+@pytest.fixture(name="published")
+def _published(tmp_path: Path):
+    """A channel with one step version distributed, and its settings."""
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    commit = _publish(channel, step, {"versions": ["1.0.0"]})
+    settings = _settings(tmp_path, channel, gate={"auto_admit": ">=1"})
+    return step, channel, commit, settings
+
+
+@pytest.fixture(name="as_admin")
+def _as_admin():
+    """Patch the endpoint module's access checks and storage to admit an admin."""
+    storage = SimpleNamespace(
+        space_storage=SimpleNamespace(
+            get_by_name=lambda name: SimpleNamespace(
+                name=name, git_repo_uri="git+file:///nowhere"
+            )
+        )
+    )
+    patchers = [
+        patch.object(channels_api, "is_super_admin", return_value=True),
+        patch.object(channels_api, "is_space_admin", return_value=True),
+        patch.object(channels_api, "get_admin_storage", return_value=storage),
+    ]
+    for patcher in patchers:
+        patcher.start()
+    yield
+    for patcher in patchers:
+        patcher.stop()
+
+
+@pytest.fixture(name="token")
+def _token():
+    with patch.object(gbcredentials_module, "get_user_token", return_value="token"):
+        yield "token"
+
+
+# ── CLI commands (the REST client helpers patched) ───────────────────────────
+
+
+def test_channel_refresh_prints_the_summary(published, token) -> None:
+    _step, _channel, commit, _settings = published
+    with patch.object(
+        gbserver_client,
+        "channel_refresh",
+        return_value={
+            "channel": "acme",
+            "index_commit": commit,
+            "previous_commit": "",
+            "versions": {STEP: {"1.0.0": "admitted", "1.1.0": "pending"}},
+        },
+    ) as refresh:
+        result = _invoke(channel_cli, ["refresh", "acme"])
+    assert result.exit_code == 0, result.stderr
+    assert f"refreshed acme at {commit}" in result.stdout
+    assert "1 admitted, 1 pending, 0 rejected, 0 withdrawn" in result.stdout
+    refresh.assert_called_once_with(token, "acme")
+
+
+def test_channel_approve_and_withdraw(published, token) -> None:
+    with patch.object(
+        gbserver_client, "channel_approve", return_value={}
+    ) as approve:
+        result = _invoke(channel_cli, ["approve", "acme", STEP, "1.0.0"])
+    assert result.exit_code == 0, result.stderr
+    assert f"approved acme {STEP} 1.0.0" in result.stdout
+    approve.assert_called_once_with(token, "acme", STEP, "1.0.0")
+
+    with patch.object(
+        gbserver_client, "channel_withdraw", return_value={}
+    ) as withdraw:
+        result = _invoke(
+            channel_cli,
+            ["withdraw", "acme", STEP, "1.0.0", "--reason", "broken upstream"],
+        )
+    assert result.exit_code == 0, result.stderr
+    assert f"withdrawn acme {STEP} 1.0.0 (broken upstream)" in result.stdout
+    withdraw.assert_called_once_with(token, "acme", STEP, "1.0.0", "broken upstream")
+
+
+def test_channel_commands_refuse_a_malformed_version(published) -> None:
+    result = _invoke(channel_cli, ["approve", "acme", STEP, "1.0"])
+    assert result.exit_code == 1
+    assert "VERSION must be MAJOR.MINOR.PATCH" in result.stderr
+    result = _invoke(
+        channel_cli, ["withdraw", "acme", STEP, "1.0", "--reason", "x"]
+    )
+    assert result.exit_code == 1
+    assert "VERSION must be MAJOR.MINOR.PATCH" in result.stderr
+
+
+def test_channel_status_prints_versions_and_states(published, token) -> None:
+    with patch.object(
+        gbserver_client,
+        "channel_status",
+        return_value={
+            "channel": "acme",
+            "index_commit": "c" * 40,
+            "versions": {STEP: {"1.0.0": "admitted", "1.1.0": "pending"}},
+        },
+    ) as status:
+        result = _invoke(channel_cli, ["status", "acme"])
+    assert result.exit_code == 0, result.stderr
+    assert "channel acme at " + "c" * 40 in result.stdout
+    assert f"{STEP}:" in result.stdout
+    assert "1.0.0 admitted" in result.stdout
+    assert "1.1.0 pending" in result.stdout
+    status.assert_called_once_with(token, "acme")
+
+
+def test_channel_admin_commands_report_server_errors(published, token) -> None:
+    error = GBServerHTTPError(400, "no accepted key verified the index")
+    with patch.object(gbserver_client, "channel_refresh", side_effect=error):
+        result = _invoke(channel_cli, ["refresh", "acme"])
+    assert result.exit_code == 1
+    assert "cannot refresh channel 'acme'" in result.stderr
+    assert "no accepted key verified the index" in result.stderr
+
+
+def test_space_channels_update_prints_each_channel(published, token) -> None:
+    with patch.object(
+        gbserver_client,
+        "space_channels_update",
+        return_value={
+            "space": "demo",
+            "channels": [{"name": "acme", "accepted_index_commit": "a" * 40}],
+        },
+    ) as update:
+        result = _invoke(space_cli, ["channels", "update", "demo"])
+    assert result.exit_code == 0, result.stderr
+    assert f"updated demo channel acme at {'a' * 40}" in result.stdout
+    update.assert_called_once_with(token, "demo", None)
+
+    with patch.object(
+        gbserver_client,
+        "space_channels_update",
+        return_value={"space": "demo", "channels": []},
+    ):
+        result = _invoke(space_cli, ["channels", "update", "demo", "acme"])
+    assert result.exit_code == 0, result.stderr
+    assert "no channel of demo was due for an update" in result.stdout
+
+
+def test_space_channels_update_reports_server_errors(published, token) -> None:
+    error = GBServerHTTPError(401, "Admin access required")
+    with patch.object(gbserver_client, "space_channels_update", side_effect=error):
+        result = _invoke(space_cli, ["channels", "update", "demo"])
+    assert result.exit_code == 1
+    assert "Admin access required" in result.stderr
+
+
+# ── the endpoints, called directly with a fake admin request ─────────────────
+
+
+def test_refresh_endpoint_refreshes_the_cache(published, as_admin) -> None:
+    _step, channel, commit, settings = published
+    with override_catalogue_settings(settings):
+        result = channels_api.refresh_channel(channel.name, _fake_request())
+    assert result["channel"] == channel.name
+    assert result["index_commit"] == commit
+    assert result["versions"] == {STEP: {"1.0.0": ADMITTED}}
+
+
+def test_refresh_endpoint_refuses_an_unknown_channel(published, as_admin) -> None:
+    _step, _channel, _commit, settings = published
+    with override_catalogue_settings(settings):
+        with pytest.raises(HTTPException, match="No accepted channel"):
+            channels_api.refresh_channel("nosuch", _fake_request())
+
+
+def test_refresh_endpoint_needs_an_admin(published) -> None:
+    _step, channel, _commit, settings = published
+    with override_catalogue_settings(settings), patch.object(
+        channels_api, "is_super_admin", return_value=False
+    ):
+        with pytest.raises(HTTPException, match="Admin access required"):
+            channels_api.refresh_channel(channel.name, _fake_request())
+
+
+def test_approve_and_withdraw_endpoints(tmp_path: Path, as_admin) -> None:
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    settings = _settings(
+        tmp_path, channel, gate={"auto_admit": ">=2", "manual_approval": True}
+    )
+    request = _fake_request()
+    with override_catalogue_settings(settings):
+        refreshed = channels_api.refresh_channel(channel.name, request)
+        assert refreshed["versions"] == {STEP: {"1.0.0": PENDING}}
+        approved = channels_api.approve_version(
+            channel.name,
+            channels_api.VersionRequest(step=STEP, version="1.0.0"),
+            request,
+        )
+        assert approved == {
+            "channel": channel.name,
+            "step": STEP,
+            "version": "1.0.0",
+        }
+        withdrawn = channels_api.withdraw_version(
+            channel.name,
+            channels_api.WithdrawRequest(
+                step=STEP, version="1.0.0", reason="broken upstream"
+            ),
+            request,
+        )
+        assert withdrawn["reason"] == "broken upstream"
+        status = channels_api.channel_status(channel.name, request)
+    assert status["versions"] == {STEP: {"1.0.0": "withdrawn"}}
+
+
+def test_space_update_endpoint_moves_only_after_a_successful_refresh(
+    published, as_admin
+) -> None:
+    step, channel, commit, settings = published
+    request = _fake_request()
+    subscriptions = [SpaceChannel(name=channel.name)]
+    with override_catalogue_settings(settings), patch.object(
+        channels_api, "_space_subscriptions", return_value=subscriptions
+    ):
+        # A first update moves the space to the cached index.
+        updated = channels_api.update_space_channels(
+            "demo", channels_api.SpaceUpdateRequest(), request
+        )
+        assert updated.channels[0].name == channel.name
+        assert updated.channels[0].accepted_index_commit == commit
+
+        # A tampered index: the refresh fails, so the space keeps the
+        # commit it accepted before.
+        mallory_private, _mallory_public = new_keypair(
+            channel.work.parent, "mallory"
+        )
+        wrong = sign_channel_index(
+            load_channel_index(channel.work), mallory_private.read_bytes()
+        )
+        step.release("1.1.0")
+        _publish(channel, step, {"versions": ["1.0.0", "1.1.0"]}, signature=wrong)
+        with pytest.raises(HTTPException, match="no accepted key verified"):
+            channels_api.update_space_channels(
+                "demo", channels_api.SpaceUpdateRequest(), request
+            )
+    cache = ChannelCache(Path(settings.catalogue_store_dir))
+    assert cache.space_commit("demo", channel.name) == commit
+    assert cache.index_commit(channel.name) == commit
+
+
+def test_space_update_endpoint_updates_a_named_channel(published, as_admin) -> None:
+    _step, channel, commit, settings = published
+    with override_catalogue_settings(settings):
+        updated = channels_api.update_space_channels(
+            "demo",
+            channels_api.SpaceUpdateRequest(name=channel.name),
+            _fake_request(),
+        )
+    assert updated.channels[0].accepted_index_commit == commit
+    cache = ChannelCache(Path(settings.catalogue_store_dir))
+    assert cache.space_commit("demo", channel.name) == commit

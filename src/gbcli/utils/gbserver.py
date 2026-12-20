@@ -462,6 +462,70 @@ def get_space_members(token: str, space_name: str) -> Any:
     )
 
 
+def channel_refresh(token: str, name: str) -> Any:
+    """Refresh a channel's cache on the server (admin)."""
+    url = f"{server_api('channels')}{name}/refresh"
+    return gb_server_request(
+        user_token=token,
+        url=url,
+        http_method="post",
+        body=None,
+        params=None,
+    )
+
+
+def channel_approve(token: str, name: str, step: str, version: str) -> Any:
+    """Approve a pending version of a channel's step on the server (admin)."""
+    url = f"{server_api('channels')}{name}/approve"
+    return gb_server_request(
+        user_token=token,
+        url=url,
+        http_method="post",
+        body={"step": step, "version": version},
+        params=None,
+    )
+
+
+def channel_withdraw(
+    token: str, name: str, step: str, version: str, reason: str
+) -> Any:
+    """Withdraw a version of a channel's step on the server, with a reason (admin)."""
+    url = f"{server_api('channels')}{name}/withdraw"
+    return gb_server_request(
+        user_token=token,
+        url=url,
+        http_method="post",
+        body={"step": step, "version": version, "reason": reason},
+        params=None,
+    )
+
+
+def channel_status(token: str, name: str) -> Any:
+    """A channel's cached index commit and admission state (admin)."""
+    url = f"{server_api('channels')}{name}/status"
+    return gb_server_request(
+        user_token=token,
+        url=url,
+        http_method="get",
+        body=None,
+        params=None,
+    )
+
+
+def space_channels_update(
+    token: str, space_name: str, name: Optional[str] = None
+) -> Any:
+    """Move a space's channel subscriptions to freshly cached indexes (admin)."""
+    url = f"{server_api('channels')}space/{space_name}/update"
+    return gb_server_request(
+        user_token=token,
+        url=url,
+        http_method="post",
+        body={"name": name},
+        params=None,
+    )
+
+
 def add_space_member(token: str, space_name: str, username: str, role: str) -> Any:
     url = f"{server_api('spaces')}{space_name}/members"
     return gb_server_request(

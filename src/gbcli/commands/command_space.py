@@ -286,3 +286,38 @@ def set(ctx, space_name, default, name, format, skip_version_check, quiet):
         click.echo(str_exc_chain(e), err=True)
         click.echo(f"❌ Space set failed!", err=True)
         ctx.exit(1)  # Exit with a non-zero status
+
+
+@cli.group("channels")
+def channels():
+    """Work with a space's channel subscriptions"""
+
+
+@channels.command("update")
+@click.argument("space_name", required=True)
+@click.argument("name", required=False)
+def channels_update(space_name, name):
+    """Move SPACE_NAME's channel subscriptions to freshly cached indexes.
+
+    Each subscribed channel is refreshed on the server first; a space only
+    moves to an index the refresh verified.  NAME updates only that channel;
+    without it, every subscription whose schedule is due.
+    """
+    from gbcli.utils.gbcredentials import get_user_token
+    from gbcli.utils.gbserver import gbserver_error_reason, space_channels_update
+    from gbcli.utils.gbserver_errors import GBServerHTTPError
+
+    try:
+        result = space_channels_update(get_user_token(), space_name, name)
+    except GBServerHTTPError as e:
+        click.echo(
+            f"❌ {gbserver_error_reason(e.status_code, e.detail)}", err=True
+        )
+        sys.exit(1)
+    if not result["channels"]:
+        click.echo(f"no channel of {space_name} was due for an update")
+    for channel in result["channels"]:
+        click.echo(
+            f"updated {space_name} channel {channel['name']} at "
+            f"{channel['accepted_index_commit']}"
+        )
