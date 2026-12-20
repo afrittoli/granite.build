@@ -37,6 +37,7 @@ import binascii
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -62,6 +63,9 @@ LOCAL_HOST = "localhost"
 #: plain-HTTP git carries no transport security, so it is allowed only where
 #: the network is the machine itself.
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+#: A release record's file name: ``<MAJOR.MINOR.PATCH>.json`` at the repo root.
+_RECORD_NAME_RE = re.compile(r"([0-9]+\.[0-9]+\.[0-9]+)\.json")
 
 
 def is_loopback_host(host: str) -> bool:
@@ -322,6 +326,59 @@ def fetch_git_record(uri: str, path: str, version: str) -> Tuple[bytes, str]:
     # Undecodable bytes become U+FFFD, so the signature check refuses them as
     # a verification failure of this source.
     return blob, signature.decode("utf-8", errors="replace")
+
+
+def _version_key(version: str) -> Tuple[int, int, int]:
+    """The sort key of a ``MAJOR.MINOR.PATCH`` version."""
+    major, minor, patch = version.split(".")
+    return int(major), int(minor), int(patch)
+
+
+def list_git_records(uri: str) -> List[str]:
+    """List the release record versions a records repo holds at its tip.
+
+    The repo is read exactly as :func:`fetch_git_record` reads it: a depth-1
+    fetch of the default branch's tip, through the same URL and credential
+    attempts.  Only root-level ``<MAJOR.MINOR.PATCH>`` names with both a
+    ``.json`` record and a ``.sig`` signature count.
+
+    Args:
+        uri: The records repo uri (``git+https``, ``git+ssh``, ``git+file`` or
+            ``git+http`` on loopback hosts only).
+
+    Returns:
+        The versions, in ascending semantic-version order.
+
+    Raises:
+        FetchError: If the repo cannot be fetched.
+    """
+    work = Path(tempfile.mkdtemp(prefix="gb-records-"))
+    try:
+        errors: List[str] = []
+        for label, url, env in _fetch_urls(uri):
+            try:
+                _run_git(["init", "-q", "."], work, {})
+                _run_git(
+                    ["fetch", "-q", "--depth", "1", "--no-tags", url, "HEAD"],
+                    work,
+                    env,
+                )
+                listing = _run_git(["ls-tree", "--name-only", "FETCH_HEAD"], work, {})
+            except FetchError as exc:
+                errors.append(f"{label}: {exc}")
+                shutil.rmtree(work, ignore_errors=True)
+                work.mkdir()
+                continue
+            names = set(listing.decode("utf-8", "replace").splitlines())
+            versions = []
+            for name in names:
+                match = _RECORD_NAME_RE.fullmatch(name)
+                if match and f"{match.group(1)}.sig" in names:
+                    versions.append(match.group(1))
+            return sorted(versions, key=_version_key)
+        raise FetchError("; ".join(errors) or f"cannot fetch {uri}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def bundle_key(digest: str) -> str:

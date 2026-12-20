@@ -29,7 +29,6 @@ from gbcommon.catalogue.mappings import (
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
-_RECORD_NAME_RE = re.compile(r"([0-9]+\.[0-9]+\.[0-9]+)\.json")
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 _CREDENTIAL_RE = re.compile(r"[A-Z_][A-Z0-9_]*")
 # A top-level YAML key: starts in column 0, is not a comment or a sequence
@@ -72,63 +71,6 @@ def _trusted_signers(trusts: tuple[str, ...]) -> list:
     return signers
 
 
-def _version_key(version: str) -> tuple[int, int, int]:
-    """The sort key of a ``MAJOR.MINOR.PATCH`` version."""
-    major, minor, patch = version.split(".")
-    return int(major), int(minor), int(patch)
-
-
-def _record_versions(uri: str) -> list[str]:
-    """List the versions with a ``<version>.json`` and ``.sig`` at ``uri``'s tip.
-
-    The records repo is read exactly as :func:`gbserver.catalogue.store.fetch_git_record`
-    reads it: a depth-1 fetch of the default branch's tip, through the same
-    URL and credential attempts.  Only root-level ``x.y.z`` records count.
-
-    Args:
-        uri: The records repo uri (``git+https``, ``git+ssh`` or ``git+file``).
-
-    Returns:
-        The versions, in ascending semantic-version order.
-
-    Raises:
-        FetchError: If the repo cannot be fetched.
-    """
-    from gbserver.catalogue.store import (  # pylint: disable=protected-access
-        FetchError,
-        _fetch_urls,
-        _run_git,
-    )
-
-    work = Path(tempfile.mkdtemp(prefix="gb-records-"))
-    try:
-        errors: list[str] = []
-        for label, url, env in _fetch_urls(uri):
-            try:
-                _run_git(["init", "-q", "."], work, {})
-                _run_git(
-                    ["fetch", "-q", "--depth", "1", "--no-tags", url, "HEAD"],
-                    work,
-                    env,
-                )
-                listing = _run_git(["ls-tree", "--name-only", "FETCH_HEAD"], work, {})
-            except FetchError as exc:
-                errors.append(f"{label}: {exc}")
-                shutil.rmtree(work, ignore_errors=True)
-                work.mkdir()
-                continue
-            names = set(listing.decode("utf-8", "replace").splitlines())
-            versions = []
-            for name in names:
-                match = _RECORD_NAME_RE.fullmatch(name)
-                if match and f"{match.group(1)}.sig" in names:
-                    versions.append(match.group(1))
-            return sorted(versions, key=_version_key)
-        raise FetchError("; ".join(errors) or f"cannot fetch {uri}")
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-
-
 def _select_version(records_uri: str, requested: str | None) -> str:
     """The version to pin: ``requested``, or the highest one in the records repo.
 
@@ -146,10 +88,10 @@ def _select_version(records_uri: str, requested: str | None) -> str:
         if not _VERSION_RE.fullmatch(requested):
             _fail("--version must be MAJOR.MINOR.PATCH")
         return requested
-    from gbserver.catalogue.store import FetchError
+    from gbserver.catalogue.store import FetchError, list_git_records
 
     try:
-        versions = _record_versions(records_uri)
+        versions = list_git_records(records_uri)
     except FetchError as exc:
         _fail(str(exc))
     if not versions:
