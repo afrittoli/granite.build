@@ -16,7 +16,10 @@ from urllib.parse import urlparse
 
 from pydantic import Field
 
-from gbserver.catalogue import drop_client_resolved_mappings
+from gbserver.catalogue import (
+    drop_client_resolved_commits,
+    drop_client_resolved_mappings,
+)
 from gbserver.storage.storage import BaseStoredItem, TaggedItem
 
 if TYPE_CHECKING:
@@ -65,6 +68,18 @@ class StoredBuild(BaseStoredItem, TaggedItem):
     # (install_recorded_mappings).  The gb-resolved-mappings.yaml inside
     # build_archive is only a display copy of it.
     resolved_mappings: Dict[str, Dict[str, str]] = Field(default_factory=dict)
+    # The commits this build's first run resolved its branch pins and
+    # ``@<branch>`` overrides to, ``{"catalogues": {key: pin}, "overrides":
+    # {step: pin}}``, each pin ``{uri, branch, commit}``, as
+    # record_resolved_commits produced them.  A server-side record, never
+    # part of the client-controlled archive: the build runner writes it once,
+    # on the first run that follows a branch, and never overwrites it; a
+    # restart serves it (install_recorded_commits).  The
+    # gb-resolved-commits.yaml inside build_archive is only a display copy
+    # of it.
+    resolved_commits: Dict[str, Dict[str, Dict[str, str]]] = Field(
+        default_factory=dict
+    )
     retry_count: int = (
         0  # Number of automatic retries that have been submitted for this build
     )
@@ -177,9 +192,10 @@ class StoredBuild(BaseStoredItem, TaggedItem):
             return self.build_config_cache[checksum]
         build_dir = Path(tempfile.mkdtemp()).resolve()
         extract_archive(build_archive_bytes, build_dir)
-        # The resolved-mappings record is the server's own: never keep one
-        # the client put in the archive.
+        # The resolved-mappings and resolved-commits records are the
+        # server's own: never keep one the client put in the archive.
         drop_client_resolved_mappings(build_dir)
+        drop_client_resolved_commits(build_dir)
         build_yaml_path = build_dir / BUILD_FILENAME
         assert build_yaml_path.is_file(), f"expected '{build_yaml_path}' to be a file"
         build_config = BuildConfig.from_yaml(path=build_yaml_path, validate=validate)

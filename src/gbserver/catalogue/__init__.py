@@ -28,11 +28,13 @@ from gbserver.catalogue.mappings import (
 from gbserver.catalogue.overrides import (
     RESOLVED_COMMITS_FILE,
     archive_step_overrides,
+    drop_client_resolved_commits,
     install_recorded_commits,
     install_step_overrides,
     override_entries,
     record_resolved_commits,
     refuse_unless_development_server,
+    write_resolved_commits,
 )
 from gbserver.catalogue.pool import CatalogueHit, CataloguePool
 from gbserver.catalogue.recipe import (
@@ -71,6 +73,7 @@ __all__ = [
     "install_recorded_mappings",
     "record_resolved_commits",
     "record_resolved_mappings",
+    "write_resolved_commits",
     "write_resolved_mappings",
     "CatalogueEntry",
     "CatalogueError",
@@ -82,6 +85,7 @@ __all__ = [
     "OpenCatalogue",
     "SHARED_SCOPE",
     "archive_step_overrides",
+    "drop_client_resolved_commits",
     "drop_client_resolved_mappings",
     "install_step_overrides",
     "override_entries",

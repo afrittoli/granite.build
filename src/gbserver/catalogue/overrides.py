@@ -10,11 +10,16 @@ created from its directory, :func:`install_step_overrides` reads that file and
 adds the overrides to the catalogue pool step resolution uses.  Only a
 development server accepts the file; any other server refuses the build.
 
-The first run of a build records, in :data:`RESOLVED_COMMITS_FILE` inside the
-stored build archive, the commit each branch pin and ``@<branch>`` override
-resolved to (:func:`record_resolved_commits`).  A restart reads it back
-(:func:`install_recorded_commits`) and serves those commits, so every run of
-one build sees the same trees.
+The first run of a build records the commit each branch pin and ``@<branch>``
+override resolved to in server-side storage, on the stored build itself
+(``StoredBuild.resolved_commits``, produced by :func:`record_resolved_commits`);
+a restart reads that record back (:func:`install_recorded_commits`) and serves
+those commits, so every run of one build sees the same trees.  The record is
+written once, on the first run that follows a branch, and never overwritten.
+The :data:`RESOLVED_COMMITS_FILE` the build output holds is a display copy of
+the record only: nothing reads it back, and every extraction of a build archive
+drops it (:func:`drop_client_resolved_commits`), so a client-supplied copy is
+never trusted.
 """
 
 import zipfile
@@ -41,8 +46,11 @@ from gbserver.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-#: The file in the stored build archive that holds the commits the build's
-#: branch pins and ``@<branch>`` overrides resolved to on its first run.
+#: The display copy, in the build output, of the commits the build's branch
+#: pins and ``@<branch>`` overrides resolved to on its first run.  The record
+#: itself lives in server-side storage (``StoredBuild.resolved_commits``):
+#: nothing reads this file back, and every extraction of a build archive
+#: drops it, so a client-supplied copy is never trusted.
 RESOLVED_COMMITS_FILE = "gb-resolved-commits.yaml"
 
 
@@ -172,39 +180,29 @@ def install_step_overrides(build_dir: Path) -> List[StepOverride]:
     return overrides
 
 
-def install_recorded_commits(build_dir: Path) -> Dict[str, Any]:
+def install_recorded_commits(recorded: Dict[str, Any]) -> Dict[str, Any]:
     """Serve the branch commits an earlier run of this build recorded.
 
     Replaces the thread's catalogue pool with one that opens each recorded
     branch pin and ``@<branch>`` override at its recorded commit, and re-runs
     the record phase: unchanged entries reuse the records already read, while
-    a pin whose commit changed is verified again.  Nothing changes when the
-    build directory holds no record (a first run).
+    a pin whose commit changed is verified again.  The record comes from
+    server-side storage (``StoredBuild.resolved_commits``), which the runner
+    passes explicitly — never from a file in the client-controlled build
+    archive.  Nothing changes when there is no record (a first run).
 
     Args:
-        build_dir: The build's directory.
+        recorded: The server-side record, ``{"catalogues": {key: pin},
+            "overrides": {step: pin}}`` as :func:`record_resolved_commits`
+            produced it.
 
     Returns:
         The record that was applied (empty when there was none).
-
-    Raises:
-        CatalogueError: If the record cannot be read.
     """
     from gbcommon.uri.space import SpaceURI
 
-    path = Path(build_dir) / RESOLVED_COMMITS_FILE
-    if not path.is_file():
+    if not recorded:
         return {}
-    try:
-        recorded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise CatalogueError(
-            "resolved-commits", f"cannot read {RESOLVED_COMMITS_FILE}: {exc}"
-        ) from exc
-    if not isinstance(recorded, dict):
-        raise CatalogueError(
-            "resolved-commits", f"{RESOLVED_COMMITS_FILE} must be a mapping"
-        )
     current: Optional[CataloguePool] = SpaceURI.current_catalogues()
     if current is not None:
         SpaceURI.set_catalogues(current.with_recorded_commits(recorded))
@@ -212,12 +210,25 @@ def install_recorded_commits(build_dir: Path) -> Dict[str, Any]:
     return recorded
 
 
-def record_resolved_commits(build_dir: Path) -> bool:
-    """Write the commits the thread's pool resolved branches to, once per build.
+def record_resolved_commits(pool: CataloguePool) -> Dict[str, Dict[str, Dict[str, str]]]:
+    """Return the commits the pool's branch pins and overrides resolved to.
 
-    Called after the build was created, when its steps have resolved.  Does
-    nothing when the build directory already holds a record (a restart keeps
-    the first run's) or no branch was followed.
+    Returns:
+        ``{"catalogues": {key: pin}, "overrides": {step: pin}}``, each pin
+        ``{uri, branch, commit}``; empty while no branch was followed.
+    """
+    return pool.resolved_commits()
+
+
+def write_resolved_commits(build_dir: Path) -> bool:
+    """Write the commits the thread's pool resolved branches to, replacing any record.
+
+    Called after the build was created, when its steps have resolved.  The
+    file is the build output's display copy of the server-side record
+    (``StoredBuild.resolved_commits``): nothing reads it back — every
+    extraction of a build archive drops it (see
+    :func:`drop_client_resolved_commits`) — it only shows users what the
+    build's branches resolved to.  Does nothing when no branch was followed.
 
     Args:
         build_dir: The build's directory, as extracted from its archive.
@@ -228,12 +239,41 @@ def record_resolved_commits(build_dir: Path) -> bool:
     """
     from gbcommon.uri.space import SpaceURI
 
-    path = Path(build_dir) / RESOLVED_COMMITS_FILE
-    if path.exists():
-        return False
     pool: Optional[CataloguePool] = SpaceURI.current_catalogues()
-    resolved = pool.resolved_commits() if pool is not None else {}
+    resolved = record_resolved_commits(pool) if pool is not None else {}
     if not resolved:
         return False
-    path.write_text(yaml.safe_dump(resolved, sort_keys=True), encoding="utf-8")
+    text = yaml.safe_dump(resolved, sort_keys=True)
+    path = Path(build_dir) / RESOLVED_COMMITS_FILE
+    if path.is_file() and path.read_text(encoding="utf-8") == text:
+        return False
+    path.write_text(text, encoding="utf-8")
+    return True
+
+
+def drop_client_resolved_commits(build_dir: Path) -> bool:
+    """Remove a client-supplied resolved-commits record from ``build_dir``.
+
+    The record of what a build's branches resolved to is the server's own
+    and lives in server-side storage (``StoredBuild.resolved_commits``);
+    the :data:`RESOLVED_COMMITS_FILE` inside a build archive is a display
+    copy only, so one a client put there is never trusted.  Every site that
+    extracts a build archive calls this — first runs and restarts alike —
+    so nothing ever reads a record back from a build directory.
+
+    Args:
+        build_dir: The build's directory, as extracted from its archive.
+
+    Returns:
+        Whether a record was removed.
+    """
+    path = Path(build_dir) / RESOLVED_COMMITS_FILE
+    if not path.is_file():
+        return False
+    logger.info(
+        "removing the %s display copy from the extracted build directory; "
+        "the record itself lives in server-side storage",
+        RESOLVED_COMMITS_FILE,
+    )
+    path.unlink()
     return True

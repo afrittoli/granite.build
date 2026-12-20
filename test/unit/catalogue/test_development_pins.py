@@ -30,18 +30,20 @@ from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
 from gbserver.build.space import Space
 from gbserver.catalogue import (
+    RESOLVED_COMMITS_FILE,
     CatalogueEntry,
     CatalogueError,
     CataloguePool,
     CatalogueResolver,
     CatalogueStore,
     archive_step_overrides,
+    drop_client_resolved_commits,
     install_recorded_commits,
     install_step_overrides,
     override_catalogue_settings,
     override_entries,
     parse_catalogue_entries,
-    record_resolved_commits,
+    write_resolved_commits,
 )
 from gbserver.types.deployment import CatalogueSignerConfig, GBServerDeploymentSettings
 
@@ -821,11 +823,32 @@ def test_a_record_for_another_branch_or_uri_is_not_applied(tmp_path):
         assert pool.lookup(TOY_ACCURACY).catalogue.commit == newer
 
 
-def test_restart_through_the_build_dir_and_the_stored_archive(tmp_path, monkeypatch):
+def _recording_runner(stored):
+    """A stand-in runner whose build storage honours should_update."""
     from types import SimpleNamespace
 
+    state = {"row": stored}
+
+    def update_fields(uuid, fields, should_update=None, **kwargs):
+        # Like real storage: each update applies to the current row.
+        if should_update is not None and not should_update(state["row"]):
+            return None
+        state["row"] = state["row"].model_copy(update=fields)
+        return state["row"]
+
+    return SimpleNamespace(
+        stored_build=stored,
+        storage=SimpleNamespace(
+            build_storage=SimpleNamespace(update_fields=update_fields)
+        ),
+    )
+
+
+def test_a_restart_serves_the_commits_the_server_recorded(tmp_path):
+    """A restart resolves through the record the runner keeps in
+    server-side storage, never through a gb-resolved-commits.yaml the
+    client put in the build archive."""
     from gbserver.buildrunner.buildrunner import BuildRunner
-    from gbserver.catalogue import RESOLVED_COMMITS_FILE
     from gbserver.storage.stored_build import StoredBuild
     from gbserver.utils.archive import extract_archive
 
@@ -834,6 +857,16 @@ def test_restart_through_the_build_dir_and_the_stored_archive(tmp_path, monkeypa
     build_dir = tmp_path / "first-run"
     build_dir.mkdir()
     (build_dir / "build.yaml").write_text("name: b\n")
+    # What a client would plant: the display file names a foreign commit.
+    (build_dir / RESOLVED_COMMITS_FILE).write_text(
+        yaml.safe_dump(
+            {
+                "catalogues": {
+                    "acme": {"uri": released.uri, "branch": "main", "commit": "f" * 40}
+                }
+            }
+        )
+    )
     stored = StoredBuild.create(
         name="b",
         space_name="s",
@@ -841,6 +874,108 @@ def test_restart_through_the_build_dir_and_the_stored_archive(tmp_path, monkeypa
         username="u",
         build_yaml_path=build_dir / "build.yaml",
     )
+    runner = _recording_runner(stored)
+
+    def space_pool():
+        return CataloguePool([_branch_entry(released)], CatalogueResolver(settings))
+
+    with override_catalogue_settings(settings):
+        # first run: a fresh space and pool; a first run serves no record,
+        # whatever the archive holds.
+        SpaceURI.set_catalogues(space_pool())
+        assert install_recorded_commits({}) == {}
+        first = _resolve(f"space://steps/acme-eval:{TOY_ACCURACY}")
+        BuildRunner._BuildRunner__record_resolved_commits(runner, build_dir)
+        # The server-side record, never part of the client archive.
+        pin = {"uri": released.uri, "branch": "main", "commit": released.commit}
+        assert runner.stored_build.resolved_commits == {"catalogues": {"acme": pin}}
+        # The display copy the client planted is replaced by the server's
+        # own; nothing reads it back.
+        assert yaml.safe_load((build_dir / RESOLVED_COMMITS_FILE).read_text()) == {
+            "catalogues": {"acme": pin}
+        }
+        newer = _advance(tmp_path, released, "between-runs")
+        # restart: the build dir comes from the stored archive, whose
+        # extraction drops the display copy; the restart serves the
+        # server-side record.
+        restarted = tmp_path / "restart"
+        assert extract_archive(
+            runner.stored_build.load_from_build_archive(), restarted
+        )
+        # As every server extraction site does.
+        from gbserver.catalogue import drop_client_resolved_commits
+
+        drop_client_resolved_commits(restarted)
+        assert not (restarted / RESOLVED_COMMITS_FILE).exists()
+        SpaceURI.set_catalogues(space_pool())
+        assert install_recorded_commits(runner.stored_build.resolved_commits)
+        again = _resolve(f"space://steps/acme-eval:{TOY_ACCURACY}")
+        lineage = SpaceURI.catalogue_lineage(f"space://steps/acme-eval:{TOY_ACCURACY}")
+        assert again == first and lineage["commit"] == released.commit != newer
+        # the restart does not record again: the first run's record stays.
+        BuildRunner._BuildRunner__record_resolved_commits(runner, restarted)
+        assert runner.stored_build.resolved_commits == {"catalogues": {"acme": pin}}
+        # a new build of the same space follows the branch to its new head
+        SpaceURI.set_catalogues(space_pool())
+        _resolve(f"space://steps/acme-eval:{TOY_ACCURACY}")
+        lineage = SpaceURI.catalogue_lineage(f"space://steps/acme-eval:{TOY_ACCURACY}")
+        assert lineage["commit"] == newer
+
+
+def test_a_build_stored_before_the_record_re_resolves(tmp_path):
+    """A build stored before the server-side record existed has an empty
+    record: its restart resolves the branch head again, as a first run."""
+    released = release_catalogue(tmp_path)
+    settings = _settings(tmp_path)
+    newer = _advance(tmp_path, released, "between-runs")
+
+    with override_catalogue_settings(settings):
+        pool = CataloguePool([_branch_entry(released)], CatalogueResolver(settings))
+        SpaceURI.set_catalogues(pool)
+        assert install_recorded_commits({}) == {}
+        _resolve(f"space://steps/acme-eval:{TOY_ACCURACY}")
+        lineage = SpaceURI.catalogue_lineage(f"space://steps/acme-eval:{TOY_ACCURACY}")
+        assert lineage["commit"] == newer
+
+
+def test_drop_client_resolved_commits_removes_the_file(tmp_path):
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    (build_dir / RESOLVED_COMMITS_FILE).write_text("catalogues: {}\n")
+    assert drop_client_resolved_commits(build_dir)
+    assert not (build_dir / RESOLVED_COMMITS_FILE).exists()
+    assert not drop_client_resolved_commits(build_dir)
+    assert not drop_client_resolved_commits(tmp_path / "missing")
+
+
+def _stored_build_with_client_commits_record(tmp_path):
+    """A stored build whose client-supplied archive holds a record."""
+    from gbserver.storage.stored_build import StoredBuild
+
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    (build_dir / "build.yaml").write_text("name: b\n")
+    (build_dir / RESOLVED_COMMITS_FILE).write_text(
+        yaml.safe_dump({"catalogues": {"acme": {"commit": "f" * 40}}})
+    )
+    return StoredBuild.create(
+        name="b",
+        space_name="s",
+        source_uri="",
+        username="u",
+        build_yaml_path=build_dir / "build.yaml",
+    )
+
+
+def test_extracting_a_build_archive_drops_a_client_commits_record(tmp_path):
+    """Every extraction drops a client-supplied resolved-commits record:
+    only the server's own record, kept in server-side storage, is ever
+    served."""
+    from types import SimpleNamespace
+
+    from gbserver.buildrunner.buildrunner import BuildRunner
+
+    stored = _stored_build_with_client_commits_record(tmp_path)
     updates = []
 
     def update_fields(uuid, fields, **kwargs):
@@ -854,34 +989,14 @@ def test_restart_through_the_build_dir_and_the_stored_archive(tmp_path, monkeypa
         ),
     )
 
-    def space_pool():
-        return CataloguePool([_branch_entry(released)], CatalogueResolver(settings))
-
-    with override_catalogue_settings(settings):
-        # first run: the space loads, the build resolves its steps
-        SpaceURI.set_catalogues(space_pool())
-        install_recorded_commits(build_dir)
-        first = _resolve(f"space://steps/acme-eval:{TOY_ACCURACY}")
-        BuildRunner._BuildRunner__record_resolved_commits(runner, build_dir)
-        assert len(updates) == 1 and (build_dir / RESOLVED_COMMITS_FILE).is_file()
-        archive = runner.stored_build.load_from_build_archive()
-        newer = _advance(tmp_path, released, "between-runs")
-        # restart: a fresh space and pool, the build dir from the stored archive
-        restarted = tmp_path / "restart"
-        assert extract_archive(archive, restarted)
-        SpaceURI.set_catalogues(space_pool())
-        install_recorded_commits(restarted)
-        again = _resolve(f"space://steps/acme-eval:{TOY_ACCURACY}")
-        lineage = SpaceURI.catalogue_lineage(f"space://steps/acme-eval:{TOY_ACCURACY}")
-        assert again == first and lineage["commit"] == released.commit != newer
-        # the restart does not record again
-        BuildRunner._BuildRunner__record_resolved_commits(runner, restarted)
-        assert len(updates) == 1
-        # a new build of the same space follows the branch to its new head
-        SpaceURI.set_catalogues(space_pool())
-        _resolve(f"space://steps/acme-eval:{TOY_ACCURACY}")
-        lineage = SpaceURI.catalogue_lineage(f"space://steps/acme-eval:{TOY_ACCURACY}")
-        assert lineage["commit"] == newer
+    extracted = tmp_path / "extracted"
+    extracted.mkdir()
+    assert BuildRunner._BuildRunner__extract_build_archive(runner, stored, extracted)
+    assert (extracted / "build.yaml").is_file()
+    assert not (extracted / RESOLVED_COMMITS_FILE).exists()
+    # The stored archive is not rewritten: the record a restart serves
+    # lives in server-side storage, not in the archive.
+    assert updates == []
 
 
 def test_a_build_without_branches_records_nothing(tmp_path):
@@ -890,4 +1005,4 @@ def test_a_build_without_branches_records_nothing(tmp_path):
     pool.lookup(TOY_ACCURACY)
     assert pool.resolved_commits() == {}
     SpaceURI.set_catalogues(pool)
-    assert not record_resolved_commits(tmp_path)
+    assert not write_resolved_commits(tmp_path)
