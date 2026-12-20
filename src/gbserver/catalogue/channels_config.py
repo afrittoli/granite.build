@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from gbcommon.catalogue.mappings import RESERVED_CATALOGUE_NAME
+from gbcommon.catalogue.signing import FINGERPRINT_RE
 from gbserver.catalogue.semver_range import Range, parse_version
 from gbserver.catalogue.semver_range import parse as parse_range
 from gbserver.catalogue.settings import catalogue_settings
@@ -72,7 +73,9 @@ class ChannelGate:
         checks: Names of the checks a version must pass before it is
             admitted (a stub registry for now).
         hold_majors: Whether a version whose major is greater than every
-            admitted major is never admitted automatically.
+            admitted major is never admitted automatically; with nothing
+            admitted yet, the baseline is the major of ``auto_admit``'s
+            lower bound.
     """
 
     auto_admit: Optional[Range] = None
@@ -139,12 +142,14 @@ def admit_decision(
     """Decide how a gate treats a new ``version`` of its channel.
 
     A version inside ``auto_admit`` is admitted, unless ``hold_majors`` holds
-    it back: its major is greater than every previously admitted major (with
-    none admitted yet there is nothing to hold it against).  A version the
-    range does not admit (or holds back) waits for an approval when
-    ``manual_approval`` is set, else it is rejected.  A version the range
-    admits but whose gate names required checks is ``pending``: the caller
-    runs the checks and admits the version when they pass.
+    it back: its major is greater than every previously admitted major.
+    With nothing admitted yet, the baseline is the major of the range's
+    lower bound (``auto_admit: ">=2,<3"`` holds everything above major 2),
+    so a channel cannot be initialised at an arbitrary high major.  A
+    version the range does not admit (or holds back) waits for an approval
+    when ``manual_approval`` is set, else it is rejected.  A version the
+    range admits but whose gate names required checks is ``pending``: the
+    caller runs the checks and admits the version when they pass.
 
     Args:
         gate: The channel's gate.
@@ -158,12 +163,18 @@ def admit_decision(
         ValueError: If ``version`` or an admitted version is not one to
             three dot-separated numbers.
     """
+    parsed = parse_version(version)
     in_range = gate.auto_admit is not None and gate.auto_admit.matches(version)
     held = False
-    if gate.hold_majors and previous_admitted:
-        held = parse_version(version)[0] > max(
-            parse_version(admitted)[0] for admitted in previous_admitted
-        )
+    if gate.hold_majors:
+        if previous_admitted:
+            held = parsed[0] > max(
+                parse_version(admitted)[0] for admitted in previous_admitted
+            )
+        elif gate.auto_admit is not None:
+            # Nothing admitted yet: hold against the range's own floor, so
+            # the channel's first admitted major is one the range names.
+            held = parsed[0] > gate.auto_admit.baseline_major
     if in_range and not held:
         # The checks are reported separately: the caller runs them.
         return "pending" if gate.checks else "admit"
@@ -183,8 +194,9 @@ def parse_accepted_channels(raw: Optional[List[Any]]) -> List[AcceptedChannel]:
         ValueError: If the list is not a list, an entry is not a mapping or
             holds an unknown field, or an entry breaks one of the rules:
             names are channel namespaces and unique, URIs unique, the
-            reserved ``gb`` name only names the project channel, keys
-            non-empty.  Every message names the entry and the field.
+            reserved ``gb`` name only names the project channel, keys are
+            public key fingerprints (64 lowercase hex characters).  Every
+            message names the entry and the field.
     """
     channels: List[AcceptedChannel] = []
     names: Dict[str, str] = {}
@@ -338,12 +350,15 @@ def _check_keys(value: Any, where: str) -> Tuple[str, ...]:
     ):
         raise ValueError(
             f"{where}: keys must list at least one public key fingerprint "
-            f"(a non-empty string), got {value!r}"
+            f"(64 lowercase hex characters), got {value!r}"
         )
     for key in value:
-        if not key.strip():
+        # The same format public_key_fingerprint produces, so a typo'd or
+        # mis-spelled key is refused here, not at the first refresh.
+        if not FINGERPRINT_RE.fullmatch(key):
             raise ValueError(
-                f"{where}: keys: every fingerprint must be a non-empty string"
+                f"{where}: keys: every fingerprint must be 64 lowercase hex "
+                f"characters, got {key!r}"
             )
     return tuple(value)
 

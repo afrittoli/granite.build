@@ -18,7 +18,9 @@ from typing import Tuple
 #: A version padded to three numbers: ``(MAJOR, MINOR, PATCH)``.
 Version = Tuple[int, int, int]
 
-_VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+){0,2}")
+# No leading zeros in a part: a version has exactly one spelling, so no
+# "02" alias of "2" can exist.
+_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*)){0,2}")
 
 #: Two-character operators first, so ``>=`` is not read as ``>`` + ``=``.
 _OPERATORS = ("==", ">=", "<=", ">", "<")
@@ -88,6 +90,22 @@ class Range:
         """
         parsed = parse_version(version)
         return all(clause.matches(parsed) for clause in self.clauses)
+
+    @property
+    def baseline_major(self) -> int:
+        """The smallest major a version in this range can have.
+
+        The floor of the range: the highest major any ``>=``, ``>`` or ``==``
+        clause bounds from below (0 when no clause does).  A gate with
+        nothing admitted yet holds a new version back when its major
+        exceeds this, so a channel cannot be initialised at an arbitrary
+        high major.
+        """
+        floor = 0
+        for clause in self.clauses:
+            if clause.operator in (">=", ">", "=="):
+                floor = max(floor, clause.version[0])
+        return floor
 
 
 def parse(text: str) -> Range:

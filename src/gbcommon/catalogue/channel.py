@@ -38,20 +38,29 @@ from typing import Any, Mapping
 
 import yaml
 
-from gbcommon.catalogue.signing import sign_blob, verify_blob
+from gbcommon.catalogue.signing import FINGERPRINT_RE, sign_blob, verify_blob
 from gbcommon.catalogue.source import same_source
 from gbcommon.catalogue.steprelease import parse_version
 
 CHANNEL_INDEX_SCHEMA = "gb-channel-index/v1"
 
 _CHANNEL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
-_FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
 _STEP_SEGMENT_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
-_SEMVER_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+# No leading zeros in a part: a version has exactly one spelling, so no
+# "01.2.3" alias of "1.2.3" can exist.
+_SEMVER_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 # A range clause: an operator followed by a version with 1 to 3 numeric
 # parts (``<2``, ``>=1.2``, ``==1.2.3``); a partial version is padded with
 # zeros when compared (``<2`` is ``<2.0.0``).
-_RANGE_CLAUSE_RE = re.compile(r"(>=|<=|==|>|<)\s*([0-9]+(?:\.[0-9]+){0,2})")
+_RANGE_CLAUSE_RE = re.compile(
+    r"(>=|<=|==|>|<)\s*((0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*)){0,2})"
+)
+
+# The schemes a repository's ``records`` URI may use: the schemes a
+# catalogue source may use.  The URI is signed by the channel key, but it
+# is the one URL-shaped field a signer can point anywhere, so it is
+# validated like any other URI the server fetches.
+_RECORDS_SCHEMES = frozenset({"https", "http", "ssh", "git", "file"})
 
 _INDEX_KEYS = frozenset({"schema", "channel", "repositories"})
 _REPO_KEYS = frozenset({"uri", "signer", "records", "steps"})
@@ -171,20 +180,26 @@ class ChannelStep:
 
         A ``versions`` entry distributes exactly the listed versions; a
         ``range`` entry distributes every version in the range.  A withdrawn
-        version is never distributed.
+        version is never distributed.  Versions compare numerically, so an
+        alias spelling of a listed or withdrawn version (were one to reach
+        a directly-constructed entry) can neither resurrect a withdrawn
+        version nor smuggle in an unlisted one.
 
         Raises:
-            ChannelError: If ``version`` is not ``MAJOR.MINOR.PATCH``.
+            ChannelError: If ``version``, or a version the entry lists, is
+                not ``MAJOR.MINOR.PATCH``.
         """
         try:
-            parse_version(version)
+            candidate = parse_version(version)
+            withdrawn = [parse_version(each) for each in self.withdrawn]
+            listed = [parse_version(each) for each in self.versions]
         except ValueError as exc:
             raise ChannelError(str(exc)) from exc
-        if version in self.withdrawn:
+        if candidate in withdrawn:
             return False
         if self.range:
             return VersionRange(self.range).matches(version)
-        return version in self.versions
+        return candidate in listed
 
 
 @dataclass(frozen=True)
@@ -195,8 +210,9 @@ class ChannelRepository:
         uri: The repository URI.
         signer: The fingerprint of the public key that signs this repo's
             step releases.
-        records: The URI of the step release records location; empty means
-            the repository itself.
+        records: The URI of the step release records location (an https,
+            http, ssh, git or file URI, without whitespace or backslashes);
+            empty means the repository itself.
         steps: The steps distributed from this repository, by name.
     """
 
@@ -306,6 +322,34 @@ def _fail(source: str, field: str, message: str) -> None:
     raise ChannelError(f"{where}: {message}")
 
 
+def _check_records(records: str, where: str) -> None:
+    """Validate a repository's ``records`` URI.
+
+    Refuses whitespace, backslashes and control characters (which a fetcher
+    could read as another host or path), and any scheme a catalogue source
+    may not use either.
+
+    Args:
+        records: The non-empty URI to check.
+        where: The entry's location, for error messages.
+
+    Raises:
+        ChannelError: If ``records`` is not a URI of an allowed scheme.
+    """
+    if any(char.isspace() or char == "\\" or ord(char) < 0x20 for char in records):
+        _fail(where, "records", "must not hold whitespace or backslashes")
+    scheme, separator, _rest = records.partition("://")
+    if not separator:
+        _fail(where, "records", "must be a URI with a scheme, e.g. https://")
+    if scheme.lower() not in _RECORDS_SCHEMES:
+        _fail(
+            where,
+            "records",
+            f"unsupported scheme {scheme!r}: must be one of "
+            + ", ".join(sorted(_RECORDS_SCHEMES)),
+        )
+
+
 def _parse_index(data: Any, source: str) -> ChannelIndex:
     """Validate a parsed channel index mapping.
 
@@ -387,7 +431,7 @@ def _parse_repository(
     if "signer" not in value:
         _fail(where, "signer", "missing")
     signer = value["signer"]
-    if not isinstance(signer, str) or not _FINGERPRINT_RE.fullmatch(signer):
+    if not isinstance(signer, str) or not FINGERPRINT_RE.fullmatch(signer):
         _fail(
             where,
             "signer",
@@ -398,8 +442,8 @@ def _parse_repository(
         records = ""
     if not isinstance(records, str):
         _fail(where, "records", "must be a string")
-    if not records.strip() and records:
-        _fail(where, "records", "must be a non-empty string")
+    if records:
+        _check_records(records, where)
     steps_value = value.get("steps")
     if steps_value is None:
         steps_value = {}

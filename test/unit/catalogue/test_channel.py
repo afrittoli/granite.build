@@ -155,6 +155,27 @@ def test_step_matches_rejects_bad_version() -> None:
         ChannelStep(versions=("1.0.0",)).matches("1.0")
 
 
+def test_step_matches_rejects_alias_version_spellings() -> None:
+    # "01.2.3" is numerically the withdrawn "1.2.3" but string-distinct;
+    # the alias spelling is refused outright instead of slipping past the
+    # withdrawal, and so is an alias in a directly-constructed entry.
+    step = ChannelStep(range=">=1.2,<2", withdrawn=("1.2.3",))
+    with pytest.raises(ChannelError, match="MAJOR.MINOR.PATCH"):
+        step.matches("01.2.3")
+    alias_entry = ChannelStep(range=">=1.2,<2", withdrawn=("01.2.3",))
+    with pytest.raises(ChannelError, match="MAJOR.MINOR.PATCH"):
+        alias_entry.matches("1.2.3")
+
+
+def test_step_matches_compares_versions_numerically() -> None:
+    # The withdrawn and listed versions compare as parsed triples, not
+    # strings, so a withdrawn version is never distributed.
+    step = ChannelStep(versions=("1.2.3", "1.4.0"), withdrawn=("1.3.0",))
+    assert step.matches("1.2.3")
+    assert not step.matches("1.3.0")
+    assert step.matches("1.4.0")
+
+
 # ---------------------------------------------------------------------------
 # parsing
 # ---------------------------------------------------------------------------
@@ -195,6 +216,47 @@ def test_parse_records_and_default_steps() -> None:
     assert first.records == "https://records.example.com/acme-eval.git"
     assert second.records == ""
     assert second.steps == {}
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        "https://records.example.com/acme",
+        "http://localhost:8080/records",
+        "ssh://git@records.example.com/acme",
+        "git://records.example.com/acme",
+        "file:///records/acme",
+    ],
+)
+def test_parse_accepts_records_uri_schemes(records: str) -> None:
+    index = parse_channel_index(
+        _index(
+            repositories=[{"uri": _URI, "signer": _SIGNER, "records": records}]
+        )
+    )
+    assert index.repositories[0].records == records
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        "ftp://records.example.com/acme",  # not a scheme a source may use
+        "javascript:alert(1)",  # no :// at all
+        "records.example.com/acme",
+        "https://records.example.com/ac me",  # whitespace
+        "https://records.example.com/ac\\me",  # backslash
+        "https://records.example.com/ac\x01me",  # control character
+        "  ",
+    ],
+)
+def test_parse_refuses_bad_records_uri(records: str) -> None:
+    # The records URI is the one URL-shaped field a channel signer can
+    # point anywhere, so it is validated like any URI the server fetches.
+    data = _index(
+        repositories=[{"uri": _URI, "signer": _SIGNER, "records": records}]
+    )
+    with pytest.raises(ChannelError, match="records:"):
+        parse_channel_index(data)
 
 
 def test_parse_refuses_duplicate_repository_uri(tmp_path: Path) -> None:
@@ -299,6 +361,26 @@ def test_parse_step_errors(spec: object, match: str) -> None:
     data["repositories"][0]["steps"]["eval/score"] = spec
     with pytest.raises(ChannelError, match=match):
         parse_channel_index(data)
+
+
+@pytest.mark.parametrize(
+    "spec,field",
+    [
+        ({"versions": ["01.2.3"]}, "versions"),
+        ({"versions": ["1.02.3"]}, "versions"),
+        ({"range": ">=1", "withdrawn": ["1.2.03"]}, "withdrawn"),
+    ],
+)
+def test_parse_rejects_leading_zero_versions(spec: dict, field: str) -> None:
+    data = _index()
+    data["repositories"][0]["steps"]["eval/score"] = spec
+    with pytest.raises(ChannelError, match=f"{field}: must be MAJOR.MINOR.PATCH"):
+        parse_channel_index(data)
+
+
+def test_version_range_rejects_leading_zero_bound() -> None:
+    with pytest.raises(ChannelError, match="range"):
+        VersionRange(">=01.2")
 
 
 def test_error_names_the_field_path() -> None:

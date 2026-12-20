@@ -30,8 +30,10 @@ IO_TYPES: tuple[str, ...] = ("dataset", "fileset", "model", "bucket")
 # A step name is [a-z0-9][a-z0-9_-]* segments joined by "/".
 _SEGMENT_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
-# A step version is semver MAJOR.MINOR.PATCH (no pre-release or build parts).
-_SEMVER_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+# A step version is semver MAJOR.MINOR.PATCH (no pre-release or build
+# parts), without leading zeros in a part: a version has exactly one
+# spelling, so no "01.2.3" alias of "1.2.3" can exist.
+_SEMVER_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
 _TOP_LEVEL_KEYS = frozenset(
     {

@@ -20,6 +20,7 @@ import base64
 import binascii
 import hashlib
 import os
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,13 @@ from gbcommon.catalogue.release import ReleaseRecord
 
 class SignatureError(ValueError):
     """Raised when a signature cannot be produced or verified."""
+
+
+#: The textual form of a fingerprint :func:`public_key_fingerprint`
+#: produces: 64 lowercase hex characters.  Shared by every place that
+#: validates a fingerprint, so a configured or signed fingerprint always
+#: matches the format the signer's side produces.
+FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
