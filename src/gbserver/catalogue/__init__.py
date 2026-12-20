@@ -14,6 +14,7 @@ steps resolve from (``--with-step``, development server only), and a recipe's
 lists, for that build only.
 """
 
+from gbserver.catalogue.channel_pool import ChannelHit, ChannelPool
 from gbserver.catalogue.config import CatalogueEntry, parse_catalogue_entries
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.mappings import (
@@ -82,6 +83,8 @@ __all__ = [
     "CatalogueRecord",
     "CatalogueResolver",
     "CatalogueStore",
+    "ChannelHit",
+    "ChannelPool",
     "OpenCatalogue",
     "SHARED_SCOPE",
     "archive_step_overrides",

@@ -236,6 +236,26 @@ def accepted_channels() -> List[AcceptedChannel]:
     return parse_accepted_channels(catalogue_settings().accepted_channels)
 
 
+def project_channel() -> AcceptedChannel:
+    """The project channel's accepted config, built in.
+
+    The reserved ``gb`` namespace names the Granite.build project's own
+    channel.  A deployment configures it under that name only to pin its
+    own keys (and gate); a space may subscribe to it as-is, with this
+    accepted config: every release the channel signs is admitted, a new
+    major waits for an approval.
+
+    Returns:
+        The built-in accepted channel of the project channel.
+    """
+    return AcceptedChannel(
+        name=RESERVED_CATALOGUE_NAME,
+        uri=PROJECT_CHANNEL_URI,
+        keys=(),
+        gate=ChannelGate(auto_admit=parse_range(">=1"), manual_approval=True),
+    )
+
+
 def parse_space_channels(
     raw: Optional[List[Any]], accepted: List[AcceptedChannel]
 ) -> List[SpaceChannel]:

@@ -213,6 +213,15 @@ class ChannelCache:
         except ChannelError:
             return None
 
+    def index_tree(self, name: str, commit: str) -> Path:
+        """The channel repo's tree directory of ``commit``.
+
+        The tree a :func:`refresh` of ``commit`` fetched; a caller reads the
+        index of a commit a space accepted, or the keys the repo carries,
+        from it.  The directory may not exist (a commit never fetched).
+        """
+        return self._index_tree(name, commit)
+
     def admission(self, name: str) -> Dict[str, Dict[str, str]]:
         """The channel's admission state, ``{step: {version: state}}``."""
         try:
