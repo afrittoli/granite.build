@@ -20,7 +20,7 @@ from gbcli.commands.common_options import (
     enforce_version_check,
     pass_context_and_reject_standalone,
 )
-from gbcli.services.service_build import catalogue_lineage_lines
+from gbcli.services.service_build import step_lineage_lines
 from gbcli.utils.click_utils import validation_formatting
 from gbcli.utils.context import cli_config
 from gbcli.utils.gbconstants import (
@@ -1278,7 +1278,12 @@ def lineage(ctx, build_id, format, skip_version_check, quiet):
     """
     Access build lineage
 
-    Provide build ID or URL
+    Provide build ID or URL. After the table (simple and full formats), each
+    step that carries a lineage record prints one line: a catalogue step's
+    recorded origin (catalogue, version, commit, content hash, signer,
+    verification, pinned_by, the recipe's name and sha256, config_sha256) or
+    a space, file or builtin step's resolution. The json format carries the
+    same records under each row's ``step_lineage``.
     """
     enforce_version_check(ctx, skip_version_check)
 
@@ -1419,12 +1424,13 @@ def lineage(ctx, build_id, format, skip_version_check, quiet):
             console = Console()
             console.print(table)
 
-            # Catalogue steps: one line per step resolved from a catalogue,
-            # printed after the table so non-catalogue output is unchanged.
-            catalogue_lines = catalogue_lineage_lines(lineage_dict)
-            if catalogue_lines:
-                click.echo("\nCatalogue steps:")
-                for line in catalogue_lines:
+            # Step lineage: one line per step that carries a lineage record
+            # (a catalogue step's origin, or any other step's resolution),
+            # printed after the table so the table itself is unchanged.
+            step_lines = step_lineage_lines(lineage_dict)
+            if step_lines:
+                click.echo("\nStep lineage:")
+                for line in step_lines:
                     click.echo(f"  {line}")
 
         build_lineage_url = (

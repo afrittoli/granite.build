@@ -76,7 +76,7 @@ Most-used group. Submit, monitor, and inspect builds.
 | `gb build restart <build-id>` | Restart a finished build in a fresh runner, skipping succeeded targets. |
 | `gb build describe [<build-id> \| -f <build.yaml>]` | Describe targets and steps. |
 | `gb build diff <build-id-1> [<build-id-2>]` | Diff two builds (or one against its `build.yaml`). |
-| `gb build lineage <build-id>` | Show build lineage. |
+| `gb build lineage <build-id>` | Show build lineage. After the table (and in `--format json`, under each row's `step_lineage`), each step prints its recorded lineage: a catalogue step's catalogue, version, commit, content hash, signer, verification, `pinned_by`, recipe name and sha256, `config_sha256`, or a space/file/builtin step's `resolution`. |
 | `gb build monitor <build-id>` | Live progress view. |
 | `gb build init [NAME \| -f <file>]` | Scaffold a new build definition. |
 | `gb build update <build-id>` | Update description or tags. |

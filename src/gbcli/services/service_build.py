@@ -787,72 +787,115 @@ def build_cancel(
     return canceled_build
 
 
-def catalogue_steps_from_job_input_params(job_input_params: Any) -> List[Dict]:
-    """The catalogue lineage records a target's steps carry, parsed.
+def _parsed_metadata_record(raw: Any) -> Optional[Dict]:
+    """A step's lineage metadata value, parsed; ``None`` when unusable.
+
+    The server stores the record as a JSON string; a caller that already
+    parsed it may hand the dict through.
+    """
+    if isinstance(raw, dict):
+        return raw
+    try:
+        record = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def step_lineage_from_job_input_params(job_input_params: Any) -> List[Dict]:
+    """The lineage records a target's steps carry, parsed.
 
     A step resolved from a catalogue records its origin (see
     ``CatalogueHit.lineage`` in ``src/gbserver/catalogue/pool.py``) in its
     ``StoredStepRun.metadata`` under the ``catalogue`` key, as a JSON string.
-    The lineage endpoint forwards each step's metadata (secret-named keys
-    masked) inside the run's ``job_input_params`` facet, so this parses those
-    strings back into dicts. Steps that did not come from a catalogue — or
-    whose record does not parse — contribute nothing.
+    Any other step records how it resolved under ``resolution`` —
+    ``{"resolution": "space" | "file" | "builtin"}`` (see
+    ``TargetStepRun._record_catalogue_lineage`` in
+    ``src/gbserver/build/targetsteprun.py``). The lineage endpoint forwards
+    each step's metadata (secret-named keys masked) inside the run's
+    ``job_input_params`` facet, so this parses those strings back into dicts.
+    A step with no lineage metadata — or whose record does not parse —
+    contributes nothing.
 
     Args:
         job_input_params: the ``job_input_params`` run facet of one lineage
             record, holding the target's steps under ``steps``.
 
     Returns:
-        The parsed catalogue records, one per catalogue step, in step order.
+        The parsed records, one per step that carries one, in step order; a
+        resolution record gains the step's uri under ``step``.
     """
     records: List[Dict] = []
     steps = job_input_params.get("steps") if isinstance(job_input_params, dict) else None
     for step in steps or []:
         if not isinstance(step, dict):
             continue
-        raw = (step.get("metadata") or {}).get("catalogue")
-        if not raw:
+        metadata = step.get("metadata") or {}
+        if not isinstance(metadata, dict):
             continue
-        if isinstance(raw, dict):
-            # Already parsed (e.g. a caller passing the record through).
-            record = raw
-        else:
-            try:
-                record = json.loads(raw)
-            except (TypeError, ValueError):
+        record = _parsed_metadata_record(metadata.get("catalogue"))
+        if record is None:
+            record = _parsed_metadata_record(metadata.get("resolution"))
+            if record is None:
                 continue
-        if isinstance(record, dict):
-            records.append(record)
+            # Name the step the resolution record alone does not.
+            record = {**record, "step": step.get("uri") or ""}
+        records.append(record)
     return records
 
 
-def format_catalogue_step(record: Dict) -> str:
-    """One line describing a catalogue step's origin, for ``gb build lineage``.
+def format_step_lineage(record: Dict) -> str:
+    """One line describing a step's recorded lineage, for ``gb build lineage``.
 
-    Prints the catalogue, uri, version, commit, ``step@major``, short content
-    hash and signer, plus ``branch``, ``override``, ``approval``/``approver``
-    and ``verification_errors`` when the record carries them (a live or
-    development-pin catalogue records no approval fields).
+    A catalogue step prints its ``step@major`` label and the catalogue, uri,
+    version, commit, short content hash, signer, verification outcome,
+    ``pinned_by``, the recipe's name and sha256, the effective config's
+    ``config_sha256`` and its ``resolution``, plus ``branch``, ``override``,
+    ``approval``/``approver`` and ``verification_errors`` when the record
+    carries them (a live or development-pin catalogue records no approval
+    fields). A space, file or builtin step prints only its label (the step's
+    uri) and its ``resolution`` (and ``verified``).
 
     Args:
-        record: a parsed catalogue record (see
-            :func:`catalogue_steps_from_job_input_params`).
+        record: a parsed step lineage record (see
+            :func:`step_lineage_from_job_input_params`).
 
     Returns:
-        The formatted line, e.g. ``train@2: catalogue=acme uri=...
-        version=1.2.0 commit=... content_hash=deadbeef signer=...``.
+        The formatted line, e.g. ``train@2: resolution=catalogue
+        catalogue=acme uri=... version=1.2.0 commit=... content_hash=deadbeef
+        signer=...``.
     """
     step = str(record.get("step") or "")
     major = record.get("major")
     label = f"{step}@{major}" if major is not None else step
-    parts = [
-        f"catalogue={record.get('catalogue') or ''}",
-        f"uri={record.get('uri') or ''}",
-        f"version={record.get('version') or ''}",
-        f"commit={record.get('commit') or ''}",
-        f"content_hash={str(record.get('content_hash') or '')[:8]}",
-        f"signer={record.get('signer') or ''}",
-    ]
+    parts: List[str] = []
+    if record.get("resolution"):
+        parts.append(f"resolution={record['resolution']}")
+    if "catalogue" in record:
+        # A catalogue record: the full field set, even when a field is empty
+        # (e.g. no version for a development pin).
+        parts += [
+            f"catalogue={record.get('catalogue') or ''}",
+            f"uri={record.get('uri') or ''}",
+            f"version={record.get('version') or ''}",
+            f"commit={record.get('commit') or ''}",
+            f"content_hash={str(record.get('content_hash') or '')[:8]}",
+            f"signer={record.get('signer') or ''}",
+        ]
+    if record.get("verification"):
+        parts.append(f"verification={record['verification']}")
+    if "verified" in record:
+        parts.append(f"verified={record['verified']}")
+    if record.get("pinned_by"):
+        parts.append(f"pinned_by={record['pinned_by']}")
+    recipe = record.get("recipe")
+    if isinstance(recipe, dict):
+        if recipe.get("name"):
+            parts.append(f"recipe={recipe['name']}")
+        if recipe.get("sha256"):
+            parts.append(f"recipe_sha256={recipe['sha256']}")
+    if record.get("config_sha256"):
+        parts.append(f"config_sha256={record['config_sha256']}")
     if record.get("branch"):
         parts.append(f"branch={record['branch']}")
     if record.get("override"):
@@ -869,20 +912,20 @@ def format_catalogue_step(record: Dict) -> str:
     return f"{label}: " + " ".join(parts)
 
 
-def catalogue_lineage_lines(lineage_rows: List[Dict]) -> List[str]:
-    """One formatted line per catalogue step across the rows of a build.
+def step_lineage_lines(lineage_rows: List[Dict]) -> List[str]:
+    """One formatted line per step across the rows of a build.
 
     :func:`format_lineage` (in ``build_lineage_gbserver``) emits one row per
     (source, target) pair, so every step of a job repeats across that job's
-    rows; only the first row of each ``job_id`` contributes its catalogue
-    steps, so each step prints once.
+    rows; only the first row of each ``job_id`` contributes its step lineage
+    records, so each step prints once.
 
     Args:
         lineage_rows: the rows ``build_lineage_gbserver`` formatted.
 
     Returns:
-        The formatted lines (see :func:`format_catalogue_step`), in row order;
-        empty when no step came from a catalogue.
+        The formatted lines (see :func:`format_step_lineage`), in row order;
+        empty when no step carried a lineage record.
     """
     lines: List[str] = []
     if not isinstance(lineage_rows, list):
@@ -906,12 +949,12 @@ def catalogue_lineage_lines(lineage_rows: List[Dict]) -> List[str]:
         if job_key in seen_jobs:
             continue
         seen_jobs.add(job_key)
-        catalogue_steps = row.get("catalogue_steps") or []
-        if isinstance(catalogue_steps, dict):
-            catalogue_steps = [catalogue_steps]
-        for record in catalogue_steps:
+        step_lineage = row.get("step_lineage") or []
+        if isinstance(step_lineage, dict):
+            step_lineage = [step_lineage]
+        for record in step_lineage:
             if isinstance(record, dict):
-                lines.append(format_catalogue_step(record))
+                lines.append(format_step_lineage(record))
     return lines
 
 
@@ -992,10 +1035,12 @@ def build_lineage_gbserver(
                     run_facets = record.get("run", {}).get("facets", {})
                     job_details = run_facets.get("job_details", {})
                     tags = run_facets.get("tags", {})
-                    # Parsed catalogue lineage of the target's steps; attached
-                    # to the row only when present, so rows of targets with no
-                    # catalogue step keep their exact shape.
-                    catalogue_steps = catalogue_steps_from_job_input_params(
+                    # Parsed lineage records of the target's steps (a
+                    # catalogue step's origin, or any other step's
+                    # resolution); attached to the row only when present, so
+                    # rows of targets with no recorded step lineage keep
+                    # their exact shape.
+                    step_lineage = step_lineage_from_job_input_params(
                         run_facets.get("job_input_params")
                     )
 
@@ -1047,8 +1092,8 @@ def build_lineage_gbserver(
                                     "job_output_stats", {}
                                 ),
                             }
-                            if catalogue_steps:
-                                row["catalogue_steps"] = catalogue_steps
+                            if step_lineage:
+                                row["step_lineage"] = step_lineage
                             jobs.append(row)
 
         return jobs
