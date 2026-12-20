@@ -15,6 +15,7 @@ from enum import Enum
 from glob import glob
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Self, Set, Tuple
+from urllib.parse import urlparse
 
 import yaml
 
@@ -34,6 +35,7 @@ from gbserver.catalogue.stepconfig import (
 from gbserver.environment.environment import Environment
 from gbserver.types.buildconfig import BuildTargetConfig, BuildTargetStepConfig
 from gbserver.types.constants import (
+    CODE_GBSERVER_BUILTINS_DIR,
     CODE_GBSERVER_BUILTINS_STEPS_GBSTEP_DIR,
     GB_ENVIRONMENT,
     GBSERVER_SIDECAR_MONITORING_IMAGE_TAG,
@@ -74,6 +76,25 @@ STEP_IMAGE = "step_image"
 ENVIRONMENT_KEY = "environment"
 
 logger = get_logger(__name__)
+
+
+def _step_resolution(resolved: URI) -> str:
+    """How a non-catalogue step resolved: ``"builtin"`` or ``"space"``.
+
+    Args:
+        resolved: The URI the step reference resolved to.
+
+    Returns:
+        ``"builtin"`` when the step came from the builtins the server ships,
+        ``"space"`` when it came from the space's own steps (legacy
+        resolution: the space's own ``steps/``, its ``base_uris``).
+    """
+    try:
+        path = Path(urlparse(str(resolved)).path).resolve()
+        path.relative_to(CODE_GBSERVER_BUILTINS_DIR.resolve())
+        return "builtin"
+    except (OSError, ValueError):
+        return "space"
 
 
 class UndefinedEnvironmentVariable(ValueError):
@@ -382,6 +403,14 @@ class TargetStep(BuildEntity):
             # after validation, not to the resolver's thread-local record.
             lineage = SpaceURI.catalogue_lineage(str(targetstep.step_uri))
             self.catalogue_lineage = dict(lineage) if lineage else None
+            # How the step resolved, for lineage: a catalogue step carries it
+            # in its catalogue record (``resolution: catalogue``); a space
+            # step or a builtin records it alone (None for catalogue steps).
+            self.step_resolution: Optional[str] = (
+                None
+                if self.catalogue_lineage is not None
+                else _step_resolution(self.step.stepasset.uri)
+            )
             # The definition.yaml contract, when the step came from a
             # catalogue; its config is validated in validate() and exported
             # to the launch env. None for a base_uris step.

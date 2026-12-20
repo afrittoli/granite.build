@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from gbcommon.catalogue.mappings import RESERVED_CATALOGUE_NAME
 from gbcommon.catalogue.overrides import is_valid_branch
 from gbserver.catalogue.errors import CatalogueError
 
@@ -23,11 +24,6 @@ _PACKAGE_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?")
 _REPOSITORY_SEGMENT_RE = re.compile(r"[a-z0-9]+([._-][a-z0-9]+)*")
 #: Hosts a ``pypi+http`` pin and a plain-HTTP OCI registry may be on.
 _LOCAL_HTTP_HOSTS = ("localhost", "127.0.0.1")
-
-#: The reserved name of the default catalogue (the space's own ``steps/``,
-#: ``base_uris`` and the builtins): no ``catalogues:`` entry may be keyed it,
-#: and no record may name it.
-DEFAULT_CATALOGUE = "gb"
 
 
 def _is_uri(value: str) -> bool:
@@ -380,15 +376,16 @@ def check_catalogue_key(
         taken: Whether another entry of the space already holds the key.
 
     Raises:
-        CatalogueError: When ``key`` is :data:`DEFAULT_CATALOGUE` (reserved
-            for the default catalogue) or already taken; the message says how
-            to alias the new entry instead.
+        CatalogueError: When ``key`` is
+            :data:`gbcommon.catalogue.mappings.RESERVED_CATALOGUE_NAME`
+            (reserved for the Granite.build project) or already taken; the
+            message says how to alias the new entry instead.
     """
-    if key == DEFAULT_CATALOGUE:
+    if key == RESERVED_CATALOGUE_NAME:
         raise CatalogueError(
             key,
-            f"the catalogue name {DEFAULT_CATALOGUE!r} is reserved for the "
-            "default catalogue",
+            f"the catalogue name {RESERVED_CATALOGUE_NAME!r} is reserved for "
+            "the Granite.build project",
             version,
             commit,
         )
@@ -434,11 +431,11 @@ def check_record_identity(entry: CatalogueEntry, record: Any) -> None:
     alias_source = not entry.catalogue and _is_uri(entry.name)
     name = entry.key or catalogue
     source = record.source
-    if catalogue == DEFAULT_CATALOGUE:
+    if catalogue == RESERVED_CATALOGUE_NAME:
         raise CatalogueError(
             name,
-            f"the catalogue name {DEFAULT_CATALOGUE!r} is reserved for the "
-            "default catalogue",
+            f"the catalogue name {RESERVED_CATALOGUE_NAME!r} is reserved for "
+            "the Granite.build project",
             entry.version,
             entry.commit,
         )
@@ -535,7 +532,7 @@ def parse_catalogue_entries(
                 entry.key,
                 "a git catalogue must pin both version and commit, or a branch",
             )
-        if entry.catalogue == DEFAULT_CATALOGUE:
+        if entry.catalogue == RESERVED_CATALOGUE_NAME:
             check_catalogue_key(
                 entry.catalogue,
                 space_name,

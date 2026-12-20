@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 
+from gbcommon.catalogue.mappings import RESERVED_CATALOGUE_NAME
 from gbcommon.catalogue.release import StepRecord
 from gbcommon.catalogue.source import canonical_source, same_source
 from gbserver.catalogue.config import CatalogueEntry, check_catalogue_key
@@ -26,9 +27,6 @@ from gbserver.utils.logger import get_logger
 from gbserver.utils.redaction import scrub_url_credentials
 
 logger = get_logger(__name__)
-
-#: The name of the default catalogue, reserved for the g.build team.
-RESERVED_CATALOGUE_NAME = "gb"
 
 
 def catalogue_key(entry: CatalogueEntry) -> str:
@@ -127,7 +125,8 @@ class CatalogueHit:
             ``recipe`` and, when the space pins another release of the same
             uri, ``space_version`` and ``space_commit``, or ``space_branch``
             when the space follows a branch of that uri.  Every catalogue
-            step adds ``namespace`` (the catalogue's name in the space),
+            step adds ``resolution`` (``catalogue``), ``namespace`` (the
+            catalogue's name in the space),
             ``local_name`` (the entry key) and ``source`` (the record's
             source, or the entry's for an unreleased catalogue); when a
             mapping (``run-flag``, ``space-default``) or
@@ -184,7 +183,9 @@ class CatalogueHit:
                     if space_commit:
                         record["space_commit"] = space_commit
         # Every catalogue step records the namespace it was served under,
-        # its local name and its source.
+        # its local name and its source, and that it resolved from a
+        # catalogue (space steps and builtins record their own resolution).
+        record["resolution"] = "catalogue"
         record["namespace"] = self.catalogue_namespace
         record["local_name"] = catalogue_key(entry)
         record["source"] = (
@@ -1060,11 +1061,12 @@ class CataloguePool:
     ) -> Optional[CatalogueHit]:
         """Find step ``name`` in the build's overlays, never the space's pins.
 
-        An unqualified ``space://steps/<name>`` resolves from the default
-        catalogue (the space's own ``steps/``, ``base_uris`` and builtins),
-        never from the space's pinned catalogues.  A ``--with-step`` override
-        or a recipe pin is a per-build directive rather than a pinned
-        catalogue, so it still applies to the unqualified name.
+        An unqualified ``space://steps/<name>`` resolves from the space's own
+        steps (legacy resolution: the space's own ``steps/``, ``base_uris``
+        and builtins), never from the space's pinned catalogues.  A
+        ``--with-step`` override or a recipe pin is a per-build directive
+        rather than a pinned catalogue, so it still applies to the
+        unqualified name.
 
         Args:
             name: The step name, e.g. ``eval/toy-accuracy``.
@@ -1073,7 +1075,7 @@ class CataloguePool:
 
         Returns:
             The override's or recipe's hit, or None when neither names the
-            step (the caller resolves the default catalogue).
+            step (the caller resolves the space's own steps).
 
         Raises:
             CatalogueError: If the override or recipe cannot serve the step.
@@ -1131,10 +1133,9 @@ class CataloguePool:
             namespace: Optional catalogue namespace to restrict the search
                 to. When given, only entries whose record's ``catalogue``
                 field equals ``namespace`` are searched. When ``namespace``
-                is ``gb``, only the default catalogue (space's own ``steps/``,
-                ``base_uris``, builtins) is searched, which never reaches
-                the space's pinned catalogues.  When None (the default), all
-                space-pinned catalogues are searched in order.
+                is the reserved name ``gb``, the lookup is refused: no
+                pinned catalogue may be named it.  When None (the default),
+                all space-pinned catalogues are searched in order.
 
         Returns:
             The step in the first matching catalogue that has it, or None when
@@ -1155,11 +1156,16 @@ class CataloguePool:
                 the namespace is an error naming the namespace, the target
                 and the candidates.
         """
-        # Handle the default catalogue namespace "gb" - it never searches
-        # the space's pinned catalogues, only the space's own steps/,
-        # base_uris, and builtins (handled by the caller falling back).
-        if namespace == "gb":
-            return None
+        # The reserved namespace "gb" names no pinned catalogue: it is
+        # refused like any namespace no entry's record names.
+        if namespace == RESERVED_CATALOGUE_NAME:
+            raise CatalogueError(
+                namespace,
+                f"the namespace {RESERVED_CATALOGUE_NAME!r} is reserved for "
+                "the Granite.build project",
+                "",
+                "",
+            )
 
         # When a namespace is given, find candidates whose record names it.
         if namespace is not None:

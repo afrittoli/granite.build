@@ -608,23 +608,43 @@ class TargetStepRun(Run):
             raise ValueError(current_err) from e
 
     def _record_catalogue_lineage(self: Self, targetstep: TargetStep) -> None:
-        """Record, in the step's metadata, the catalogue release it came from.
+        """Record, in the step's metadata, where the step came from.
 
-        The record (catalogue name, uri, version, commit, step name, major,
-        content hash, signer or ``unreleased``) rides the same event as any
-        step metadata, so it lands in the step's lineage next to its config.
-        Steps that did not come from a catalogue record nothing.
+        A catalogue step's record (catalogue name, uri, version, commit,
+        step name, major, content hash, signer or ``unreleased``, and
+        ``resolution: catalogue``) rides the same event as any step metadata,
+        so it lands in the step's lineage next to its config.  A step that
+        did not come from a catalogue records how it resolved instead, under
+        the ``resolution`` key: ``{"resolution": "space", "verified": false}``
+        for the space's own steps (legacy resolution) or
+        ``{"resolution": "builtin"}`` for a builtin.
         """
         lineage = getattr(targetstep, "catalogue_lineage", None)
-        if not lineage:
+        if lineage:
+            self.dispatch_event(
+                BuildEvent(
+                    run_metadata=self.get_runmetadata(),
+                    type=BuildEventType.STEP_METADATA_UPDATE_EVENT,
+                    payload=StepMetadataUpdateEventPayload(
+                        metadata_key="catalogue",
+                        metadata_value=json.dumps(lineage, sort_keys=True),
+                    ),
+                )
+            )
             return
+        resolution = getattr(targetstep, "step_resolution", None)
+        if not resolution:
+            return
+        record = {"resolution": resolution}
+        if resolution == "space":
+            record["verified"] = False
         self.dispatch_event(
             BuildEvent(
                 run_metadata=self.get_runmetadata(),
                 type=BuildEventType.STEP_METADATA_UPDATE_EVENT,
                 payload=StepMetadataUpdateEventPayload(
-                    metadata_key="catalogue",
-                    metadata_value=json.dumps(lineage, sort_keys=True),
+                    metadata_key="resolution",
+                    metadata_value=json.dumps(record, sort_keys=True),
                 ),
             )
         )

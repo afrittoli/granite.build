@@ -42,6 +42,7 @@ _MODES = (MODE_STANDALONE, MODE_SHARED)
 
 ServerMode = Literal["standalone", "shared"]
 CataloguePolicy = Literal["fail", "warn", "off"]
+CatalogueSpaceSteps = Literal["allow", "refuse"]
 
 #: Hosts a ``git+http`` mirror location may use: plain-HTTP git carries no
 #: transport security, so it is allowed only where the network is the machine
@@ -391,6 +392,12 @@ class GBServerDeploymentSettings(BaseModel):
     no release record is fetched and nothing is verified, the pinned commit's
     tree is served as released by nobody."""
 
+    catalogue_space_steps: CatalogueSpaceSteps = "allow"
+    """``allow``: an unqualified ``space://steps/<step>`` resolves the space's
+    own steps (legacy resolution, unverified); ``refuse``: a build that uses
+    an unqualified reference to a step that is not a builtin is refused, so
+    every step comes from a pinned catalogue or the builtins."""
+
     catalogue_mappings_locked: bool = False
     """Refuse a build's ``--catalogue`` mapping that differs from the space's
     ``catalogue_mappings:`` default for the same namespace."""
@@ -452,6 +459,7 @@ ENV_VARS: Dict[str, str] = {
     "catalogue_store_dir": "GBSERVER_CATALOGUE_STORE_DIR",
     "catalogue_allowed_hosts": "GBSERVER_CATALOGUE_ALLOWED_HOSTS",
     "catalogue_policy": "GBSERVER_CATALOGUE_POLICY",
+    "catalogue_space_steps": "GBSERVER_CATALOGUE_SPACE_STEPS",
     "catalogue_require_approval": "GBSERVER_CATALOGUE_REQUIRE_APPROVAL",
     "catalogue_mappings_locked": "GBSERVER_CATALOGUE_MAPPINGS_LOCKED",
     "development_server": "GBSERVER_DEVELOPMENT_SERVER",

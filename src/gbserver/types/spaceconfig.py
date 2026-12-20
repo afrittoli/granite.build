@@ -24,7 +24,7 @@ class SpaceConfig(Config):
     ``{name, uri, version, commit, catalogue, source}`` (see
     ``gbserver.catalogue``)."""
     catalogue_mappings: Optional[Dict[str, str]] = Field(default=None)
-    """The space's default catalogue namespace mappings, ``{namespace: key or
+    """The space's saved catalogue namespace mappings, ``{namespace: key or
     source uri}``, consulted when a reference's namespace names more than one
     of the space's catalogues; changed by ``gb catalogue map``."""
     catalogue_mappings_locked: bool = False
