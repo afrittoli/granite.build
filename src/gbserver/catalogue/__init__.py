@@ -21,6 +21,7 @@ from gbserver.catalogue.mappings import (
     drop_client_resolved_mappings,
     install_build_mappings,
     install_catalogue_mappings,
+    install_recorded_mappings,
     record_resolved_mappings,
     write_resolved_mappings,
 )
@@ -67,6 +68,7 @@ __all__ = [
     "install_build_mappings",
     "install_catalogue_mappings",
     "install_recorded_commits",
+    "install_recorded_mappings",
     "record_resolved_commits",
     "record_resolved_mappings",
     "write_resolved_mappings",

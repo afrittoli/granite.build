@@ -26,6 +26,7 @@ from gbserver.catalogue import (
     install_build_mappings,
     install_recipe,
     install_recorded_commits,
+    install_recorded_mappings,
     install_step_overrides,
     local_recipe_refusal,
 )
@@ -361,6 +362,10 @@ class Build(BuildEntity):
             # space's own catalogue_mappings, for this build only; a build
             # without them clears a previous build's.
             install_build_mappings(new_build_dir)
+            # A restart serves the namespace mappings its first run
+            # recorded, so it resolves the same way even when the space's
+            # defaults changed in between.
+            install_recorded_mappings(new_build_dir)
             build_yaml_path = new_build_dir / BUILD_FILENAME
             logger.info("loading %s from path %s", BUILD_FILENAME, build_yaml_path)
             config = BuildConfig.from_yaml(

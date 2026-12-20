@@ -13,8 +13,12 @@ space's verified catalogues, never add one.
 
 The first run of a build records, in :data:`RESOLVED_MAPPINGS_FILE` inside the
 stored build archive, the namespace each mapped reference resolved to
-(:func:`write_resolved_mappings`); a restart reads the build's mappings file
-again and resolves the same way.
+(:func:`write_resolved_mappings`); a restart reads the record back
+(:func:`install_recorded_mappings`) and resolves each recorded namespace the
+same way, even when the space's defaults changed in between.  The first run's
+record is never overwritten: a restart that resolves differently logs a
+warning and writes its own mappings beside it, as
+``gb-resolved-mappings.restart-<n>.yaml``.
 """
 
 from pathlib import Path
@@ -45,6 +49,49 @@ logger = get_logger(__name__)
 #: chose the catalogue of on the build's first run, each
 #: ``{target, origin}``.
 RESOLVED_MAPPINGS_FILE = "gb-resolved-mappings.yaml"
+
+
+def _restart_record_path(build_dir: Path, n: int) -> Path:
+    """The path of the ``n``-th restart's mappings record in ``build_dir``."""
+    stem = RESOLVED_MAPPINGS_FILE[: -len(".yaml")]
+    return Path(build_dir) / f"{stem}.restart-{n}.yaml"
+
+
+def _next_restart_record(build_dir: Path) -> Path:
+    """The first free ``gb-resolved-mappings.restart-<n>.yaml`` in ``build_dir``."""
+    n = 1
+    while _restart_record_path(build_dir, n).exists():
+        n += 1
+    return _restart_record_path(build_dir, n)
+
+
+def read_resolved_mappings(build_dir: Path) -> Dict[str, Dict[str, str]]:
+    """The resolved-mappings record in ``build_dir``, or empty when it has none.
+
+    Raises:
+        CatalogueError: If the record cannot be read or is malformed.
+    """
+    path = Path(build_dir) / RESOLVED_MAPPINGS_FILE
+    if not path.is_file():
+        return {}
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise CatalogueError(
+            "resolved-mappings", f"cannot read {RESOLVED_MAPPINGS_FILE}: {exc}"
+        ) from exc
+    if not isinstance(loaded, dict) or not all(
+        isinstance(record, dict)
+        and isinstance(record.get("target"), str)
+        and isinstance(record.get("origin"), str)
+        for record in loaded.values()
+    ):
+        raise CatalogueError(
+            "resolved-mappings",
+            f"{RESOLVED_MAPPINGS_FILE} must be a mapping of namespace to "
+            "{target, origin}",
+        )
+    return loaded
 
 
 def read_catalogue_mappings(build_dir: Path) -> Tuple[Dict[str, str], bool]:
@@ -361,12 +408,76 @@ def install_build_mappings(build_dir: Path) -> Dict[str, str]:
     return mappings
 
 
-def write_resolved_mappings(build_dir: Path) -> bool:
-    """Write the namespaces the thread's pool resolved, replacing any record.
+def install_recorded_mappings(build_dir: Path) -> Dict[str, Dict[str, str]]:
+    """Serve the namespace mappings an earlier run of this build recorded.
 
-    Called after the build was created, when its steps have resolved.  An
-    existing record is overwritten: the server's own record is the truth
-    (a client-supplied one is removed when the archive is extracted).  Does
+    A restart re-resolves the build's mappings against the space as it is
+    now; when the space's defaults or catalogues changed since the first
+    run, that would resolve differently than the first run did.  The record
+    the first run left in :data:`RESOLVED_MAPPINGS_FILE` names the catalogue
+    each mapped namespace chose; this installs those targets as the
+    mappings in force, so every run of one build resolves the same way.  The
+    recorded-commits record does the same for branch pins (see
+    :func:`install_recorded_commits`).
+
+    Args:
+        build_dir: The build's directory, as extracted from its archive.
+
+    Returns:
+        The record that was applied (empty when there was none).
+
+    Raises:
+        CatalogueError: If the record cannot be read, or a recorded target
+            no longer names exactly one candidate of its namespace (its
+            catalogue left the space), or the space locks mappings and the
+            recorded target is no longer what the lock allows.
+    """
+    from gbcommon.uri.space import SpaceURI
+
+    recorded = read_resolved_mappings(build_dir)
+    if not recorded:
+        return {}
+    current = SpaceURI.current_catalogues()
+    if current is None:
+        logger.warning(
+            "the build holds a %s but the space pins no catalogue; the "
+            "recorded mappings cannot be served",
+            RESOLVED_MAPPINGS_FILE,
+        )
+        return recorded
+    targets = {namespace: record["target"] for namespace, record in recorded.items()}
+    origins = {namespace: record["origin"] for namespace, record in recorded.items()}
+    # Validate the recorded targets like any mapping: each must still name
+    # one candidate of its namespace, and the space's lock, when it has one,
+    # must still allow it.
+    mapped = install_catalogue_mappings(
+        current,
+        targets,
+        current.space_mappings,
+        by_commit=current.by_commit,
+        locked=current.mappings_locked,
+    )
+    # Keep the first run's origins (run-flag, space-default or commit), so a
+    # restart that resolves the same way records the same way.
+    SpaceURI.set_catalogues(
+        mapped.without_mappings().with_mappings(
+            targets, by_commit=mapped.by_commit, origins=origins
+        )
+    )
+    logger.info("serving the namespace mappings recorded by an earlier run")
+    return recorded
+
+
+def write_resolved_mappings(build_dir: Path) -> bool:
+    """Write the namespaces the thread's pool resolved, keeping any record.
+
+    Called after the build was created, when its steps have resolved.  On a
+    first run the record is written new.  A restart that resolves the same
+    way writes nothing; one that resolves differently (the space's defaults
+    changed) keeps the first run's record — the history of what the build
+    used — logs a warning and writes its own mappings beside it, as
+    ``gb-resolved-mappings.restart-<n>.yaml``.  A client-supplied record
+    never gets here: it is removed when the archive is extracted.  Does
     nothing when no mapping was used.
 
     Args:
@@ -383,6 +494,27 @@ def write_resolved_mappings(build_dir: Path) -> bool:
     resolved = record_resolved_mappings(pool) if pool is not None else {}
     if not resolved:
         return False
+    if path.is_file():
+        try:
+            previous = read_resolved_mappings(build_dir)
+        except CatalogueError as exc:
+            logger.warning("%s; overwriting the unreadable record", exc)
+        else:
+            if previous == resolved:
+                return False
+            side = _next_restart_record(build_dir)
+            logger.warning(
+                "this run resolved the mapped namespaces differently than "
+                "the record an earlier run of this build left in %s "
+                "(earlier: %s, this run: %s); keeping the earlier run's "
+                "record and writing this run's mappings to %s",
+                RESOLVED_MAPPINGS_FILE,
+                previous,
+                resolved,
+                side.name,
+            )
+            side.write_text(yaml.safe_dump(resolved, sort_keys=True), encoding="utf-8")
+            return True
     path.write_text(yaml.safe_dump(resolved, sort_keys=True), encoding="utf-8")
     return True
 
@@ -393,8 +525,11 @@ def drop_client_resolved_mappings(build_dir: Path) -> bool:
     The record in :data:`RESOLVED_MAPPINGS_FILE` is the server's own, written
     by :func:`write_resolved_mappings` once a build's steps have resolved; one
     a client put in the build archive is never trusted.  Every site that
-    extracts a build archive calls this, so the record a restart reads can
-    only ever be one the server wrote.
+    extracts a build archive a client may have made calls this.  The runner
+    itself skips it when a build is re-run: the record in the stored archive
+    is then the server's own (the build's first extraction dropped any
+    client-supplied one), and the restart reads it back
+    (:func:`install_recorded_mappings`).
 
     Args:
         build_dir: The build's directory, as extracted from its archive.

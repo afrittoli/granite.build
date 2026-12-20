@@ -37,6 +37,7 @@ from gbserver.buildrunner.buildlogger import (
     get_message_logger,
 )
 from gbserver.catalogue import (
+    RESOLVED_MAPPINGS_FILE,
     drop_client_resolved_mappings,
     record_resolved_commits,
     write_resolved_mappings,
@@ -48,7 +49,7 @@ from gbserver.storage.artifact_registration import (
     ArtifactRegistration,
     ArtifactRegistrationStatus,
 )
-from gbserver.storage.singleton_storage import get_admin_storage
+from gbserver.storage.singleton_storage import SingletonAdminStorage, get_admin_storage
 from gbserver.storage.stored_build import StoredBuild
 from gbserver.storage.stored_event import StoredEvent
 from gbserver.storage.stored_step_run import StoredStepRun
@@ -103,6 +104,50 @@ def build_from_build_run(build_run: BuildRun) -> Build:
     build = build_run.entity
     assert isinstance(build, Build), f"invalid build_run.entity build: {build}"
     return build
+
+
+def _has_prior_target_runs(storage: SingletonAdminStorage, build_id: str) -> bool:
+    """True when an earlier attempt of this build already ran a target.
+
+    Both re-execution paths land here: an automatic in-place retry and a
+    ``gb build restart`` (which reuses the build id).  Used to tell a
+    restart's extraction from the first one, which must drop a
+    client-supplied resolved-mappings record.
+    """
+    prior = storage.target_storage.get_by_where({"build_id": build_id})
+    return bool(prior)
+
+
+def _strip_client_resolved_mappings(
+    storage: SingletonAdminStorage, stored_build: StoredBuild, build_dir: Path
+) -> Optional[StoredBuild]:
+    """Drop a client-supplied resolved-mappings record, everywhere it lives.
+
+    The record is removed from the extracted ``build_dir`` and, so that a
+    later restart of this build cannot read it back as if the server had
+    written it, the sanitized directory is stored back as the build's
+    archive.  Returns the updated StoredBuild, or None when there was no
+    record to drop or the archive could not be re-stored (every later run
+    drops the record again, so a failure is only logged).
+    """
+    if not drop_client_resolved_mappings(build_dir):
+        return None
+    try:
+        stored_build.save_to_build_archive_from_dir(build_dir)
+        return storage.build_storage.update_fields(
+            stored_build.uuid,
+            {"build_archive": stored_build.build_archive},
+            update_updated_time=False,
+        )
+    except Exception as e:  # every later extraction drops it again
+        logger.warning(
+            "build %s: cannot strip a client-supplied %s from its stored "
+            "archive; every later run drops it again: %s",
+            stored_build.uuid,
+            RESOLVED_MAPPINGS_FILE,
+            e,
+        )
+        return None
 
 
 class BuildRunner(AbstractBuildRunner):
@@ -603,7 +648,10 @@ class BuildRunner(AbstractBuildRunner):
         On the first run of a build that resolves a namespace through a mapping,
         the resolved mappings are written into the extracted build directory and
         the directory is stored back as the build's archive.  A restart extracts
-        the record and resolves the same way (see ``install_build_mappings``).
+        the record and resolves the same way (see
+        ``install_recorded_mappings``); the first run's record is never
+        overwritten — a restart that resolves differently writes its own
+        mappings beside it (see ``write_resolved_mappings``).
         """
         try:
             if not write_resolved_mappings(build_dir):
@@ -639,6 +687,13 @@ class BuildRunner(AbstractBuildRunner):
         escaping build_dir). Either way the build cannot run, so it is failed
         here rather than continuing with an empty build directory.
 
+        On a first run, a resolved-mappings record the client put in the
+        archive is dropped, from the extracted directory and from the stored
+        archive alike.  On a restart (the build already ran a target), the
+        record in the stored archive is the server's own — the first
+        extraction dropped any client-supplied one — so it is kept for the
+        restart to read back (``install_recorded_mappings``).
+
         Args:
             stored_build: The build being run.
             build_dir: The directory to extract into.
@@ -649,9 +704,16 @@ class BuildRunner(AbstractBuildRunner):
         try:
             archive_bytes = stored_build.load_from_build_archive()
             if extract_archive(archive_bytes, build_dir):
+                if _has_prior_target_runs(self.storage, stored_build.uuid):
+                    return True
                 # The resolved-mappings record is the server's own: never
-                # keep one the client put in the archive.
-                drop_client_resolved_mappings(build_dir)
+                # keep one the client put in the archive, in the extracted
+                # directory or in the stored archive a restart reads back.
+                updated = _strip_client_resolved_mappings(
+                    self.storage, stored_build, build_dir
+                )
+                if updated is not None:
+                    self.stored_build = updated
                 return True
             reason = "the build archive is not a readable zip or tar archive"
         except ValueError as e:
