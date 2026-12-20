@@ -4,6 +4,7 @@
 
 """Tests for catalogue lookup in ``SpaceURI`` (``space://steps/...``)."""
 
+import shutil
 from pathlib import Path
 from typing import Dict, List, Optional
 from urllib.parse import urlparse
@@ -607,3 +608,119 @@ def test_pool_lookup_namespace_unknown_major_raises(tmp_path):
 
     with pytest.raises(CatalogueError, match="no major 3"):
         pool.lookup("s", major=3, namespace="acme-eval")
+
+
+# --- A qualified lookup reads only its own namespace's records ---
+
+
+def _released_settings(tmp_path: Path, *released) -> GBServerDeploymentSettings:
+    """Settings trusting every released catalogue's key and record source."""
+    return GBServerDeploymentSettings(
+        catalogues_enabled=True,
+        catalogue_store_dir=str(tmp_path / "store"),
+        catalogue_allowed_hosts=["localhost"],
+        catalogue_trusted_signers=[
+            CatalogueSignerConfig(name=f"ci-{index}", public_key_file=str(r.public_key))
+            for index, r in enumerate(released)
+        ],
+        catalogue_record_sources=[r.record_sources() for r in released],
+    )
+
+
+def _two_released_catalogues(tmp_path: Path):
+    """Two released catalogues of different names, with distinct keys."""
+    acme = release_catalogue(tmp_path, source="acme-eval-steps", key_stem="acme")
+    core = release_catalogue(tmp_path, source="granite-core", key_stem="core")
+    return acme, core
+
+
+def test_unreachable_catalogue_does_not_block_another_namespace(tmp_path, caplog):
+    """A qualified lookup of one namespace need not read the others' records.
+
+    Two pinned catalogues; the record source of the one pinned as 'core-pin'
+    (a release of catalogue 'core') is gone, so its record cannot be read.
+    A qualified lookup of 'acme-eval' skips it — its space.yaml pin declares
+    another catalogue name — and succeeds; a lookup of 'core' could resolve
+    to it, so it fails, and the failure is logged.
+    """
+    acme, core = _two_released_catalogues(tmp_path)
+    pool = CataloguePool(
+        parse_catalogue_entries([acme.entry("acme-eval"), core.entry("core-pin")]),
+        CatalogueResolver(_released_settings(tmp_path, acme, core)),
+    )
+    shutil.rmtree(core.records)
+    _use(_base(tmp_path), pool)
+
+    # The other namespace resolves without reading the broken pin's record.
+    path = _resolve("space://steps/acme-eval:eval/toy-accuracy")
+    assert (path / "step.yaml").is_file()
+    lineage = SpaceURI.catalogue_lineage("space://steps/acme-eval:eval/toy-accuracy")
+    assert lineage["catalogue"] == "acme-eval"
+    assert lineage["verification"] == "verified"
+
+    # A lookup that could resolve to the broken pin fails, and is logged.
+    with pytest.raises(CatalogueError, match="'core-pin'") as err:
+        _resolve("space://steps/core:misc/echo")
+    assert "acme-eval" not in str(err.value)
+    assert any(
+        "which namespace 'core' could resolve to" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_unreachable_catalogue_declared_by_local_name_only(tmp_path):
+    """A local ``name`` the record must match also rules out other namespaces.
+
+    The broken pin declares no ``catalogue``; its local name 'core' is what
+    the record is checked against, so a lookup of 'acme-eval' skips it and
+    a lookup of 'core' fails.
+    """
+    acme, core = _two_released_catalogues(tmp_path)
+    pool = CataloguePool(
+        parse_catalogue_entries(
+            [
+                acme.entry("acme-eval"),
+                {
+                    "name": "core",
+                    "uri": core.uri,
+                    "version": core.version,
+                    "commit": core.commit,
+                },
+            ]
+        ),
+        CatalogueResolver(_released_settings(tmp_path, acme, core)),
+    )
+    shutil.rmtree(core.records)
+
+    hit = pool.lookup("eval/toy-accuracy", namespace="acme-eval")
+    assert hit is not None and hit.step.name == "eval/toy-accuracy"
+    with pytest.raises(CatalogueError, match="'core'"):
+        pool.lookup("misc/echo", namespace="core")
+
+
+def test_unreachable_keyless_catalogue_fails_every_namespace(tmp_path):
+    """An entry whose name is only in its record stays a candidate everywhere.
+
+    A keyless pin (neither ``name`` nor ``catalogue``) names its catalogue
+    only in the release record, so a lookup of any namespace must read it:
+    when the record cannot be read, the lookup fails even for a namespace
+    another pin serves.
+    """
+    acme, core = _two_released_catalogues(tmp_path)
+    pool = CataloguePool(
+        parse_catalogue_entries(
+            [
+                acme.entry("acme-eval"),
+                {
+                    "uri": core.uri,
+                    "version": core.version,
+                    "commit": core.commit,
+                },
+            ]
+        ),
+        CatalogueResolver(_released_settings(tmp_path, acme, core)),
+    )
+    shutil.rmtree(core.records)
+
+    with pytest.raises(CatalogueError):
+        pool.lookup("eval/toy-accuracy", namespace="acme-eval")

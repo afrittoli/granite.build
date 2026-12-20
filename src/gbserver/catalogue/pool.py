@@ -34,6 +34,40 @@ def catalogue_key(entry: CatalogueEntry) -> str:
     return getattr(entry, "name", "") or getattr(entry, "catalogue", "") or entry.uri
 
 
+def declared_namespace(entry: CatalogueEntry) -> str:
+    """The catalogue name the space.yaml pin itself declares, or ``""``.
+
+    A released pin's record is checked (``check_record_identity``, on every
+    channel) to name the catalogue the entry declares: its ``catalogue``
+    when given, else its local ``name``.  For such an entry the namespace a
+    qualified reference resolves under is known without reading the record,
+    so a lookup for another namespace need not read it (an unreachable or
+    unverifiable pin then cannot block that lookup).
+
+    A live ``file://`` tree and a development pin are never identity-checked:
+    the tree's ``catalogue.yaml`` names the catalogue, whatever local key the
+    entry is filed under.  A source-uri alias (``name`` a URI) and a keyless
+    entry (neither ``name`` nor ``catalogue``) take their name from the
+    record too.  All of these declare no name here: they are candidates for
+    every namespace.
+
+    Args:
+        entry: A space pin.
+
+    Returns:
+        The catalogue name the pin declares, or ``""`` when only the record
+        (or the tree) names it.
+    """
+    if entry.is_file or entry.is_development_pin:
+        return ""
+    if entry.catalogue:
+        return entry.catalogue
+    name = entry.name
+    if name and "://" not in name:
+        return name
+    return ""
+
+
 def mapping_target_matches(
     entry: CatalogueEntry, target: str, record_source: str = ""
 ) -> bool:
@@ -1136,10 +1170,17 @@ class CataloguePool:
                 the recipe pins, the pinned major).
             namespace: Optional catalogue namespace to restrict the search
                 to. When given, only entries whose record's ``catalogue``
-                field equals ``namespace`` are searched. When ``namespace``
-                is the reserved name ``gb``, the lookup is refused: no
-                pinned catalogue may be named it.  When None (the default),
-                all space-pinned catalogues are searched in order.
+                field equals ``namespace`` are searched; an entry whose
+                space.yaml pin declares another catalogue name
+                (:func:`declared_namespace`) is skipped without reading its
+                record, so it cannot block the lookup.  An entry that
+                declares no name (a live tree, a development pin, a
+                source-uri alias or a keyless pin) is a candidate for every
+                namespace, and a candidate whose record cannot be read fails
+                the lookup.  When ``namespace`` is the reserved name ``gb``,
+                the lookup is refused: no pinned catalogue may be named it.
+                When None (the default), all space-pinned catalogues are
+                searched in order.
 
         Returns:
             The step in the first matching catalogue that has it, or None when
@@ -1151,14 +1192,16 @@ class CataloguePool:
                 recipe pins the step at another major or to a release that
                 lacks it.  When ``namespace`` is given and no entry's record
                 names that namespace, a ``CatalogueError`` is raised naming
-                the namespace.  When more than one entry's record names the
-                namespace, the mapping in force (a build's ``--catalogue``
-                flag over the space's ``catalogue_mappings:``) picks one, or,
-                under ``--disambiguate-by-commit``, the recipe pin's commit;
-                with neither, a ``CatalogueError`` is raised saying a mapping
-                is required.  A mapping whose target names no candidate of
-                the namespace is an error naming the namespace, the target
-                and the candidates.
+                the namespace; a candidate entry whose record cannot be read
+                fails the lookup the same way, after being logged.  When
+                more than one entry's record names the namespace, the
+                mapping in force (a build's ``--catalogue`` flag over the
+                space's ``catalogue_mappings:``) picks one, or, under
+                ``--disambiguate-by-commit``, the recipe pin's commit; with
+                neither, a ``CatalogueError`` is raised saying a mapping is
+                required.  A mapping whose target names no candidate of the
+                namespace is an error naming the namespace, the target and
+                the candidates.
         """
         # The reserved namespace "gb" names no pinned catalogue: it is
         # refused like any namespace no entry's record names.
@@ -1175,7 +1218,33 @@ class CataloguePool:
         if namespace is not None:
             candidates: List[CatalogueEntry] = []
             for entry in self.entries:
-                if self._namespace_of(entry) == namespace:
+                declared = declared_namespace(entry)
+                if declared and declared != namespace:
+                    # The pin is declared under another name in space.yaml,
+                    # and its record is checked to name that one: it cannot
+                    # serve this namespace, so its record is not read (an
+                    # unreachable or unverifiable pin does not block the
+                    # lookup of a namespace it cannot serve).
+                    continue
+                try:
+                    serves = self._namespace_of(entry) == namespace
+                except CatalogueError as exc:
+                    # The record cannot be read.  The entry's name is
+                    # unknown (a live tree, a development pin, a source-uri
+                    # alias or a keyless pin), or is this namespace, so the
+                    # lookup could resolve to it: it fails, and the failure
+                    # is reported.  Nothing is served from an unreadable
+                    # record, whatever the policy.
+                    logger.error(
+                        "cannot read the release record of catalogue %s pinned "
+                        "by space %s, which namespace %r could resolve to: %s",
+                        entry.key or entry.uri,
+                        self.resolver.space_name or "(unnamed)",
+                        namespace,
+                        exc,
+                    )
+                    raise
+                if serves:
                     candidates.append(entry)
             if not candidates:
                 raise CatalogueError(

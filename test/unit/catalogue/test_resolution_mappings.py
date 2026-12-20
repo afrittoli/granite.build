@@ -651,10 +651,14 @@ def _recording_runner(stored):
     """A stand-in runner whose build storage honours should_update."""
     from types import SimpleNamespace
 
+    state = {"row": stored}
+
     def update_fields(uuid, fields, should_update=None, **kwargs):
-        if should_update is not None and not should_update(stored):
+        # Like real storage: each update applies to the current row.
+        if should_update is not None and not should_update(state["row"]):
             return None
-        return stored.model_copy(update=fields)
+        state["row"] = state["row"].model_copy(update=fields)
+        return state["row"]
 
     return SimpleNamespace(
         stored_build=stored,
