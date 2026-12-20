@@ -57,6 +57,14 @@ class StoredBuild(BaseStoredItem, TaggedItem):
         default_factory=get_utc_time, description="Time at which it last updated"
     )
     build_config_cache: Dict[str, BuildConfig] = Field(default_factory=dict)
+    # The namespace mappings this build's first run resolved to,
+    # ``{namespace: {target, origin}}``, as record_resolved_mappings produced
+    # them.  A server-side record, never part of the client-controlled
+    # archive: the build runner writes it once, on the first run that
+    # resolves a mapping, and never overwrites it; a restart serves it
+    # (install_recorded_mappings).  The gb-resolved-mappings.yaml inside
+    # build_archive is only a display copy of it.
+    resolved_mappings: Dict[str, Dict[str, str]] = Field(default_factory=dict)
     retry_count: int = (
         0  # Number of automatic retries that have been submitted for this build
     )

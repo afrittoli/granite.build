@@ -39,6 +39,7 @@ from gbserver.buildrunner.buildlogger import (
 from gbserver.catalogue import (
     drop_client_resolved_mappings,
     record_resolved_commits,
+    record_resolved_mappings,
     write_resolved_mappings,
 )
 from gbserver.github.myghapi import MyGHApi
@@ -437,6 +438,10 @@ class BuildRunner(AbstractBuildRunner):
                     and self.__has_reusable_prior_runs()
                     else None
                 ),
+                # A restart serves the namespace mappings its first run
+                # recorded: the server-side record on the stored build,
+                # never a file in the client-controlled archive.
+                recorded_mappings=self.stored_build.resolved_mappings or None,
             )
 
             if build.val_errors and not build.val_errors.is_valid(check_warnings=True):
@@ -600,12 +605,40 @@ class BuildRunner(AbstractBuildRunner):
     def __record_resolved_mappings(self: Self, build_dir: Path) -> None:
         """Store, with the build, the namespaces its mappings resolved to.
 
-        On the first run of a build that resolves a namespace through a mapping,
-        the resolved mappings are written into the extracted build directory and
-        the directory is stored back as the build's archive.  A restart extracts
-        the record and resolves the same way (see ``install_build_mappings``).
+        On the first run of a build that resolves a namespace through a
+        mapping, the resolved mappings are stored in the build's own
+        server-side record (``StoredBuild.resolved_mappings``), which is
+        never part of the client-controlled archive: it is written once and
+        never overwritten, and a restart serves it (see
+        ``install_recorded_mappings``).  The build output's display copy
+        (``gb-resolved-mappings.yaml``, see ``write_resolved_mappings``) is
+        written as well, but nothing reads it back.
         """
+        from gbcommon.uri.space import SpaceURI
+
         try:
+            pool = SpaceURI.current_catalogues()
+            resolved = record_resolved_mappings(pool) if pool is not None else {}
+            if not resolved:
+                return
+            if not self.stored_build.resolved_mappings:
+                # Written once, on the first run that resolves; never
+                # overwritten.  The should_update guard makes the
+                # check-and-set atomic against a concurrent run.
+                updated = self.storage.build_storage.update_fields(
+                    self.stored_build.uuid,
+                    {"resolved_mappings": resolved},
+                    should_update=lambda item: not item.resolved_mappings,
+                    update_updated_time=False,
+                )
+                if updated is not None:
+                    self.stored_build = updated
+                    logger.info(
+                        "build %s: recorded the namespaces its mappings "
+                        "resolved to",
+                        self.stored_build.uuid,
+                    )
+            # The display copy in the build output; nothing reads it back.
             if not write_resolved_mappings(build_dir):
                 return
             self.stored_build.save_to_build_archive_from_dir(build_dir)
@@ -624,10 +657,6 @@ class BuildRunner(AbstractBuildRunner):
             return
         if updated is not None:
             self.stored_build = updated
-        logger.info(
-            "build %s: recorded the namespaces its mappings resolved to",
-            self.stored_build.uuid,
-        )
 
     def __extract_build_archive(
         self: Self, stored_build: StoredBuild, build_dir: Path
@@ -639,6 +668,12 @@ class BuildRunner(AbstractBuildRunner):
         escaping build_dir). Either way the build cannot run, so it is failed
         here rather than continuing with an empty build directory.
 
+        A resolved-mappings record found in the archive is always dropped,
+        on a first run and on a restart alike: the record a restart serves
+        lives in server-side storage (``StoredBuild.resolved_mappings``),
+        and the archive's ``gb-resolved-mappings.yaml`` is a display copy
+        only, so one the client put there is never trusted.
+
         Args:
             stored_build: The build being run.
             build_dir: The directory to extract into.
@@ -649,8 +684,9 @@ class BuildRunner(AbstractBuildRunner):
         try:
             archive_bytes = stored_build.load_from_build_archive()
             if extract_archive(archive_bytes, build_dir):
-                # The resolved-mappings record is the server's own: never
-                # keep one the client put in the archive.
+                # The resolved-mappings record is the server's own and lives
+                # in server-side storage: never keep one the client put in
+                # the archive.
                 drop_client_resolved_mappings(build_dir)
                 return True
             reason = "the build archive is not a readable zip or tar archive"

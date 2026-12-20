@@ -28,6 +28,7 @@ from gbserver.catalogue.mappings import (
     RESOLVED_MAPPINGS_FILE,
     install_build_mappings,
     install_catalogue_mappings,
+    install_recorded_mappings,
     record_resolved_mappings,
     write_resolved_mappings,
 )
@@ -587,9 +588,8 @@ def test_write_resolved_mappings_without_a_mapping_writes_nothing(tmp_path):
 
 
 def test_build_runner_records_resolved_mappings(tmp_path):
-    """The build runner writes the mappings file into the build directory."""
-    from types import SimpleNamespace
-
+    """The build runner stores the record server-side and writes the
+    mappings file into the build directory."""
     from gbserver.buildrunner.buildrunner import BuildRunner
     from gbserver.storage.stored_build import StoredBuild
 
@@ -607,18 +607,7 @@ def test_build_runner_records_resolved_mappings(tmp_path):
         username="u",
         build_yaml_path=build_dir / "build.yaml",
     )
-    updates = []
-
-    def update_fields(uuid, fields, **kwargs):
-        updates.append(fields)
-        return stored.model_copy(update=fields)
-
-    runner = SimpleNamespace(
-        stored_build=stored,
-        storage=SimpleNamespace(
-            build_storage=SimpleNamespace(update_fields=update_fields)
-        ),
-    )
+    runner = _recording_runner(stored)
 
     SpaceURI.set_catalogues(mapped)
     try:
@@ -627,14 +616,17 @@ def test_build_runner_records_resolved_mappings(tmp_path):
     finally:
         SpaceURI.set_catalogues(None)
 
-    assert len(updates) == 1
+    assert runner.stored_build.resolved_mappings == {
+        "acme-eval": {"target": "acme2", "origin": "run-flag"}
+    }
     assert yaml.safe_load((build_dir / RESOLVED_MAPPINGS_FILE).read_text()) == {
         "acme-eval": {"target": "acme2", "origin": "run-flag"}
     }
 
 
 def test_write_resolved_mappings_overwrites_an_existing_record(tmp_path):
-    """A restart overwrites the record: the server's own record is the truth."""
+    """A restart overwrites the display copy: the server's own record is the
+    truth, and the file is never read back anyway."""
     acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
     acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
     pool = _pool_with_aliases(tmp_path, acme1, acme2)
@@ -653,3 +645,285 @@ def test_write_resolved_mappings_overwrites_an_existing_record(tmp_path):
     assert yaml.safe_load((build_dir / RESOLVED_MAPPINGS_FILE).read_text()) == {
         "acme-eval": {"target": "acme2", "origin": "run-flag"}
     }
+
+
+def _recording_runner(stored):
+    """A stand-in runner whose build storage honours should_update."""
+    from types import SimpleNamespace
+
+    state = {"row": stored}
+
+    def update_fields(uuid, fields, should_update=None, **kwargs):
+        # Like real storage: each update applies to the current row.
+        if should_update is not None and not should_update(state["row"]):
+            return None
+        state["row"] = state["row"].model_copy(update=fields)
+        return state["row"]
+
+    return SimpleNamespace(
+        stored_build=stored,
+        storage=SimpleNamespace(
+            build_storage=SimpleNamespace(update_fields=update_fields)
+        ),
+    )
+
+
+def test_the_runner_stores_the_record_server_side(tmp_path):
+    """The runner writes the first run's resolved mappings to the stored
+    build's own server-side record, and the display copy beside it."""
+    from gbserver.buildrunner.buildrunner import BuildRunner
+    from gbserver.storage.stored_build import StoredBuild
+
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool_with_aliases(tmp_path, acme1, acme2)
+    mapped = install_catalogue_mappings(pool, {}, {"acme-eval": "acme2"})
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    (build_dir / "build.yaml").write_text("name: b\n")
+    stored = StoredBuild.create(
+        name="b",
+        space_name="s",
+        source_uri="",
+        username="u",
+        build_yaml_path=build_dir / "build.yaml",
+    )
+    runner = _recording_runner(stored)
+
+    SpaceURI.set_catalogues(mapped)
+    try:
+        mapped.lookup("s", namespace="acme-eval")
+        BuildRunner._BuildRunner__record_resolved_mappings(runner, build_dir)
+    finally:
+        SpaceURI.set_catalogues(None)
+
+    # The server-side record, never part of the client archive.
+    assert runner.stored_build.resolved_mappings == {
+        "acme-eval": {"target": "acme2", "origin": "space-default"}
+    }
+    # The display copy is written as well; nothing reads it back.
+    assert yaml.safe_load((build_dir / RESOLVED_MAPPINGS_FILE).read_text()) == {
+        "acme-eval": {"target": "acme2", "origin": "space-default"}
+    }
+
+
+def test_the_runner_never_overwrites_the_server_side_record(tmp_path):
+    """A restart that resolves differently keeps the first run's record."""
+    from gbserver.buildrunner.buildrunner import BuildRunner
+    from gbserver.storage.stored_build import StoredBuild
+
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool_with_aliases(tmp_path, acme1, acme2)
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    (build_dir / "build.yaml").write_text("name: b\n")
+    stored = StoredBuild.create(
+        name="b",
+        space_name="s",
+        source_uri="",
+        username="u",
+        build_yaml_path=build_dir / "build.yaml",
+    )
+    # A first run already recorded acme1 server-side.
+    stored = stored.model_copy(
+        update={"resolved_mappings": {"acme-eval": {"target": "acme1", "origin": "run-flag"}}}
+    )
+    first = dict(stored.resolved_mappings)
+    runner = _recording_runner(stored)
+
+    # The restart resolves the namespace to acme2 (the space's default moved).
+    SpaceURI.set_catalogues(install_catalogue_mappings(pool, {}, {"acme-eval": "acme2"}))
+    try:
+        current = SpaceURI.current_catalogues()
+        assert current is not None
+        current.lookup("s", namespace="acme-eval")
+        BuildRunner._BuildRunner__record_resolved_mappings(runner, build_dir)
+    finally:
+        SpaceURI.set_catalogues(None)
+
+    assert runner.stored_build.resolved_mappings == first
+
+
+# --- a restart serves the first run's mappings ------------------------------
+
+
+def test_install_recorded_mappings_without_a_record_changes_nothing(tmp_path):
+    """Without a record (a first run), the pool in force is left alone."""
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool_with_aliases(tmp_path, acme1, acme2)
+    mapped = install_catalogue_mappings(pool, {}, {"acme-eval": "acme2"})
+
+    SpaceURI.set_catalogues(mapped)
+    try:
+        assert install_recorded_mappings({}) == {}
+        hit = mapped.lookup("s", namespace="acme-eval")
+        assert hit is not None and hit.catalogue.entry.key == "acme2"
+    finally:
+        SpaceURI.set_catalogues(None)
+
+
+def test_install_recorded_mappings_serves_the_first_runs_target(tmp_path):
+    """A restart resolves a recorded namespace to the catalogue the first run
+    chose, even when the space's default for it changed in between."""
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool_with_aliases(tmp_path, acme1, acme2)
+    record = {"acme-eval": {"target": "acme1", "origin": "space-default"}}
+
+    # The space's default moved to acme2 between the two runs.
+    SpaceURI.set_catalogues(
+        install_catalogue_mappings(pool, {}, {"acme-eval": "acme2"})
+    )
+    try:
+        assert install_recorded_mappings(record) == record
+        current = SpaceURI.current_catalogues()
+        assert current is not None
+        hit = current.lookup("s", namespace="acme-eval")
+        assert hit is not None and hit.catalogue.entry.key == "acme1"
+        # The served mapping is labelled "recorded": the record is the
+        # server's own, neither a run flag nor a space default.
+        assert record_resolved_mappings(current) == {
+            "acme-eval": {"target": "acme1", "origin": "recorded"}
+        }
+    finally:
+        SpaceURI.set_catalogues(None)
+
+
+def test_install_recorded_mappings_keeps_defaults_for_unrecorded_namespaces(
+    tmp_path,
+):
+    """A namespace the record does not name keeps the space's current
+    default; only the recorded namespaces are pinned to their targets."""
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    other1 = _make_catalogue(tmp_path / "other1", "other-cat", {"s": {1: {"bash": ["Bash"]}}})
+    other2 = _make_catalogue(tmp_path / "other2", "other-cat", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool_with_aliases(tmp_path, acme1, acme2, other1, other2)
+    record = {"acme-eval": {"target": "acme1", "origin": "space-default"}}
+
+    # Both namespaces had acme1/other1 as their defaults on the first run;
+    # both defaults moved by the time of the restart.
+    SpaceURI.set_catalogues(
+        install_catalogue_mappings(
+            pool, {}, {"acme-eval": "acme2", "other-cat": "other2"}
+        )
+    )
+    try:
+        assert install_recorded_mappings(record) == record
+        current = SpaceURI.current_catalogues()
+        assert current is not None
+        hit = current.lookup("s", namespace="acme-eval")
+        assert hit is not None and hit.catalogue.entry.key == "acme1"
+        # other-cat is not in the record: it keeps the space's new default.
+        hit = current.lookup("s", namespace="other-cat")
+        assert hit is not None and hit.catalogue.entry.key == "other2"
+    finally:
+        SpaceURI.set_catalogues(None)
+
+
+def test_install_recorded_mappings_keeps_unrecorded_run_flags(tmp_path):
+    """The build's own run mapping for a namespace the record does not name
+    (it never resolved on the first run) stays in force."""
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    other1 = _make_catalogue(tmp_path / "other1", "other-cat", {"s": {1: {"bash": ["Bash"]}}})
+    other2 = _make_catalogue(tmp_path / "other2", "other-cat", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool_with_aliases(tmp_path, acme1, acme2, other1, other2)
+    record = {"acme-eval": {"target": "acme1", "origin": "space-default"}}
+
+    # The restart's build carries a run mapping for other-cat, which the
+    # first run never resolved (it is absent from the record).
+    SpaceURI.set_catalogues(
+        install_catalogue_mappings(
+            pool, {"other-cat": "other2"}, {"acme-eval": "acme2"}
+        )
+    )
+    try:
+        assert install_recorded_mappings(record) == record
+        current = SpaceURI.current_catalogues()
+        assert current is not None
+        hit = current.lookup("s", namespace="acme-eval")
+        assert hit is not None and hit.catalogue.entry.key == "acme1"
+        hit = current.lookup("s", namespace="other-cat")
+        assert hit is not None and hit.catalogue.entry.key == "other2"
+    finally:
+        SpaceURI.set_catalogues(None)
+
+
+def test_install_recorded_mappings_refuses_a_stale_target(tmp_path):
+    """A recorded target that no longer names a candidate of its namespace
+    fails the restart rather than silently resolving differently."""
+    acme = _make_catalogue(tmp_path / "acme", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool(tmp_path, {"name": "acme", "uri": f"file://{acme}"})
+    record = {"acme-eval": {"target": "gone", "origin": "run-flag"}}
+
+    SpaceURI.set_catalogues(install_catalogue_mappings(pool, {}, {}))
+    try:
+        with pytest.raises(CatalogueError) as err:
+            install_recorded_mappings(record)
+        assert "acme-eval" in str(err.value)
+        assert "gone" in str(err.value)
+    finally:
+        SpaceURI.set_catalogues(None)
+
+
+def test_a_restart_resolves_and_records_like_the_first_run(tmp_path):
+    """End to end: a first run records server-side, a restart against a
+    changed space resolves the same way through that record."""
+    from gbserver.buildrunner.buildrunner import BuildRunner
+    from gbserver.storage.stored_build import StoredBuild
+
+    acme1 = _make_catalogue(tmp_path / "acme1", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    acme2 = _make_catalogue(tmp_path / "acme2", "acme-eval", {"s": {1: {"bash": ["Bash"]}}})
+    pool = _pool_with_aliases(tmp_path, acme1, acme2)
+    build_dir = tmp_path / "first-run"
+    build_dir.mkdir()
+    (build_dir / "build.yaml").write_text("name: b\n")
+    stored = StoredBuild.create(
+        name="b",
+        space_name="s",
+        source_uri="",
+        username="u",
+        build_yaml_path=build_dir / "build.yaml",
+    )
+    runner = _recording_runner(stored)
+
+    # first run: the space's default is acme1
+    SpaceURI.set_catalogues(install_catalogue_mappings(pool, {}, {"acme-eval": "acme1"}))
+    try:
+        current = SpaceURI.current_catalogues()
+        assert current is not None
+        first = current.lookup("s", namespace="acme-eval")
+        assert first is not None and first.catalogue.entry.key == "acme1"
+        BuildRunner._BuildRunner__record_resolved_mappings(runner, build_dir)
+    finally:
+        SpaceURI.set_catalogues(None)
+    record = dict(runner.stored_build.resolved_mappings)
+    assert record == {"acme-eval": {"target": "acme1", "origin": "space-default"}}
+
+    # the space's default moves to acme2 between the runs; the restart
+    # serves the server-side record and resolves like the first run
+    SpaceURI.set_catalogues(install_catalogue_mappings(pool, {}, {"acme-eval": "acme2"}))
+    try:
+        assert install_recorded_mappings(record) == record
+        current = SpaceURI.current_catalogues()
+        assert current is not None
+        again = current.lookup("s", namespace="acme-eval")
+        assert again is not None and again.catalogue.entry.key == "acme1"
+        # the restart does not overwrite the first run's record
+        BuildRunner._BuildRunner__record_resolved_mappings(runner, build_dir)
+        assert runner.stored_build.resolved_mappings == record
+    finally:
+        SpaceURI.set_catalogues(None)
+
+    # a new build of the same space follows the new default
+    SpaceURI.set_catalogues(install_catalogue_mappings(pool, {}, {"acme-eval": "acme2"}))
+    try:
+        current = SpaceURI.current_catalogues()
+        assert current is not None
+        fresh = current.lookup("s", namespace="acme-eval")
+        assert fresh is not None and fresh.catalogue.entry.key == "acme2"
+    finally:
+        SpaceURI.set_catalogues(None)

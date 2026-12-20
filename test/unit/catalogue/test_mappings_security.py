@@ -38,6 +38,7 @@ from gbserver.catalogue.mappings import (
     drop_client_resolved_mappings,
     install_build_mappings,
     install_catalogue_mappings,
+    install_recorded_mappings,
     record_resolved_mappings,
     write_resolved_mappings,
 )
@@ -450,8 +451,8 @@ def test_a_stale_space_default_does_not_fail_install(tmp_path):
 
 
 def test_a_client_supplied_resolved_mappings_file_is_overwritten(tmp_path):
-    """A gb-resolved-mappings.yaml in the build directory is replaced by the
-    server's own record, never trusted as extracted."""
+    """A gb-resolved-mappings.yaml in the build directory is a display copy
+    only: the server's own record replaces it, and it is never read back."""
     acme1, acme2 = _two_aliases(tmp_path)
     pool = _pool(tmp_path, _entry("acme1", acme1), _entry("acme2", acme2))
     mapped = install_catalogue_mappings(pool, {"acme-eval": "acme2"}, {})
@@ -489,13 +490,30 @@ def test_drop_client_resolved_mappings_removes_the_file(tmp_path):
     assert not drop_client_resolved_mappings(tmp_path / "missing")
 
 
-def test_extracting_a_build_archive_drops_a_client_record(tmp_path):
-    """Extracting a build archive drops a client-supplied resolved-mappings
-    record even when no mapping is used: only the server's own record,
-    written after the build's steps resolved, is ever kept."""
+def _extraction_runner(stored, prior_runs):
+    """A stand-in runner whose storage records every field update."""
     from types import SimpleNamespace
 
-    from gbserver.buildrunner.buildrunner import BuildRunner
+    updates = []
+
+    def update_fields(uuid, fields, **kwargs):
+        updates.append(fields)
+        return stored.model_copy(update=fields)
+
+    runner = SimpleNamespace(
+        stored_build=stored,
+        storage=SimpleNamespace(
+            build_storage=SimpleNamespace(update_fields=update_fields),
+            target_storage=SimpleNamespace(
+                get_by_where=lambda query: prior_runs,
+            ),
+        ),
+    )
+    return runner, updates
+
+
+def _stored_build_with_client_record(tmp_path):
+    """A stored build whose client-supplied archive holds a record."""
     from gbserver.storage.stored_build import StoredBuild
 
     build_dir = tmp_path / "build"
@@ -504,7 +522,7 @@ def test_extracting_a_build_archive_drops_a_client_record(tmp_path):
     (build_dir / RESOLVED_MAPPINGS_FILE).write_text(
         "acme-eval: {target: evil, origin: run-flag}\n"
     )
-    stored = StoredBuild.create(
+    return StoredBuild.create(
         name="b",
         space_name="s",
         source_uri="",
@@ -512,10 +530,73 @@ def test_extracting_a_build_archive_drops_a_client_record(tmp_path):
         build_yaml_path=build_dir / "build.yaml",
     )
 
+
+def test_extracting_a_build_archive_drops_a_client_record(tmp_path):
+    """A first extraction drops a client-supplied resolved-mappings record
+    even when no mapping is used: only the server's own record, kept in
+    server-side storage, is ever served."""
+    from gbserver.buildrunner.buildrunner import BuildRunner
+
+    stored = _stored_build_with_client_record(tmp_path)
+    runner, updates = _extraction_runner(stored, prior_runs=[])
+
     extracted = tmp_path / "extracted"
     extracted.mkdir()
-    assert BuildRunner._BuildRunner__extract_build_archive(
-        SimpleNamespace(), stored, extracted
-    )
+    assert BuildRunner._BuildRunner__extract_build_archive(runner, stored, extracted)
     assert (extracted / "build.yaml").is_file()
     assert not (extracted / RESOLVED_MAPPINGS_FILE).exists()
+    # The stored archive is not rewritten: the record a restart serves
+    # lives in server-side storage, not in the archive.
+    assert updates == []
+
+
+def test_extracting_a_build_archive_drops_a_client_record_on_a_restart(tmp_path):
+    """A restart's extraction drops the record too: the drop does not depend
+    on whether the build already ran a target, so a client-supplied record
+    is never trusted, not even through a build stored before it was
+    sanitized."""
+    from gbserver.buildrunner.buildrunner import BuildRunner
+    from gbserver.storage.stored_target_run import StoredTargetRun
+    from gbserver.types.status import Status
+
+    stored = _stored_build_with_client_record(tmp_path)
+    prior = StoredTargetRun(
+        build_id=stored.uuid, environment_uri="env://test", status=Status.FAILED
+    )
+    runner, updates = _extraction_runner(stored, prior_runs=[prior])
+
+    extracted = tmp_path / "extracted"
+    extracted.mkdir()
+    assert BuildRunner._BuildRunner__extract_build_archive(runner, stored, extracted)
+    assert (extracted / "build.yaml").is_file()
+    assert not (extracted / RESOLVED_MAPPINGS_FILE).exists()
+    assert updates == []
+
+
+def test_a_restart_serves_only_the_server_side_record(tmp_path):
+    """A restart resolves through the record the runner passes from
+    server-side storage, never through a gb-resolved-mappings.yaml the
+    client put in the build archive."""
+    acme1, acme2 = _two_aliases(tmp_path)
+    pool = _pool(tmp_path, _entry("acme1", acme1), _entry("acme2", acme2))
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    # What a client would plant: the display file names the evil target,
+    # the server-side record names acme1.
+    (build_dir / RESOLVED_MAPPINGS_FILE).write_text(
+        "acme-eval: {target: evil, origin: run-flag}\n"
+    )
+    record = {"acme-eval": {"target": "acme1", "origin": "space-default"}}
+
+    # The space's default moved to acme2 between the two runs.
+    SpaceURI.set_catalogues(
+        install_catalogue_mappings(pool, {}, {"acme-eval": "acme2"})
+    )
+    try:
+        assert install_recorded_mappings(record) == record
+        current = SpaceURI.current_catalogues()
+        assert current is not None
+        hit = current.lookup("s", namespace="acme-eval")
+        assert hit is not None and hit.catalogue.entry.key == "acme1"
+    finally:
+        SpaceURI.set_catalogues(None)

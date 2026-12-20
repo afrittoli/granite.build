@@ -26,6 +26,7 @@ from gbserver.catalogue import (
     install_build_mappings,
     install_recipe,
     install_recorded_commits,
+    install_recorded_mappings,
     install_step_overrides,
     local_recipe_refusal,
 )
@@ -301,6 +302,7 @@ class Build(BuildEntity):
         target_already_run_fn: Optional[
             Callable[[str], Optional[dict[str, list[str]]]]
         ] = None,
+        recorded_mappings: Optional[Dict[str, Dict[str, str]]] = None,
         **kwargs,
     ) -> None:
         if build_id is None:
@@ -361,6 +363,14 @@ class Build(BuildEntity):
             # space's own catalogue_mappings, for this build only; a build
             # without them clears a previous build's.
             install_build_mappings(new_build_dir)
+            # A restart serves the namespace mappings its first run
+            # recorded, so it resolves the same way even when the space's
+            # defaults changed in between.  The record comes from
+            # server-side storage, which the runner passes explicitly; the
+            # gb-resolved-mappings.yaml in the build directory is a display
+            # copy only, never read back.  It is applied after
+            # install_build_mappings, which would otherwise reset it.
+            install_recorded_mappings(recorded_mappings or {})
             build_yaml_path = new_build_dir / BUILD_FILENAME
             logger.info("loading %s from path %s", BUILD_FILENAME, build_yaml_path)
             config = BuildConfig.from_yaml(
