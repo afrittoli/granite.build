@@ -58,6 +58,12 @@ def _repo(tmp_path: Path, name: str = "repo") -> Path:
     )
     (step / "main.py").write_text("print('hello')\n", encoding="utf-8")
     git(repo, "init", "-q", "-b", "main")
+    # A local identity (and no signing) so commits and the annotated release
+    # tags the CLI creates work regardless of the developer's git config.
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "commit.gpgsign", "false")
+    git(repo, "config", "tag.gpgsign", "false")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "step")
     return repo
@@ -121,7 +127,7 @@ class TestStepCheck:
         result = _invoke(["check", str(repo), "eval/unitxt"])
         assert result.exit_code == 1
         assert "requires a major bump" in result.stderr
-        assert "narrows type of `limit`" in result.stderr
+        assert "changes type of `limit`" in result.stderr
 
     def test_refuses_minor_bump_for_breaking_change(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)
@@ -168,8 +174,6 @@ class TestStepCheck:
         repo = _repo(tmp_path)
         _tag(repo, "1.0.0")
         _write_definition(repo, _definition(version="1.1.0", extra_field=True))
-        git(repo, "add", "-A")
-        git(repo, "commit", "-q", "-m", "add field")
         _tag(repo, "1.1.0")
         _write_definition(repo, _definition(version="1.1.1", extra_field=True))
         result = _invoke(["check", str(repo), "eval/unitxt"])

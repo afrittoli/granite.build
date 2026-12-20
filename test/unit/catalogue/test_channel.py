@@ -53,13 +53,15 @@ def _index(**overrides: object) -> dict:
     return data
 
 
-def _channel_dir(tmp_path: Path, data: dict, name: str = "channel") -> Path:
-    """Write a channel.yaml; return its directory."""
+def _channel_dir(tmp_path: Path, data: "dict | str", name: str = "channel") -> Path:
+    """Write a channel.yaml; return its directory.
+
+    ``data`` is a mapping (dumped here) or an already serialised document.
+    """
     root = tmp_path / name
     root.mkdir()
-    (root / "channel.yaml").write_text(
-        yaml.safe_dump(data, sort_keys=False), encoding="utf-8"
-    )
+    text = data if isinstance(data, str) else yaml.safe_dump(data, sort_keys=False)
+    (root / "channel.yaml").write_text(text, encoding="utf-8")
     return root
 
 
@@ -305,7 +307,7 @@ def test_error_names_the_field_path() -> None:
     with pytest.raises(ChannelError) as excinfo:
         parse_channel_index(data, source="channel.yaml")
     assert str(excinfo.value).startswith(
-        "channel.yaml: repositories[0].steps.eval/judge.range:"
+        "channel.yaml: repositories[0].steps.eval/judge: range:"
     )
 
 
@@ -343,7 +345,7 @@ def test_from_json_rejects_bad_json() -> None:
         ChannelIndex.from_json(b"{nope")
     with pytest.raises(ChannelError, match="not valid UTF-8"):
         ChannelIndex.from_json(b"\xff\xfe")
-    with pytest.raises(ChannelError, match="schema must be"):
+    with pytest.raises(ChannelError, match="schema: must be"):
         ChannelIndex.from_json(b'{"schema": "nope", "channel": "acme"}')
 
 
