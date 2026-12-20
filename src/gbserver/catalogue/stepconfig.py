@@ -16,6 +16,7 @@ the launched step as ``GB_CONFIG_<NAME>`` environment variables.
 
 import hashlib
 import json
+import math
 import re
 from copy import deepcopy
 from pathlib import Path
@@ -57,6 +58,10 @@ def extract_config_values(merged_config: Optional[Mapping[str, Any]]) -> Dict[st
     }
 
 
+#: Longer strings are not converted (int() refuses very long digit strings).
+_MAX_LITERAL_LEN = 64
+
+
 def _coerce_literal(declared: Any, value: str) -> Any:
     """The literal ``value`` converted to a type ``declared`` names, or itself.
 
@@ -67,12 +72,18 @@ def _coerce_literal(declared: Any, value: str) -> Any:
     other non-literal.
     """
     types = declared if isinstance(declared, list) else [declared]
+    if len(value) > _MAX_LITERAL_LEN:
+        return value  # left for the schema check to refuse
+
     if "boolean" in types and value in ("true", "false"):
         return value == "true"
     if "integer" in types and _INTEGER_LITERAL_RE.fullmatch(value):
         return int(value)
     if "number" in types and _NUMBER_LITERAL_RE.fullmatch(value):
-        return float(value) if "." in value else int(value)
+        number = float(value) if "." in value else int(value)
+        if isinstance(number, float) and not math.isfinite(number):
+            return value
+        return number
     return value
 
 

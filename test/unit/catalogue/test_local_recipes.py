@@ -196,3 +196,17 @@ def test_validation_keeps_a_local_recipe_under_allow(tmp_path, monkeypatch):
     )
 
     assert not any("local recipes" in error for error in errors)
+
+
+def test_validation_refuses_a_local_recipe_with_no_pins(tmp_path, monkeypatch):
+    """Under refuse, a recipe.yaml with no pins is refused too."""
+    monkeypatch.setenv("GBSERVER_MODE", "standalone")
+    space_dir = _space_dir(tmp_path)
+    build_dir = _build_dir(tmp_path, recipe=False)
+    doc = _recipe_doc()
+    doc.pop("pins", None)
+    (build_dir / "recipe.yaml").write_text(yaml.safe_dump(doc))
+
+    errors = _validate(tmp_path, build_dir, space_dir)
+
+    assert any(REFUSAL in error for error in errors)

@@ -573,3 +573,13 @@ class TestCopyCatalogueSharedFiles:
         step = self._step(monkeypatch, root, ("shared",))
         with pytest.raises(ValueError, match="cycle"):
             step._copy_catalogue_shared_files(self._work(tmp_path))
+
+
+def test_coerce_literal_leaves_long_and_infinite_strings():
+    """A very long digit string and a float that overflows stay strings."""
+    from gbserver.catalogue.stepconfig import _coerce_literal
+
+    assert _coerce_literal("integer", "9" * 5000) == "9" * 5000
+    huge = "1" * 400 + ".0"
+    assert _coerce_literal("number", huge) == huge
+    assert _coerce_literal("integer", "20") == 20

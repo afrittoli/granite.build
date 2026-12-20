@@ -294,6 +294,11 @@ def install_recipe(build_dir: Path) -> Optional[Recipe]:
         if current is not None and current.recipe is not None:
             SpaceURI.set_catalogues(current.without_recipe())
         return None
+    refusal = local_recipe_refusal(recipe)
+    if refusal is not None:
+        # Refused here too, so a recipe with no pins (never installed in the
+        # pool, so never seen by build validation) is refused as well.
+        raise CatalogueError(recipe.name, refusal)
     if not recipe.pins:
         if current is not None:
             SpaceURI.set_catalogues(current.without_recipe())
