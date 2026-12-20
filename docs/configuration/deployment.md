@@ -354,13 +354,16 @@ The CLI writes a build's mappings to `gb-catalogue-mappings.yaml` in the build a
 The server applies them when the build is created, so a restart resolves the same namespaces the
 same way.
 
-After the build's steps resolve, the server writes `gb-resolved-mappings.yaml` to the stored build
-archive, replacing any earlier record (a client-supplied one is deleted when the archive is
-extracted). It records each namespace a mapping or `--disambiguate-by-commit` resolved, as
-`{target, origin}`, where the origin is `run-flag`, `space-default` or `commit`. A namespace
-resolved without a mapping is not recorded. The step lineage records the same information:
-`namespace` (the catalogue's name), `local_name` (the entry key) and, when a mapping chose the
-catalogue, `mapping` with `target` and `origin`.
+After the build's steps resolve, the server records each namespace a mapping or
+`--disambiguate-by-commit` resolved, as `{target, origin}`, in server-side storage on the stored
+build itself (`resolved_mappings`), written once on the first run that resolves and never
+overwritten; a restart serves that record, so it resolves the same namespaces the same way even
+when the space's defaults changed in between, and a served mapping's origin is `recorded`. For
+display, the server also writes `gb-resolved-mappings.yaml` to the stored build archive; nothing
+reads it back — a copy found in an extracted archive, including one a client put there, is always
+deleted. A namespace resolved without a mapping is not recorded. The step lineage records the same
+information: `namespace` (the catalogue's name), `local_name` (the entry key) and, when a mapping
+chose the catalogue, `mapping` with `target` and `origin`.
 
 ## Development catalogue pins
 
