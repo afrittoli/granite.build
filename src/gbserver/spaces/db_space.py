@@ -117,17 +117,38 @@ def _get_row(space_name: str) -> StoredSpace:
     return row
 
 
-def _get_snapshot(row: StoredSpace, ref: DbUri) -> RepoSnapshot:
-    """The snapshot a db:// URI's slot names in ``row``; ValueError if it has none."""
+def _slot_snapshot(row: StoredSpace, ref: DbUri) -> Optional[RepoSnapshot]:
+    """The snapshot ``ref``'s slot names in ``row``, or None if it has none."""
     index = ref.base_uri_index
     if index is None:
-        snapshot = row.space
-    else:
-        slots = row.base_uris or []
-        snapshot = slots[index] if index < len(slots) else None
+        return row.space
+    slots = row.base_uris or []
+    return slots[index] if index < len(slots) else None
+
+
+def _get_snapshot(row: StoredSpace, ref: DbUri) -> RepoSnapshot:
+    """The snapshot a db:// URI's slot names in ``row``; ValueError if it has none."""
+    snapshot = _slot_snapshot(row, ref)
     if snapshot is None or not snapshot.archive:
         raise ValueError(f"space {row.name!r} has no {ref.slot} snapshot")
     return snapshot
+
+
+def row_serves_uri(row: Optional[StoredSpace], uri: str) -> bool:
+    """Whether ``row`` itself can serve ``uri`` where a row is optional.
+
+    It must name the URI's space and hold the snapshot the URI reads. A row
+    rebuilt from a request dict holds no snapshot: it cannot stand in for the
+    stored row, so passing it on would fail where the storage lookup would
+    have succeeded. Non-db:// URIs never read a row.
+    """
+    if row is None or not is_db_uri(uri):
+        return False
+    ref = parse_db_uri(uri)
+    if row.name != ref.space_name:
+        return False
+    snapshot = _slot_snapshot(row, ref)
+    return snapshot is not None and bool(snapshot.archive)
 
 
 # Prefix of the temp dirs snapshots are unpacked into. Inside one, each slot is

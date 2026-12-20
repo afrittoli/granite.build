@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from gbcommon.uri.uri import URI
-from gbserver.spaces.db_space import get_space_config_uri, local_uri
+from gbserver.spaces.db_space import get_space_config_uri, local_uri, row_serves_uri
 from gbserver.spaces.repo_identity import same_repo
 from gbserver.storage.stored_space import StoredSpace
 from gbserver.types.spaceconfig import SpaceConfig
@@ -43,7 +43,9 @@ def load_space_config(space_uri: str, row: Optional[StoredSpace] = None) -> Spac
         space_uri: The space's URI (a bare path is treated as ``file:``; a
             ``db://`` URI is served from its stored snapshot).
         row: The already-loaded row a db:// URI names (it may not be
-            stored yet).
+            stored yet). A row that does not hold the URI's snapshot (e.g.
+            one rebuilt from a request dict) is ignored, and the stored row
+            is read instead.
 
     Returns:
         SpaceConfig: The parsed space.yaml.
@@ -51,6 +53,8 @@ def load_space_config(space_uri: str, row: Optional[StoredSpace] = None) -> Spac
     Raises:
         ValueError: If the space has no space.yaml.
     """
+    if not row_serves_uri(row, space_uri):
+        row = None  # let db_space read the stored row the URI names
     with local_uri(space_uri, row) as uri, tempfile.TemporaryDirectory() as tmpdir:
         URI.get_uri(uri=uri, default_scheme="file").pull(dest=Path(tmpdir))
         space_yamls = glob.glob(str(Path(tmpdir) / "**" / SPACE_YAML), recursive=True)
