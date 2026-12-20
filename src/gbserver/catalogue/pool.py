@@ -68,7 +68,8 @@ class CatalogueHit:
     step: StepRecord
     override: bool = False
     #: The recipe that pinned the step (``name``, ``source``, ``uri``,
-    #: ``commit``, ``path``); None for a step the space pinned.
+    #: ``commit``, ``path``, ``sha256`` of the recipe.yaml bytes); None for a
+    #: step the space pinned.
     recipe: Optional[Dict[str, str]] = None
     #: For a recipe pin, the space's own pin of the same uri.
     space_entry: Optional[CatalogueEntry] = None
@@ -122,8 +123,10 @@ class CatalogueHit:
             the commit it was served at; a branch pin adds ``branch``; a
             ``--with-step`` override adds ``override: true``.  Any other step
             records ``pinned_by`` (``space`` or ``recipe``); a recipe pin adds
-            ``recipe`` and, when the space pins another release of the same
-            uri, ``space_version`` and ``space_commit``, or ``space_branch``
+            ``recipe`` (``name``, ``source``, ``uri``, ``commit``, ``path``
+            and the ``sha256`` of the recipe.yaml bytes) and, when the space
+            pins another release of the same uri, ``space_version`` and
+            ``space_commit``, or ``space_branch``
             when the space follows a branch of that uri.  Every catalogue
             step adds ``resolution`` (``catalogue``), ``namespace`` (the
             catalogue's name in the space),
@@ -1027,10 +1030,11 @@ class CataloguePool:
             step,
             recipe={
                 "name": recipe.name,
-                "source": "local",
+                "source": recipe.source,
                 "uri": "",
                 "commit": "",
                 "path": "",
+                "sha256": recipe.sha256,
             },
             space_entry=space_entry,
             space_commit=space_commit,

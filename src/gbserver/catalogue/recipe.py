@@ -32,6 +32,7 @@ so the server's host allowlist, record sources, signers, policy, approvals and
 the space's credential apply as they do to the space's own pin.
 """
 
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,11 +73,19 @@ class Recipe:
         name: The recipe's name, used in messages and lineage.
         description: Free text.
         pins: The catalogue releases it pins, in file order.
+        sha256: The hex digest of the ``recipe.yaml`` bytes the server read;
+            empty for a recipe no file backs (a test fixture).
+        source: Where the recipe came from, ``local`` (a ``recipe.yaml``
+            submitted with the build) or ``pinned`` (a recipe pinned from a
+            repository); lineage and the ``catalogue_local_recipes`` setting
+            read it.
     """
 
     name: str
     description: str
     pins: Tuple[RecipePin, ...]
+    sha256: str = ""
+    source: str = "local"
 
     def step_pin(self, step: str) -> Optional[Tuple[RecipePin, int]]:
         """The pin that holds ``step`` and the major it pins, or None."""
@@ -171,7 +180,9 @@ def _parse_pin(
     return RecipePin(entry=entry, steps=tuple(steps))
 
 
-def parse_recipe(raw: Any, development_server: Optional[bool] = None) -> Recipe:
+def parse_recipe(
+    raw: Any, development_server: Optional[bool] = None, sha256: str = ""
+) -> Recipe:
     """Validate a loaded ``recipe.yaml``.
 
     Args:
@@ -179,6 +190,8 @@ def parse_recipe(raw: Any, development_server: Optional[bool] = None) -> Recipe:
         development_server: Whether the server reading it is a development
             server; a ``file://`` pin is refused when False.  None (the CLI)
             does not check.
+        sha256: The hex digest of the file's bytes, kept on the recipe for
+            lineage; empty when no file backs the document.
 
     Returns:
         The recipe.
@@ -224,13 +237,18 @@ def parse_recipe(raw: Any, development_server: Optional[bool] = None) -> Recipe:
                 )
             seen[step] = pin.entry.name
         pins.append(pin)
-    return Recipe(name=name, description=description, pins=tuple(pins))
+    return Recipe(
+        name=name, description=description, pins=tuple(pins), sha256=sha256
+    )
 
 
 def read_recipe(
     build_dir: Path, development_server: Optional[bool] = None
 ) -> Optional[Recipe]:
     """The recipe in ``build_dir``, or None when it has no ``recipe.yaml``.
+
+    The digest of the file's bytes is kept on the recipe, so lineage can tell
+    two local recipes of the same name apart.
 
     Raises:
         CatalogueError: If the file cannot be read or is malformed.
@@ -239,10 +257,13 @@ def read_recipe(
     if not path.is_file():
         return None
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = path.read_bytes()
+        raw = yaml.safe_load(data.decode("utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise CatalogueError("recipe", f"cannot read {RECIPE_FILE}: {exc}") from exc
-    return parse_recipe(raw, development_server)
+    return parse_recipe(
+        raw, development_server, hashlib.sha256(data).hexdigest()
+    )
 
 
 def install_recipe(build_dir: Path) -> Optional[Recipe]:
@@ -273,6 +294,11 @@ def install_recipe(build_dir: Path) -> Optional[Recipe]:
         if current is not None and current.recipe is not None:
             SpaceURI.set_catalogues(current.without_recipe())
         return None
+    refusal = local_recipe_refusal(recipe)
+    if refusal is not None:
+        # Refused here too, so a recipe with no pins (never installed in the
+        # pool, so never seen by build validation) is refused as well.
+        raise CatalogueError(recipe.name, refusal)
     if not recipe.pins:
         if current is not None:
             SpaceURI.set_catalogues(current.without_recipe())
@@ -292,3 +318,30 @@ def install_recipe(build_dir: Path) -> Optional[Recipe]:
         )
     SpaceURI.set_catalogues(current.with_recipe(recipe))
     return recipe
+
+
+def local_recipe_refusal(recipe: Recipe) -> Optional[str]:
+    """The refusal for a local recipe under ``refuse``, or None.
+
+    ``catalogue_local_recipes: refuse`` turns local recipes off: a
+    ``recipe.yaml`` submitted with the build is unpinned content, so a build
+    that carries one is refused when it is validated.  A recipe pinned from a
+    repository and a build without a recipe are not affected.
+
+    Args:
+        recipe: The build's recipe.
+
+    Returns:
+        The error message, or ``None`` when the recipe is allowed.
+    """
+    from gbserver.catalogue.settings import catalogue_settings
+
+    if catalogue_settings().catalogue_local_recipes != "refuse":
+        return None
+    if recipe.source != "local":
+        return None
+    return (
+        f"recipe {recipe.name}: local recipes are turned off on this server "
+        "(catalogue_local_recipes: refuse); use a recipe pinned from a "
+        "repository"
+    )

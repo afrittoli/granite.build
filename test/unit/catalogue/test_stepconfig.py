@@ -10,6 +10,7 @@ import yaml
 
 from gbcommon.catalogue.definition import parse_definition, validate_config
 from gbserver.build.targetstep import TargetStep
+from gbserver.catalogue import override_catalogue_settings
 from gbserver.catalogue.stepconfig import (
     config_env,
     config_env_collisions,
@@ -20,6 +21,7 @@ from gbserver.catalogue.stepconfig import (
     load_definition_for_step,
 )
 from gbserver.environment.environment import Environment
+from gbserver.types.deployment import GBServerDeploymentSettings
 
 TARGET = "accuracy"
 STEP_URI = "space://steps/eval/toy-accuracy@1"
@@ -248,6 +250,143 @@ class TestTargetStepCatalogueConfig:
         assert step.catalogue_lineage is None
 
 
+class TestConfigCoercion:
+    """catalogue_config_coercion: literal strings converted before validation."""
+
+    @staticmethod
+    def _definition() -> object:
+        """A definition with integer, number, boolean and nested properties."""
+        return _definition(
+            properties={
+                "limit": {
+                    "type": "integer",
+                    "default": 10,
+                    "description": "Number of examples.",
+                },
+                "threshold": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 0.5,
+                    "description": "Score threshold.",
+                },
+                "verbose": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Log each example.",
+                },
+                "opts": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "description": "Nested options.",
+                    "default": {"depth": 1},
+                    "properties": {
+                        "depth": {
+                            "type": "integer",
+                            "default": 1,
+                            "description": "Tree depth.",
+                        }
+                    },
+                },
+            }
+        )
+
+    def test_literal_strings_are_converted_and_lineage_records_them(self):
+        """A quoted placeholder's literal string becomes the typed value.
+
+        The default setting is ``literal``: ``"20"`` becomes 20, ``"-3"``
+        becomes -3, ``"0.7"`` becomes 0.7, an integer literal in a number
+        field becomes an integer, and ``"true"``/``"false"`` become booleans.
+        The converted values are what the step is launched with and what the
+        lineage hash is taken over.
+        """
+        step = _targetstep(
+            self._definition(),
+            {
+                "limit": "20",
+                "threshold": "0.7",
+                "verbose": "true",
+            },
+            lineage={"step": "eval/toy-accuracy", "major": 1},
+        )
+        errors = step._validate_catalogue_config()
+        assert errors.is_valid()
+        assert step.catalogue_config == {
+            "limit": 20,
+            "threshold": 0.7,
+            "verbose": True,
+            "opts": {"depth": 1},
+        }
+        assert step.catalogue_config_env == {
+            "GB_CONFIG_LIMIT": "20",
+            "GB_CONFIG_THRESHOLD": "0.7",
+            "GB_CONFIG_VERBOSE": "true",
+            "GB_CONFIG_OPTS": '{"depth":1}',
+        }
+        assert step.catalogue_lineage["config_sha256"] == config_sha256(
+            {"limit": 20, "threshold": 0.7, "verbose": True, "opts": {"depth": 1}}
+        )
+
+    def test_false_and_negative_and_integer_number_literals(self):
+        step = _targetstep(
+            self._definition(),
+            {"limit": "-3", "threshold": "1", "verbose": "false"},
+        )
+        errors = step._validate_catalogue_config()
+        assert errors.is_valid()
+        assert step.catalogue_config == {
+            "limit": -3,
+            "threshold": 1,
+            "verbose": False,
+            "opts": {"depth": 1},
+        }
+
+    def test_nested_literal_strings_are_converted(self):
+        step = _targetstep(
+            self._definition(), {"opts": {"depth": "3"}}, lineage=None
+        )
+        errors = step._validate_catalogue_config()
+        assert errors.is_valid()
+        assert step.catalogue_config["opts"] == {"depth": 3}
+
+    @pytest.mark.parametrize("value", ["20 items", "1e3", ""])
+    def test_other_strings_still_fail(self, value):
+        """A string that is not exactly a literal of the type still fails."""
+        step = _targetstep(self._definition(), {"limit": value})
+        errors = step._validate_catalogue_config()
+        assert not errors.is_valid()
+        assert "is not of type 'integer'" in str(errors)
+        assert step.catalogue_config_env == {}
+
+    def test_off_refuses_a_quoted_literal_with_the_hint(self):
+        """Under off, no conversion happens and the error carries the hint."""
+        step = _targetstep(
+            self._definition(),
+            {"limit": "20"},
+            lineage={"step": "eval/toy-accuracy", "major": 1},
+        )
+        settings = GBServerDeploymentSettings(catalogue_config_coercion="off")
+        with override_catalogue_settings(settings):
+            errors = step._validate_catalogue_config()
+        assert not errors.is_valid()
+        assert "is not of type 'integer'" in str(errors)
+        assert (
+            'the value is the string "20"; remove the quotes around the '
+            "parameter in build.yaml" in str(errors)
+        )
+        assert step.catalogue_config_env == {}
+
+    def test_off_keeps_a_valid_typed_config(self):
+        """Under off, a config that was never quoted still validates."""
+        step = _targetstep(self._definition(), {"limit": 20, "verbose": True})
+        settings = GBServerDeploymentSettings(catalogue_config_coercion="off")
+        with override_catalogue_settings(settings):
+            errors = step._validate_catalogue_config()
+        assert errors.is_valid()
+        assert step.catalogue_config["limit"] == 20
+        assert step.catalogue_config["verbose"] is True
+
+
 class TestLoadDefinitionForStep:
     def test_direct_definition(self, tmp_path: Path):
         step_dir = tmp_path / "eval" / "toy"
@@ -434,3 +573,13 @@ class TestCopyCatalogueSharedFiles:
         step = self._step(monkeypatch, root, ("shared",))
         with pytest.raises(ValueError, match="cycle"):
             step._copy_catalogue_shared_files(self._work(tmp_path))
+
+
+def test_coerce_literal_leaves_long_and_infinite_strings():
+    """A very long digit string and a float that overflows stay strings."""
+    from gbserver.catalogue.stepconfig import _coerce_literal
+
+    assert _coerce_literal("integer", "9" * 5000) == "9" * 5000
+    huge = "1" * 400 + ".0"
+    assert _coerce_literal("number", huge) == huge
+    assert _coerce_literal("integer", "20") == 20

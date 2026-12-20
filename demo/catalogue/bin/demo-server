@@ -32,6 +32,7 @@ case "$SERVER_PROFILE" in
     DEVELOPMENT_SERVER=true
     CATALOGUE_REQUIRE_APPROVAL=false
     CATALOGUE_SPACE_STEPS=allow
+    CATALOGUE_LOCAL_RECIPES=allow
     ;;
   production)
     SERVER_PORT=${DEMO_SERVER_PORT_PRODUCTION:-8092}
@@ -42,6 +43,9 @@ case "$SERVER_PROFILE" in
     # a build must name a pinned catalogue (qualified reference) or be a
     # builtin.
     CATALOGUE_SPACE_STEPS=refuse
+    # Both profiles allow local recipes: a recipe.yaml submitted with the
+    # build archive (the demo recipe repo is seeded but not read yet).
+    CATALOGUE_LOCAL_RECIPES=allow
     ;;
   *)
     die "unknown DEMO_SERVER_PROFILE: $SERVER_PROFILE (development or production)"
@@ -149,6 +153,7 @@ catalogue_store_dir: $SERVER_DIR/store
 catalogue_allowed_hosts: $allowed_hosts
 catalogue_policy: fail
 catalogue_space_steps: $CATALOGUE_SPACE_STEPS
+catalogue_local_recipes: $CATALOGUE_LOCAL_RECIPES
 development_server: $DEVELOPMENT_SERVER
 catalogue_require_approval: $CATALOGUE_REQUIRE_APPROVAL
 catalogue_trusted_signers:
