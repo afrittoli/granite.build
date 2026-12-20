@@ -27,6 +27,7 @@ from gbserver.catalogue import (
     install_recipe,
     install_recorded_commits,
     install_step_overrides,
+    local_recipe_refusal,
 )
 from gbserver.types.buildconfig import (
     BUILD_FILENAME,
@@ -539,11 +540,16 @@ class Build(BuildEntity):
         """Open every release the build's recipe pins; warn of unused pins.
 
         Runs after the step URIs resolved, so a pinned step no target used
-        is known.
+        is known.  A local recipe is refused here first under
+        ``catalogue_local_recipes: refuse``.
         """
         errors = GBValidationErrors()
         pool = SpaceURI.current_catalogues()
         if pool is None or pool.recipe is None:
+            return errors
+        refusal = local_recipe_refusal(pool.recipe)
+        if refusal is not None:
+            errors.add(err=refusal)
             return errors
         try:
             for warning in pool.validate_recipe():

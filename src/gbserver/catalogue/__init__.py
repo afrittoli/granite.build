@@ -39,6 +39,7 @@ from gbserver.catalogue.recipe import (
     Recipe,
     RecipePin,
     install_recipe,
+    local_recipe_refusal,
     parse_recipe,
     read_recipe,
 )
@@ -60,6 +61,7 @@ __all__ = [
     "Recipe",
     "RecipePin",
     "install_recipe",
+    "local_recipe_refusal",
     "parse_recipe",
     "read_recipe",
     "install_build_mappings",

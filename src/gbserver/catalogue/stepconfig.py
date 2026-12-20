@@ -27,6 +27,12 @@ CONFIG_ENV_PREFIX = "GB_CONFIG_"
 
 _ENV_NAME_INVALID_RE = re.compile(r"[^A-Z0-9]")
 
+#: An integer literal (``20``, ``-3``); anything else stays a string.
+_INTEGER_LITERAL_RE = re.compile(r"[+-]?[0-9]+\Z")
+#: A number literal (``0.7``, ``20``, ``-3.``); no exponent, so ``1e3``
+#: stays a string and fails the schema like any other non-literal.
+_NUMBER_LITERAL_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\Z")
+
 
 def extract_config_values(merged_config: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     """Return the catalogue-config values of a merged step ``config:``.
@@ -50,8 +56,6 @@ def extract_config_values(merged_config: Optional[Mapping[str, Any]]) -> Dict[st
 
 
 def config_env_name(name: str) -> str:
-    """Map a config property name to its ``GB_CONFIG_`` suffix.
-
     The name is upper-cased and every character outside ``[A-Z0-9]`` becomes
     ``_`` (``limit`` -> ``LIMIT``, ``foo-bar`` -> ``FOO_BAR``).
 

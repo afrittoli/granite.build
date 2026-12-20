@@ -43,6 +43,8 @@ _MODES = (MODE_STANDALONE, MODE_SHARED)
 ServerMode = Literal["standalone", "shared"]
 CataloguePolicy = Literal["fail", "warn", "off"]
 CatalogueSpaceSteps = Literal["allow", "refuse"]
+CatalogueLocalRecipes = Literal["allow", "refuse"]
+CatalogueConfigCoercion = Literal["literal", "off"]
 
 #: Hosts a ``git+http`` mirror location may use: plain-HTTP git carries no
 #: transport security, so it is allowed only where the network is the machine
@@ -398,6 +400,20 @@ class GBServerDeploymentSettings(BaseModel):
     an unqualified reference to a step that is not a builtin is refused, so
     every step comes from a pinned catalogue or the builtins."""
 
+    catalogue_local_recipes: CatalogueLocalRecipes = "allow"
+    """``allow``: a build may carry a local recipe (a ``recipe.yaml``
+    submitted with the build archive, unpinned); ``refuse``: a build that
+    carries one is refused when it is validated, so every recipe comes
+    pinned from a repository."""
+
+    catalogue_config_coercion: CatalogueConfigCoercion = "literal"
+    """``literal``: before a catalogue step's config is checked against its
+    definition schema, a string is converted when the field's declared type
+    is integer, number or boolean and the string is exactly a literal of
+    that type (``"20"`` -> 20, ``"0.7"`` -> 0.7, ``"true"`` -> true); a
+    migration aid, to be turned off by default and removed.  ``off``: no
+    conversion happens."""
+
     catalogue_mappings_locked: bool = False
     """Refuse a build's ``--catalogue`` mapping that differs from the space's
     ``catalogue_mappings:`` default for the same namespace."""
@@ -460,6 +476,8 @@ ENV_VARS: Dict[str, str] = {
     "catalogue_allowed_hosts": "GBSERVER_CATALOGUE_ALLOWED_HOSTS",
     "catalogue_policy": "GBSERVER_CATALOGUE_POLICY",
     "catalogue_space_steps": "GBSERVER_CATALOGUE_SPACE_STEPS",
+    "catalogue_local_recipes": "GBSERVER_CATALOGUE_LOCAL_RECIPES",
+    "catalogue_config_coercion": "GBSERVER_CATALOGUE_CONFIG_COERCION",
     "catalogue_require_approval": "GBSERVER_CATALOGUE_REQUIRE_APPROVAL",
     "catalogue_mappings_locked": "GBSERVER_CATALOGUE_MAPPINGS_LOCKED",
     "development_server": "GBSERVER_DEVELOPMENT_SERVER",
