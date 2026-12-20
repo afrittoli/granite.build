@@ -231,11 +231,15 @@ def _validate(tmp_path: Path, build_dir: Path, space_dir: Path, **settings):
     values = dict(catalogue_space_steps="refuse")
     values.update(settings)
     with override_catalogue_settings(GBServerDeploymentSettings(**values)):
-        build = Build(
-            build_dir=build_dir,
-            space=Space(space_dir.resolve().as_uri()),
-            workspace_dir=tmp_path / "ws",
-        )
+        try:
+            build = Build(
+                build_dir=build_dir,
+                space=Space(space_dir.resolve().as_uri()),
+                workspace_dir=tmp_path / "ws",
+            )
+        except ValueError as exc:
+            # A refusal can surface while the build is created.
+            return [str(exc.__cause__ or exc)]
         errors = build.validate()
     return [str(error.error) for error in errors.errors]
 
@@ -245,12 +249,12 @@ def test_validation_refuses_an_unqualified_space_step(tmp_path, monkeypatch):
     monkeypatch.setenv("GBSERVER_MODE", "standalone")
     base = _base(tmp_path)
     space_dir = _space_dir(tmp_path, base)
-    build_dir = _build_dir(tmp_path, f"space://steps/{_TOY_ACCURACY}@1")
+    build_dir = _build_dir(tmp_path, f"space://steps/{_TOY_ACCURACY}")
 
     errors = _validate(tmp_path, build_dir, space_dir)
 
     assert any(
-        f"step {_TOY_ACCURACY}@1: space steps are turned off on this server "
+        f"step {_TOY_ACCURACY}: space steps are turned off on this server "
         "(catalogue_space_steps: refuse)" in error
         for error in errors
     )
@@ -302,7 +306,7 @@ def test_validation_keeps_an_unqualified_space_step_under_allow(tmp_path, monkey
     monkeypatch.setenv("GBSERVER_MODE", "standalone")
     base = _base(tmp_path)
     space_dir = _space_dir(tmp_path, base)
-    build_dir = _build_dir(tmp_path, f"space://steps/{_TOY_ACCURACY}@1")
+    build_dir = _build_dir(tmp_path, f"space://steps/{_TOY_ACCURACY}")
 
     errors = _validate(tmp_path, build_dir, space_dir, catalogue_space_steps="allow")
 
