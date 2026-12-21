@@ -406,6 +406,75 @@ def test_a_malformed_lock_file_fails_the_build(subscribed, tmp_path):
             install_recipe(build_dir)
 
 
+# ── the order of the calls: the space and the build's recipe ─────────────────
+
+
+def _withdrawn_lock_build(subscribed, tmp_path):
+    """A build directory whose recipe locks a version since withdrawn.
+
+    The lock pins 2.3.0 — resolved fresh from the pool, before the
+    withdrawal — and the channel's admin then withdraws it (a security
+    hold; a withdrawn version never comes back), the way demo scenario 22
+    does.  Returns the build directory and the reference the lock pins.
+    """
+    _step, channel, settings, pool = subscribed
+    ref = f"{channel.name}:{STEP}@2"
+    build_dir = _recipe_dir(
+        tmp_path, channel, LockFile(steps={ref: _entry(pool, channel, "2.3.0")})
+    )
+    pool.cache.withdraw(
+        channel.name, STEP, "2.3.0", "test withdrawal: the major is held back"
+    )
+    return build_dir, ref
+
+
+def test_space_setup_then_recipe_names_the_withdrawal(subscribed, tmp_path):
+    """The real order of the validate path: the space, then the recipe.
+
+    A space is constructed first (``Space.__init__`` sets its base_uris,
+    catalogues and channels), then ``Build.__init__`` runs
+    ``install_recipe``; the step lookup that follows must resolve through
+    the lock and refuse the build naming the withdrawal.
+    """
+    _step, channel, settings, _pool = subscribed
+    build_dir, ref = _withdrawn_lock_build(subscribed, tmp_path)
+    _base(subscribed)
+
+    with override_catalogue_settings(settings):
+        install_recipe(build_dir)
+
+    with pytest.raises(
+        ValueError, match=r"the locked eval/score 2\.3\.0 is withdrawn"
+    ) as refused:
+        _resolve(f"space://steps/{ref}")
+    assert "test withdrawal: the major is held back" in str(refused.value)
+
+
+def test_recipe_then_space_setup_keeps_the_lock(subscribed, tmp_path):
+    """A space set up after the recipe must not wipe its requirements and lock.
+
+    The recipe's channel pins are the build's, not the space's: a space
+    (re)constructed on the thread after ``install_recipe`` ran used to
+    clear them (``set_baseuris`` reset ``recipe_requirements`` and
+    ``recipe_lock``), so the locked step resolved freely — its withdrawn
+    version reported as a plain "no candidate" (or worse, a newer admitted
+    version resolved silently) instead of naming the withdrawal.
+    """
+    _step, channel, settings, _pool = subscribed
+    build_dir, ref = _withdrawn_lock_build(subscribed, tmp_path)
+
+    with override_catalogue_settings(settings):
+        install_recipe(build_dir)
+    # The space is set up only now, after the recipe was installed.
+    _base(subscribed)
+
+    with pytest.raises(
+        ValueError, match=r"the locked eval/score 2\.3\.0 is withdrawn"
+    ) as refused:
+        _resolve(f"space://steps/{ref}")
+    assert "test withdrawal: the major is held back" in str(refused.value)
+
+
 # ── the endpoint ``gb recipe lock`` calls ────────────────────────────────────
 
 

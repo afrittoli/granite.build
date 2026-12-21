@@ -2761,6 +2761,51 @@ def ignore_build_files(directory, contents):
     ]
 
 
+def _recipe_lock_file(recipe: Path) -> Optional[Path]:
+    """The lock file ``recipe``'s ``name:`` names, or None.
+
+    The lock file is named by the recipe's name; a name that could not
+    name a recipe (or a recipe.yaml that does not parse) has no lock file
+    to carry — the server reports the malformed recipe itself.
+    """
+    try:
+        raw = yaml.safe_load(recipe.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    name = raw.get("name") if isinstance(raw, dict) else None
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+        return None
+    lock = recipe.parent / f"{name}.lock.yaml"
+    return lock if lock.is_file() else None
+
+
+def recipe_archive_files(experiment_folder: str) -> List[Path]:
+    """The recipe.yaml and its lock file in the build folder, for an archive.
+
+    The same files :func:`copy_recipe_files` copies: the folder's
+    ``recipe.yaml`` and the ``<recipe-name>.lock.yaml`` its ``name:`` names.
+    The validation archive carries them the way the submission archive does
+    (``create_build_folder_archive`` zips the whole folder), so the server
+    validates the build the way ``gb build start`` would: through the
+    recipe's channel requirements and its lock.
+
+    Args:
+        experiment_folder: The build folder ``copy_recipe_files`` copied into.
+
+    Returns:
+        ``[recipe.yaml]`` plus the lock file when the folder holds one;
+        empty when the folder holds no recipe.
+    """
+    recipe = Path(experiment_folder, RECIPE_FILE)
+    if not recipe.is_file():
+        return []
+    files = [recipe]
+    lock = _recipe_lock_file(recipe)
+    if lock is not None:
+        files.append(lock)
+    return files
+
+
 def copy_recipe_files(build_file_path: str, experiment_folder: str) -> None:
     """Copy the build's recipe.yaml and its lock file into the archive folder.
 
@@ -2777,18 +2822,8 @@ def copy_recipe_files(build_file_path: str, experiment_folder: str) -> None:
     if not recipe.is_file():
         return
     shutil.copy(recipe, Path(experiment_folder) / RECIPE_FILE)
-    # The lock file is named by the recipe's name; a name that could not
-    # name a recipe (or a recipe.yaml that does not parse) has no lock file
-    # to carry — the server reports the malformed recipe itself.
-    try:
-        raw = yaml.safe_load(recipe.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        return
-    name = raw.get("name") if isinstance(raw, dict) else None
-    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
-        return
-    lock = directory / f"{name}.lock.yaml"
-    if lock.is_file():
+    lock = _recipe_lock_file(recipe)
+    if lock is not None:
         shutil.copy(lock, Path(experiment_folder) / lock.name)
 
 
@@ -3108,9 +3143,15 @@ def validate_helper(
     zip_buffer = io.BytesIO()
     overrides_path = Path(experiment_folder, STEP_OVERRIDES_FILE)
     mappings_path = Path(experiment_folder, CATALOGUE_MAPPINGS_FILE)
+    # The recipe and its lock file travel in the validation archive too:
+    # the submission archive zips the whole build folder, and without them
+    # here the server would validate with no recipe at all — a locked step
+    # resolving freely and a withdrawn version reported as a plain "no
+    # candidate" instead of naming the withdrawal.
+    recipe_paths = recipe_archive_files(experiment_folder)
     extra_files = [
         path
-        for path in (overrides_path, mappings_path)
+        for path in (overrides_path, mappings_path, *recipe_paths)
         if path.is_file()
     ]
     build_archive = create_build_archive(

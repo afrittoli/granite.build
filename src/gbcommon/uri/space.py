@@ -1935,12 +1935,17 @@ class SpaceURI(URI):
         cls._thread_local.space_secrets = space_secrets
         cls._thread_local.base_uris = base_uris
         # A new space starts with no catalogues; set_catalogues adds them,
-        # with no channel subscriptions; set_channels adds those, and with
-        # no build recipe for channel lookups; set_recipe_channels adds one.
+        # with no channel subscriptions; set_channels adds those.  The build
+        # recipe for channel lookups is the build's, not the space's, so it
+        # is not cleared here: a space set up on the thread after
+        # ``install_recipe`` ran (the recipe then space order) must leave
+        # the build's requirements and lock in force, or a locked step
+        # would resolve freely and a withdrawn version would be reported as
+        # a plain "no candidate" instead of naming the withdrawal.  Only
+        # ``install_recipe``, which every build runs, sets or clears them
+        # (a build without a recipe clears what a previous build left).
         cls._thread_local.catalogues = None
         cls._thread_local.channels = None
-        cls._thread_local.recipe_requirements = {}
-        cls._thread_local.recipe_lock = {}
         cls._thread_local.catalogue_lineage = {}
         cls._thread_local.catalogue_step_dirs = {}
         cls._thread_local.catalogue_step_templates = {}
