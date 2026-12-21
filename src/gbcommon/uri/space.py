@@ -570,6 +570,27 @@ class SpaceURI(URI):
         return getattr(cls._thread_local, "channels", None)
 
     @classmethod
+    def set_step_sources(cls, policy) -> None:
+        """Set the space's ``step_sources`` policy override, or None.
+
+        The server's catalogue code (``gbserver.catalogue.step_sources``)
+        stores a space's narrowing of the deployment's step-sources policy
+        here, so step validation on the same thread reads it.  ``None``
+        (also what :meth:`set_baseuris` resets it to) means the space
+        inherits the system policy.
+
+        Args:
+            policy: The policy the space narrowed to (e.g.
+                ``"channels-only"``), or None.
+        """
+        cls._thread_local.step_sources = policy
+
+    @classmethod
+    def current_step_sources(cls):
+        """The space's ``step_sources`` override on this thread, or None."""
+        return getattr(cls._thread_local, "step_sources", None)
+
+    @classmethod
     def set_recipe_channels(
         cls,
         requirements: Optional[Dict[str, str]],
@@ -1730,6 +1751,7 @@ class SpaceURI(URI):
         # build is done, so the state cannot outlive its build on a reused
         # server thread.
         cls._thread_local.channels = None
+        cls._thread_local.step_sources = None
         cls._thread_local.catalogue_lineage = {}
         cls._thread_local.catalogue_step_dirs = {}
         cls._thread_local.catalogue_step_templates = {}

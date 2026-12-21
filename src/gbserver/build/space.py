@@ -28,6 +28,11 @@ from gbserver.catalogue.channels_config import (
     parse_space_channels,
     project_channel,
 )
+from gbserver.catalogue.step_sources import (
+    CHANNELS_ONLY,
+    set_space_step_sources,
+    space_step_sources,
+)
 from gbserver.spaces.db_space import (
     is_db_uri,
     new_unpack_dir,
@@ -301,6 +306,7 @@ class Space:
             self.secrets = self._fetch_secrets(username=username)
 
             SpaceURI.set_baseuris(base_uris=base_uris, space_secrets=self.secrets)
+            self._set_step_sources()
             self._set_channels()
             Assetstore.load_assetstores_from_dir(tmppath, secrets=self.secrets)
         finally:
@@ -318,6 +324,28 @@ class Space:
             if not is_debug_mode():
                 shutil.rmtree(tmppath, ignore_errors=True)
             self.db_row = None
+
+    def _set_step_sources(self: Self) -> None:
+        """Apply the space's ``step_sources:`` narrowing, or inherit the system's.
+
+        A space may narrow the deployment's step-sources policy to
+        ``channels-only``; a space setting ``any`` under a ``channels-only``
+        system is refused here, at space load, with an error naming the
+        policy — or the space would widen what the deployment turned off.
+        A space without the setting inherits the system policy (stored as
+        no override).
+        """
+        listed = self.space_config.step_sources
+        try:
+            policy = space_step_sources(listed)
+        except ValueError as exc:
+            raise CatalogueError(
+                "step_sources",
+                f"space {self.space_config.name}: {exc}",
+            ) from exc
+        # Store only a narrowing: every other setting (or none) inherits
+        # the system policy.
+        set_space_step_sources(policy if listed == CHANNELS_ONLY else None)
 
     def _set_channels(self: Self) -> None:
         """Subscribe the space to its ``channels:`` for step resolution.

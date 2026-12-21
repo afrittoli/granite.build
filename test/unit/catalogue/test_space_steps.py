@@ -328,7 +328,8 @@ def _recorded_metadata(targetstep) -> dict:
         get_runmetadata=lambda: SimpleNamespace(targetsteprun_id="tsr"),
         dispatch_event=events.append,
     )
-    TargetStepRun._record_catalogue_lineage(run, targetstep)
+    with override_catalogue_settings(GBServerDeploymentSettings()):
+        TargetStepRun._record_catalogue_lineage(run, targetstep)
     return {
         event.payload.metadata_key: json.loads(event.payload.metadata_value)
         for event in events
@@ -340,7 +341,13 @@ def test_a_space_step_records_resolution_space():
     metadata = _recorded_metadata(
         SimpleNamespace(catalogue_lineage=None, step_resolution="space")
     )
-    assert metadata == {"resolution": {"resolution": "space", "verified": False}}
+    assert metadata == {
+        "resolution": {
+            "resolution": "space",
+            "verified": False,
+            "step_sources": "any",
+        }
+    }
 
 
 def test_a_file_step_records_resolution_file():
@@ -348,7 +355,13 @@ def test_a_file_step_records_resolution_file():
     metadata = _recorded_metadata(
         SimpleNamespace(catalogue_lineage=None, step_resolution="file")
     )
-    assert metadata == {"resolution": {"resolution": "file", "verified": False}}
+    assert metadata == {
+        "resolution": {
+            "resolution": "file",
+            "verified": False,
+            "step_sources": "any",
+        }
+    }
 
 
 def test_a_builtin_step_records_resolution_builtin():
@@ -356,7 +369,24 @@ def test_a_builtin_step_records_resolution_builtin():
     metadata = _recorded_metadata(
         SimpleNamespace(catalogue_lineage=None, step_resolution="builtin")
     )
-    assert metadata == {"resolution": {"resolution": "builtin"}}
+    assert metadata == {"resolution": {"resolution": "builtin", "step_sources": "any"}}
+
+
+def test_a_channel_step_record_includes_the_policy():
+    """A channel step's catalogue record carries the policy in force."""
+    metadata = _recorded_metadata(
+        SimpleNamespace(
+            catalogue_lineage={"resolution": "channel", "channel": "acme"},
+            step_resolution=None,
+        )
+    )
+    assert metadata == {
+        "catalogue": {
+            "resolution": "channel",
+            "channel": "acme",
+            "step_sources": "any",
+        }
+    }
 
 
 def test_a_step_without_a_resolution_records_nothing():
