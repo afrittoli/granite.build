@@ -2,11 +2,12 @@
 
 """``gb channel`` commands.
 
-The ``check``, ``sign`` and ``verify`` commands run without a gbserver:
-they are what a channel maintainer runs.  The ``refresh``, ``approve``,
-``withdraw`` and ``status`` commands administer the server's channel cache
-over its REST API.  The gbcommon.catalogue imports are deliberately inside
-the command functions so they never add to ``gb``'s startup cost.
+The ``init``, ``check``, ``sign`` and ``verify`` commands run without a
+gbserver: they are what a channel maintainer runs.  The ``refresh``,
+``approve``, ``withdraw`` and ``status`` commands administer the server's
+channel cache over its REST API.  The gbcommon.catalogue imports are
+deliberately inside the command functions so they never add to ``gb``'s
+startup cost.
 """
 
 import re
@@ -48,6 +49,154 @@ def _call(action: str, call, token: str):
 @click.group("channel")
 def cli():
     """Offline channel index commands for channel maintainers."""
+
+
+def _readme_skeleton(name: str, fingerprint: str) -> str:
+    """The README.md a channel repository starts from."""
+    return f"""\
+# The {name} channel
+
+This directory is the `{name}` channel's repository.  It holds the channel
+index (`channel.yaml`), the channel's public signing keys (`keys/`) and this
+README.  The index is the signed list of repositories the channel
+distributes steps from and the step versions it offers; the channel name
+`{name}` is the namespace of every step in its repositories.
+
+## Files
+
+- `channel.yaml`: the channel index.  It is signed with the key whose public
+  half is published as `keys/{fingerprint}.pem`.
+- `keys/{fingerprint}.pem`: the channel's public signing key, committed and
+  published with the index.
+- `.keys/{name}.pem`: the channel's private signing key.  The `.gitignore`
+  keeps `.keys/` out of git; keep the key secret and back it up — a lost key
+  means re-establishing the channel with a new one.
+
+## Adding a repository
+
+Add an entry under `repositories` in `channel.yaml`:
+
+```yaml
+channel: {name}
+repositories:
+  - uri: https://github.com/<org>/<repo>.git
+    signer: <fingerprint of the public key signing the repo's step releases>
+    steps:
+      eval/score:
+        versions: ["1.0.0"]   # an exact list, or
+      # eval/judge:
+      #   range: ">=1"       # a version range
+```
+
+Then check the index and sign it with the channel key:
+
+```shell
+gb channel check .
+gb channel sign . --key .keys/{name}.pem
+```
+
+Commit `channel.yaml` with its `channel.yaml.sig` and push; a deployment
+that accepts this channel picks the new index up on its next
+`gb channel refresh`.
+
+## Releasing a step
+
+Steps are released from their own repositories, not from here.  The step
+author cuts the release with:
+
+```shell
+gb step release REPO_ROOT STEP_DIR --key KEY --out OUT
+```
+
+which checks the step, writes the signed release record under `OUT` and tags
+the release as `<step>/v<version>`.  Once the record and tag are pushed to a
+repository the channel lists, add the released version to that repository's
+`steps:` in `channel.yaml`, then check, sign and publish the index as above.
+"""
+
+
+def _exclude_keys_dir(root: Path) -> None:
+    """Keep ``root/.keys`` out of git: write or extend ``root/.gitignore``.
+
+    Raises:
+        OSError: If the file cannot be read or written.
+    """
+    gitignore = root / ".gitignore"
+    if gitignore.exists():
+        lines = gitignore.read_text(encoding="utf-8").splitlines()
+        if ".keys/" in lines:
+            return
+        gitignore.write_text("\n".join([*lines, "", ".keys/"]) + "\n", encoding="utf-8")
+    else:
+        gitignore.write_text(".keys/\n", encoding="utf-8")
+
+
+@cli.command()
+@click.argument("name")
+@click.option(
+    "--dir",
+    "directory",
+    type=click.Path(file_okay=False),
+    default=".",
+    help="The channel repository directory to initialise "
+    "[default: the current directory].",
+)
+def init(name, directory):
+    """Initialise the channel NAME's repository skeleton at --dir.
+
+    Writes a channel.yaml (the channel name and an empty repositories list),
+    a fresh signing key pair (the private key to .keys/NAME.pem with mode
+    0600, kept out of git by a .gitignore, the public key published as
+    keys/<fingerprint>.pem) and a README.md, and refuses to overwrite an
+    existing channel.yaml.
+    """
+    from gbcommon.catalogue.channel import ChannelError, parse_channel_index
+    from gbcommon.catalogue.signing import (
+        SignatureError,
+        generate_keypair,
+        public_key_fingerprint,
+    )
+
+    root = Path(directory)
+    index_path = root / "channel.yaml"
+    if index_path.exists():
+        _fail(f"refusing to overwrite {index_path}")
+    # Validate the name through the index parser, so what is written always
+    # parses with gbcommon.catalogue.channel.
+    try:
+        parse_channel_index({"channel": name, "repositories": []}, str(index_path))
+    except ChannelError as exc:
+        _fail(str(exc))
+
+    private_path = root / ".keys" / f"{name}.pem"
+    public_path = root / ".keys" / f"{name}.pub"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        generate_keypair(private_path, public_path)
+        public_pem = public_path.read_bytes()
+        fingerprint = public_key_fingerprint(public_pem)
+        published_path = root / "keys" / f"{fingerprint}.pem"
+        published_path.parent.mkdir(parents=True, exist_ok=True)
+        published_path.write_bytes(public_pem)
+        index_path.write_text(
+            f"# The {name} channel index: the signed list of repositories the\n"
+            f"# channel distributes steps from and the step versions it offers.\n"
+            f"# Signed by the key with fingerprint {fingerprint}; the public key\n"
+            f"# is published as keys/{fingerprint}.pem.  See README.md.\n"
+            f"channel: {name}\n"
+            "repositories: []\n",
+            encoding="utf-8",
+        )
+        _exclude_keys_dir(root)
+        readme = root / "README.md"
+        if not readme.exists():
+            readme.write_text(_readme_skeleton(name, fingerprint), encoding="utf-8")
+    except (OSError, UnicodeDecodeError, SignatureError) as exc:
+        _fail(f"cannot initialise channel {name!r} at {root}: {exc}")
+    click.echo(f"initialised channel {name} at {root}")
+    click.echo(f"channel index: {index_path}")
+    click.echo(f"private key:   {private_path}")
+    click.echo(f"public key:    {published_path}")
 
 
 @cli.command()
