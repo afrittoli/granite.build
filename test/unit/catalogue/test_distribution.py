@@ -20,7 +20,7 @@ import os
 import stat
 import tarfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 import yaml
@@ -826,6 +826,107 @@ def test_a_blob_size_the_registry_declares_cannot_bound_the_buffer(
         pull_step_oci(
             "https://registry.example", "acme/eval-toy", "1.2.0", tmp_path / "pull"
         )
+
+
+def _tar_member(
+    archive: tarfile.TarFile, name: str, kind: str, data: bytes = b""
+) -> None:
+    """Add one member of ``kind`` to a tar archive.
+
+    ``kind`` is one of ``file``, ``dir``, ``symlink``, ``hardlink``,
+    ``device`` or ``fifo``; a symlink points outside, a hardlink at
+    another member, a device at ``/dev/null``'s numbers.
+    """
+    info = tarfile.TarInfo(name)
+    info.mode = 0o644
+    if kind == "file":
+        archive.addfile(info, io.BytesIO(data))
+    elif kind == "dir":
+        info.type = tarfile.DIRTYPE
+        archive.addfile(info)
+    elif kind == "symlink":
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/passwd"
+        archive.addfile(info)
+    elif kind == "hardlink":
+        info.type = tarfile.LNKTYPE
+        info.linkname = "target/file"
+        archive.addfile(info)
+    elif kind == "device":
+        info.type = tarfile.CHRTYPE
+        info.devmajor = 1
+        info.devminor = 3
+        archive.addfile(info)
+    elif kind == "fifo":
+        info.type = tarfile.FIFOTYPE
+        archive.addfile(info)
+    else:  # pragma: no cover - the tests name the kinds above only
+        raise AssertionError(f"unknown member kind {kind!r}")
+
+
+def _tree_tar(members: list) -> bytes:
+    """A gzipped tar layer holding ``[(name, kind, data?)]`` members."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for member in members:
+            _tar_member(archive, *member)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("members", "message"),
+    [
+        ([("link", "symlink")], "symbolic links"),
+        ([("hard", "hardlink")], "hard links"),
+        ([("dev", "device")], "device files"),
+        ([("fifo", "fifo")], "device files"),
+        ([("dup", "file", b"one"), ("dup", "file", b"two")], "duplicate path"),
+        # A file where a parent directory is needed: the write phase
+        # cannot create it, and the unpack is refused (the outer handler
+        # reports the file that stands in the way).
+        (
+            [("parent", "file", b"one"), ("parent/child", "file", b"two")],
+            "cannot unpack tree layer",
+        ),
+    ],
+)
+def test_extract_tree_tar_rejects_unsafe_members(
+    tmp_path: Path, members: list, message: str
+) -> None:
+    """The tar layer unpack refuses every unsafe member kind.
+
+    The tar path is the one fed by remote OCI registries and mirrors —
+    arguably the riskiest unpack in the system — and the wheel tests do
+    not reach its own checks: the symlink/hardlink/device/special-file
+    rejection, the tar duplicate-path check, and a file standing where a
+    parent directory is needed. All members are validated before the
+    first byte is written, so a refused layer leaves nothing behind.
+    """
+    dest = tmp_path / "dest"
+    with pytest.raises(DistributionError, match=message):
+        distribution._extract_tree_tar(_tree_tar(members), dest)
+    assert not (tmp_path / "escape").exists()
+    assert not (tmp_path / "windows-escape").exists()
+
+
+def test_safe_target_refuses_a_path_through_a_symlink(tmp_path: Path) -> None:
+    """A member whose path crosses a symlink stays inside the destination.
+
+    ``_validate_member_name`` refuses ``..`` long before containment
+    matters, so the containment branch of ``_safe_target`` is reached
+    only through a symlink planted inside the destination: the resolved
+    target must still be within it, or the member is refused.
+    """
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    (dest / "link").symlink_to(outside)
+
+    with pytest.raises(DistributionError, match="extracts outside"):
+        distribution._safe_target(dest, PurePosixPath("link/file"), "link/file")
+    # Nothing was written through the symlink.
+    assert list(outside.iterdir()) == []
 
 
 def test_pull_refuses_plain_http_off_localhost(tmp_path: Path) -> None:
