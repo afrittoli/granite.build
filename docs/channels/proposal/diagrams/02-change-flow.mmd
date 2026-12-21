@@ -1,0 +1,16 @@
+---
+title: One PR, one per-step release; the contract diff sets the minimum bump
+---
+flowchart LR
+  pr["<b>Pull request</b><br/>changes a step and sets its new version"]
+  chk{"bump covers<br/>the diff?"}
+  refused["<b>Bump refused</b><br/>breaking diff needs a major<br/>additions need a minor<br/>raise the version"]
+  merge["<b>Merge</b><br/>tests ran for every step<br/>whose content hash changed"]
+  rel["<b>Step release</b><br/>gb step release signs record<br/>tag eval/unitxt/v2.3.0"]
+  gate["<b>Channel lists, gate admits</b><br/>spaces take it on update<br/>gb recipe lock moves locks"]
+  builds["<b>Builds run it</b><br/>same references, no edits<br/>lineage records the release"]
+  pr --> chk
+  chk -- yes --> merge --> rel --> gate --> builds
+  chk -- no --> refused -- revise --> pr
+  classDef main fill:#e5edff,stroke:#0f62fe,stroke-width:2px
+  class rel main

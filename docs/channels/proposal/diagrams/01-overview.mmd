@@ -1,0 +1,19 @@
+---
+title: A build runs only steps a channel offers, the system admitted and the space takes
+---
+flowchart LR
+  repo["<b>Step repository</b><br/>definition with its version<br/>implementations per environment<br/>one repo, many steps"]
+  rel["<b>gb step release</b><br/>checks the bump for the diff<br/>record: commit, content hash<br/>signed; tag eval/unitxt/v2.3.0"]
+  chan["<b>Channel repository</b><br/>signed channel.yaml<br/>repos, offered versions<br/>public keys, withdrawals"]
+  build["<b>Build</b><br/>names channel, step, major:<br/>space://steps/acme:eval/score@2"]
+  srv["<b>gbserver (system admin)</b><br/>accepts channels, pins keys<br/>refresh verifies index, records<br/>admission gate admits versions<br/>resolves from cached trees"]
+  space["<b>Space</b><br/>subscribes to channels<br/>narrows steps, caps versions<br/>recipe lock pins the release"]
+  lin["Lineage: channel, version, commit, content hash, verified, locked, policy"]
+  repo --> rel --> chan
+  rel -- "refresh: index, records" --> srv
+  chan -- subscribes --> space
+  build --> srv
+  space --> srv
+  srv --> lin
+  classDef main fill:#e5edff,stroke:#0f62fe,stroke-width:2px
+  class rel main

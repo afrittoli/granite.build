@@ -1,0 +1,23 @@
+---
+title: Six phases build channels on step releases; follow-up work comes after
+---
+flowchart LR
+  ch1["<b>CH-1 Releases</b><br/>version, bump check<br/>signed record<br/>path-prefixed tag"]
+  ch2["<b>CH-2 Accept, gate</b><br/>accepted channels<br/>refresh verifies<br/>space subscriptions"]
+  ch3["<b>CH-3 Resolution</b><br/>offered, admitted, narrowed<br/>lock file format"]
+  ch4["<b>CH-4 Recipes</b><br/>requirements<br/>gb recipe lock<br/>gb build lineage"]
+  ch5["<b>CH-5 Demo</b><br/>demo on channels;<br/>earlier demo code removed"]
+  ch6["<b>CH-6 Backends</b><br/>OCI and PyPI<br/>mirror rules<br/>every copy verified<br/><i>then prod: switch, verify</i>"]
+  fu["<b>Follow-up work</b><br/>recipe signing<br/>Sigstore, scans<br/>public marketplace"]
+  ch1 --> ch2
+  ch1 --> ch3
+  ch3 --> ch4
+  ch3 --> ch5
+  ch4 --> fu
+  ch4 --> ch6
+  ch5 --> ch6
+  note["Any phase: legacy steps (#736) move into the gb channel; the LSF template's steps stay until #741"]
+  classDef main fill:#e5edff,stroke:#0f62fe,stroke-width:2px
+  classDef ref fill:#f2f4f8,stroke:#6f6f6f
+  class ch1 main
+  class note ref

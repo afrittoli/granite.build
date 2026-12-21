@@ -1,0 +1,19 @@
+---
+title: Gate and space pick the version, the environment picks the implementation
+---
+flowchart LR
+  build["<b>Build</b><br/>step_uri, channel acme:<br/>acme:eval/unitxt@1"]
+  prod["<b>Space: prod</b><br/>gate admitted 1.8.0, 1.9.0<br/>lock pins 1.9.0, commit, hash"]
+  staging["<b>Space: staging</b><br/>gate also admitted 1.10.0<br/>no lock: newest in range"]
+  env["<b>Target environment</b><br/>Skypilot, subtype slurm"]
+  subgraph acme["Channel acme, verified"]
+    rel["<b>eval/unitxt 1.x release</b><br/>config, inputs, outputs"]
+    bash["Bash (local)"]
+    k8s["K8s"]
+    sky["<b>Skypilot: slurm, k8s, aws</b>"]
+  end
+  build --> prod --> rel
+  build --> staging --> rel
+  env -- "selects by class and subtype" --> sky
+  classDef main fill:#e5edff,stroke:#0f62fe,stroke-width:2px
+  class sky main
