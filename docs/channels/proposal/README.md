@@ -1,4 +1,4 @@
-<!-- Exported from the Claude Doc on 2026-12-21 (rev 287). Suggestions not yet accepted are not included. Diagrams: SVG rendered from the doc widgets; mermaid versions written from them. -->
+<!-- Exported from the Claude Doc on 2026-12-21 (rev 287). Suggestions not yet accepted are not included. Diagrams: mermaid versions written from the doc diagrams; SVGs rendered from the doc are in diagrams/. -->
 
 # Proposal: versioned steps distributed through channels
 
@@ -22,10 +22,6 @@ Detail: [Background](#background) and [Problems](#problems) in Part 2.
 
 ## The proposal
 
-![A build runs only steps a channel offers, the system admitted and the space takes](diagrams/01-overview.svg)
-
-<details><summary>Mermaid source</summary>
-
 ```mermaid
 ---
 title: A build runs only steps a channel offers, the system admitted and the space takes
@@ -48,17 +44,7 @@ flowchart LR
   class rel main
 ```
 
-</details>
-
-Step repository · definition with its version · implementations per environment · one repo, many steps\
-gb step release · checks the bump for the diff · record: commit, content hash · signed; tag eval/unitxt/v2.3.0\
-Channel repository · signed channel.yaml · repos, offered versions · public keys, withdrawals\
-Build · names channel, step, major: · space://steps/acme:eval/score@2\
-gbserver (system admin) · accepts channels, pins keys · refresh verifies index, records · admission gate admits versions · resolves from cached trees\
-Space · subscribes to channels · narrows steps, caps versions · recipe lock pins the release\
-subscribes\
-refresh: index, records\
-Lineage: channel, version, commit, content hash, verified, locked, policy
+<!-- SVG version: ![A build runs only steps a channel offers, the system admitted and the space takes](diagrams/01-overview.svg) -->
 
 An author’s repo holds many steps, each with a definition and its implementations. The author releases a step with `gb step release`, which checks the version bump the contract change requires and writes a signed record of one commit and the step’s content hash; the release is identified in the repo by an annotated tag such as `eval/unitxt/v2.3.0`. A channel maintainer lists the repo and the versions the channel offers in a `channel.yaml`, signs it and publishes it in a channel repository that carries the channel’s public keys. A system admin accepts the channel with the key fingerprints to trust and the admission gate, and runs `gb channel refresh`, which verifies the index and every new version’s record and runs the gate. A space admin subscribes the space and may narrow what it takes from the channel. At build time the server resolves a reference from the cached, verified step trees, and a lock file next to a recipe pins the exact release. Signatures and conflicts are checked when a channel is accepted, refreshed or subscribed to, never at build time.
 
@@ -69,10 +55,6 @@ An author’s repo holds many steps, each with a definition and its implementati
 - **Recipe and lock file**: a recipe states a version range per step; the lock file pins the release. [Recipes](#recipes)
 
 ## How a change ships
-
-![One PR, one per-step release; the contract diff sets the minimum bump](diagrams/02-change-flow.svg)
-
-<details><summary>Mermaid source</summary>
 
 ```mermaid
 ---
@@ -93,18 +75,7 @@ flowchart LR
   class rel main
 ```
 
-</details>
-
-Pull request · changes a step and sets · its new version\
-bump covers · the diff?\
-yes\
-no\
-revise\
-Merge · tests ran for every step · whose content hash changed\
-Bump refused · breaking diff needs a major · additions need a minor · raise the version\
-Step release · gb step release signs record · tag eval/unitxt/v2.3.0\
-Channel lists, gate admits · spaces take it on update · gb recipe lock moves locks\
-Builds run it · same references, no edits · lineage records the release
+<!-- SVG version: ![One PR, one per-step release; the contract diff sets the minimum bump](diagrams/02-change-flow.svg) -->
 
 A contributor opens one PR with the change and the step’s new version in its definition. The release tooling diffs the contract with the previous release of the same step and enforces the minimum bump: a breaking change needs a major, a compatible addition a minor, anything else a patch. A release covers one step; the other steps in the repo keep their versions and their test results. The channel lists the new version, exactly or through a range it already carries. The gate admits it under its rules, and spaces take it when their subscriptions update. A security fix is a patch release of the one step with nothing else in it. A bad version is withdrawn, which blocks the new builds and restarts that would use it.
 
@@ -139,10 +110,6 @@ None of this slows down development. On a development server a build may name a 
 
 ## Plan at a glance
 
-![Six phases build channels on step releases; follow-up work comes after](diagrams/03-plan.svg)
-
-<details><summary>Mermaid source</summary>
-
 ```mermaid
 ---
 title: Six phases build channels on step releases; follow-up work comes after
@@ -169,17 +136,7 @@ flowchart LR
   class note ref
 ```
 
-</details>
-
-CH-1 Releases · version, bump check · signed record · path-prefixed tag\
-CH-2 Accept, gate · accepted channels · refresh verifies · space subscriptions\
-CH-3 Resolution · offered, admitted, · narrowed · lock file format\
-CH-4 Recipes · requirements · gb recipe lock · gb build lineage\
-CH-5 Demo · demo on channels; · earlier demo code · removed\
-Follow-up work · recipe signing · Sigstore, scans · public marketplace\
-CH-6 Backends · OCI and PyPI · mirror rules · every copy verified\
-then prod: switch, verify\
-Any phase: legacy steps (#736) move into the gb channel; the LSF template's steps stay until #741
+<!-- SVG version: ![Six phases build channels on step releases; follow-up work comes after](diagrams/03-plan.svg) -->
 
 1. CH-1 · Step release and bump checks · version in the definition · contract diff · signed records · path-prefixed tags
 2. CH-2 · Accept, cache and gate · accepted channels · index and record verification · admission states · space subscriptions
@@ -267,10 +224,6 @@ Non-goals:
 
 Four objects, each in its own file, replace the directory search: a definition with its version, its implementations, the channel that distributes them, and the space that subscribes to channels.
 
-![Gate and space pick the version, the environment picks the implementation](diagrams/04-resolution.svg)
-
-<details><summary>Mermaid source</summary>
-
 ```mermaid
 ---
 title: Gate and space pick the version, the environment picks the implementation
@@ -293,19 +246,7 @@ flowchart LR
   class sky main
 ```
 
-</details>
-
-Build · step\_uri, channel acme: · acme:eval/unitxt@1\
-Space: prod · gate admitted 1.8.0, 1.9.0 · lock pins 1.9.0, commit, hash\
-Space: staging · gate also admitted 1.10.0 · no lock: newest in range\
-Channel acme, verified\
-eval/unitxt 1.x release · config, inputs, outputs\
-implementations\
-Bash (local)\
-K8s\
-Skypilot: slurm, k8s, aws\
-Target environment · Skypilot, subtype slurm\
-selects by class and subtype
+<!-- SVG version: ![Gate and space pick the version, the environment picks the implementation](diagrams/04-resolution.svg) -->
 
 The build carries only the reference. The channel offers versions, the system admits some of them, the space narrows, and the target environment picks the implementation.
 
@@ -656,10 +597,6 @@ The largest shifts: config checking moves from run time to authoring and validat
 
 ### Connectivity
 
-![Channel content moves at release and refresh time; builds read the stored copy](diagrams/05-connectivity.svg)
-
-<details><summary>Mermaid source</summary>
-
 ```mermaid
 ---
 title: Channel content moves at release and refresh time; builds read the stored copy
@@ -686,26 +623,7 @@ flowchart TB
   class srv main
 ```
 
-</details>
-
-Signing key · ECDSA key per repository · Sigstore is follow-up work\
-Step repository CI · build tests on its clusters · gb step release, record\
-Channel repository · signed channel.yaml, keys · also on OCI and PyPI\
-Container registries · step images · referenced by digest\
-Git hosts · step and channel repos · release records\
-Clusters · run step scripts · no git access needed\
-gbserver, build runner · refresh: fetch, verify · gate, store verified trees · validate, launch builds\
-CLI (users) · gb channel, gb recipe · lock, gb build\
-sign\
-list\
-push record\
-push images\
-fetch at refresh\
-read signed index\
-API\
-step files\
-pull images\
-new connection · exists today; the git fetch moves from every space load to refresh time
+<!-- SVG version: ![Channel content moves at release and refresh time; builds read the stored copy](diagrams/05-connectivity.svg) -->
 
 | From | To | Today | With channels | When |
 | --- | --- | --- | --- | --- |
