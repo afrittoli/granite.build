@@ -42,8 +42,8 @@ _BUILD_ID = "11111111-2222-3333-4444-555555555555"
 _CONFIG_SHA = "bead" * 16
 
 # A step resolved from a channel (``ChannelHit.lineage``): the channel,
-# version, commit, content hash, that it verified, and whether a lock entry
-# pinned the release.
+# version, commit, content hash, that it verified, whether a lock entry
+# pinned the release, and which location served the verified copy.
 _CHANNEL_RECORD = {
     "resolution": "channel",
     "channel": "acme",
@@ -56,6 +56,7 @@ _CHANNEL_RECORD = {
     "dir": "eval/score",
     "verified": True,
     "locked": True,
+    "location": "git https://git.example.com/acme/eval-steps.git",
 }
 
 # The same release, resolved without a lock entry pinning it.
@@ -177,18 +178,25 @@ def test_format_step_lineage_resolution_records():
 
 def test_format_step_lineage_channel_record():
     # A channel step prints its label and the channel, version, commit,
-    # short content hash (the ``sha256:`` prefix dropped), that it verified
-    # and whether a lock entry pinned it.
+    # short content hash (the ``sha256:`` prefix dropped), that it verified,
+    # whether a lock entry pinned it, and which location served the copy.
     assert format_step_lineage(_CHANNEL_RECORD) == (
         "eval/score@2: resolution=channel channel=acme version=2.4.1 "
-        f"commit={'a' * 40} content_hash=bbbbbbbb verified=True locked=True"
+        f"commit={'a' * 40} content_hash=bbbbbbbb verified=True locked=True "
+        "location=git https://git.example.com/acme/eval-steps.git"
     )
     # Without a lock entry, the fresh resolution says so, and the effective
     # config's sha256 rides the record.
     assert format_step_lineage(_UNLOCKED_RECORD) == (
         "eval/score@2: resolution=channel channel=acme version=2.4.1 "
         f"commit={'a' * 40} content_hash=bbbbbbbb verified=True locked=False "
+        f"location=git https://git.example.com/acme/eval-steps.git "
         f"config_sha256={_CONFIG_SHA}"
+    )
+    # A record without a location (an older server) prints without it.
+    assert format_step_lineage({k: v for k, v in _CHANNEL_RECORD.items() if k != "location"}) == (
+        "eval/score@2: resolution=channel channel=acme version=2.4.1 "
+        f"commit={'a' * 40} content_hash=bbbbbbbb verified=True locked=True"
     )
 
 
@@ -519,6 +527,7 @@ def test_format_step_lineage_marks_withdrawn_versions():
     assert format_step_lineage(_CHANNEL_RECORD, _WITHDRAWN) == (
         "eval/score@2: resolution=channel channel=acme version=2.4.1 "
         f"commit={'a' * 40} content_hash=bbbbbbbb verified=True locked=True "
+        "location=git https://git.example.com/acme/eval-steps.git "
         "withdrawn=True (broken upstream)"
     )
     assert format_step_lineage(_CHANNEL_RECORD) == format_step_lineage(

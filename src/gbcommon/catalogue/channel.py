@@ -17,6 +17,11 @@ The index is a ``channel.yaml`` at the channel repo's root::
       - uri: https://github.com/acme/eval-steps.git
         signer: <public key fingerprint that signs this repo's step releases>
         records: <URI of the step release records location>   # optional
+        distributions:                        # optional, in order
+          - type: oci
+            base: https://registry.acme.io/acme
+          - type: pypi
+            base: https://index.acme.io/simple
         steps:
           eval/score:
             versions: ["2.3.0", "2.4.1"]     # exact list, or
@@ -24,7 +29,10 @@ The index is a ``channel.yaml`` at the channel repo's root::
             range: ">=1.2,<2"                # a range; one of the two
             withdrawn: ["1.3.0"]             # optional
 
-Signing covers the canonical JSON form of the parsed index, so a reformatted
+A repository's ``distributions`` name the OCI registry and Python package
+index copies of its step releases, tried in order when git cannot be reached
+(see :mod:`gbcommon.catalogue.distribution` for the naming rule).  Signing
+covers the canonical JSON form of the parsed index, so a reformatted
 ``channel.yaml`` that parses the same still verifies.
 """
 
@@ -35,6 +43,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -66,8 +75,10 @@ _RANGE_CLAUSE_RE = re.compile(
 _RECORDS_SCHEMES = frozenset({"https", "http", "ssh", "file"})
 
 _INDEX_KEYS = frozenset({"schema", "channel", "repositories"})
-_REPO_KEYS = frozenset({"uri", "signer", "records", "steps"})
+_REPO_KEYS = frozenset({"uri", "signer", "records", "distributions", "steps"})
 _STEP_KEYS = frozenset({"versions", "range", "withdrawn"})
+_DISTRIBUTION_KEYS = frozenset({"type", "base"})
+_DISTRIBUTION_TYPES = frozenset({"oci", "pypi"})
 
 _RANGE_OPS = {
     ">=": lambda a, b: a >= b,
@@ -206,6 +217,23 @@ class ChannelStep:
 
 
 @dataclass(frozen=True)
+class ChannelDistribution:
+    """One place besides git where a repository's step releases are published.
+
+    Attributes:
+        type: ``"oci"`` (an OCI registry) or ``"pypi"`` (a Python package
+            index).
+        base: The location's base URI: an OCI registry base URL whose path
+            prefixes the repository (``https://registry.acme.io/acme``), or
+            the base URL of a PEP 503 simple index
+            (``https://index.acme.io/simple``).
+    """
+
+    type: str
+    base: str
+
+
+@dataclass(frozen=True)
 class ChannelRepository:
     """One repository a channel distributes steps from.
 
@@ -217,12 +245,16 @@ class ChannelRepository:
             http, ssh or file URI, without whitespace or backslashes; the
             server fetches it through the matching ``git+`` transport);
             empty means the repository itself.
+        distributions: The OCI and PyPI locations the repository's step
+            releases are also published to, in the order a server tries
+            them when git cannot be reached.
         steps: The steps distributed from this repository, by name.
     """
 
     uri: str
     signer: str
     records: str = ""
+    distributions: tuple[ChannelDistribution, ...] = ()
     steps: Mapping[str, ChannelStep] = field(default_factory=dict)
 
 
@@ -254,6 +286,11 @@ class ChannelIndex:
             entry: dict[str, Any] = {"uri": repo.uri, "signer": repo.signer}
             if repo.records:
                 entry["records"] = repo.records
+            if repo.distributions:
+                entry["distributions"] = [
+                    {"type": one.type, "base": one.base}
+                    for one in repo.distributions
+                ]
             # Steps as a name -> spec mapping, in the same shape the YAML
             # parser accepts, so from_json can round-trip the canonical form.
             steps: dict[str, Any] = {}
@@ -354,6 +391,180 @@ def _check_records(records: str, where: str) -> None:
         )
 
 
+def _check_distribution_base(base: str, where: str, index: int) -> None:
+    """Validate one distribution's ``base`` URI.
+
+    The base names a host a server fetches releases from, so it is validated
+    like any other fetched URI: no whitespace, backslashes, control
+    characters or user information (which a fetcher could read as another
+    host), no query or fragment, and an http(s) scheme.  Plain HTTP off
+    localhost is refused at fetch time by the transport layer
+    (:func:`gbcommon.catalogue.distribution._validate_url`), like every
+    other fetch.
+
+    Args:
+        base: The non-empty URI to check.
+        where: The entry's location, for error messages.
+        index: The distribution's position, for error messages.
+
+    Raises:
+        ChannelError: If ``base`` is not an http(s) URI naming a host.
+    """
+    field = f"distributions[{index}].base"
+    if any(char.isspace() or char == "\\" or ord(char) < 0x20 for char in base):
+        _fail(where, field, "must not hold whitespace or backslashes")
+    try:
+        parts = urlsplit(base)
+        host = parts.hostname
+    except ValueError as exc:
+        _fail(where, field, f"invalid URI: {exc}")
+    if parts.scheme.lower() not in ("http", "https"):
+        _fail(
+            where,
+            field,
+            f"unsupported scheme {parts.scheme!r}: must be http or https",
+        )
+    if not host:
+        _fail(where, field, "must name a host")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        _fail(where, field, "must not hold user information")
+    if parts.query or parts.fragment:
+        _fail(where, field, "must not have a query or fragment")
+
+
+def _parse_distributions(value: Any, where: str) -> tuple[ChannelDistribution, ...]:
+    """Validate a repository's ``distributions`` list.
+
+    Args:
+        value: The parsed ``distributions`` value (None when absent).
+        where: The entry's location, for error messages.
+
+    Returns:
+        The distributions, in file order; ``()`` when absent.
+
+    Raises:
+        ChannelError: If the list is not a list of ``{type, base}`` mappings
+            with a known type and a valid base URI, or names the same
+            location twice.
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        _fail(where, "distributions", "must be a list of {type, base} mappings")
+    parsed: list[ChannelDistribution] = []
+    seen: set[tuple[str, str]] = set()
+    for index, item in enumerate(value):
+        if not isinstance(item, dict):
+            _fail(where, f"distributions[{index}]", "expected a mapping")
+        unknown = set(item) - _DISTRIBUTION_KEYS
+        if unknown:
+            _fail(where, f"distributions[{index}].{sorted(unknown)[0]}", "unknown key")
+        if set(item) != _DISTRIBUTION_KEYS:
+            _fail(
+                where,
+                f"distributions[{index}]",
+                "must hold exactly a type and a base",
+            )
+        kind = item["type"]
+        if kind not in _DISTRIBUTION_TYPES:
+            _fail(
+                where,
+                f"distributions[{index}].type",
+                f"must be one of {', '.join(sorted(_DISTRIBUTION_TYPES))}: {kind!r}",
+            )
+        base = item["base"]
+        if not isinstance(base, str) or not base:
+            _fail(
+                where,
+                f"distributions[{index}].base",
+                "must be a non-empty string",
+            )
+        _check_distribution_base(base, where, index)
+        if (kind, base) in seen:
+            _fail(
+                where,
+                f"distributions[{index}]",
+                f"{kind} location {base!r} is already listed",
+            )
+        seen.add((kind, base))
+        parsed.append(ChannelDistribution(type=kind, base=base))
+    return tuple(parsed)
+
+
+def step_distribution_path(step: str) -> str:
+    """Return a step's path with dashes, the distribution name component.
+
+    ``eval/score`` becomes ``eval-score``, so the OCI repository of the step
+    in a base is ``<base-path>/eval-score`` and the PyPI package in a channel
+    is ``<channel>-eval-score``.
+
+    Raises:
+        ChannelError: If ``step`` is not a step name.
+    """
+    if not _is_step_name(step):
+        raise ChannelError(
+            f"step name must be '/'-joined segments of [a-z0-9][a-z0-9_-]*: {step!r}"
+        )
+    return step.replace("/", "-")
+
+
+def oci_distribution_target(
+    distribution: ChannelDistribution, step: str, version: str
+) -> "tuple[str, str, str]":
+    """The ``(registry, repository, tag)`` of a step release in an OCI base.
+
+    The naming rule: ``<base>/<step-path-with-dashes>:<version>``.  The
+    base's scheme and host name the registry; its path prefixes the
+    repository path, so ``https://registry.acme.io/acme`` serves ``eval/score``
+    ``2.3.0`` as registry ``https://registry.acme.io``, repository
+    ``acme/eval-score``, tag ``2.3.0``.
+
+    Raises:
+        ChannelError: If ``step`` or ``version`` is malformed, or the base
+            names no repository prefix.
+    """
+    path = step_distribution_path(step)
+    if not isinstance(version, str) or not _SEMVER_RE.fullmatch(version):
+        raise ChannelError(f"version must be MAJOR.MINOR.PATCH: {version!r}")
+    parts = urlsplit(distribution.base)
+    netloc = parts.netloc
+    prefix = parts.path.strip("/")
+    if prefix:
+        # A step name's segments are [a-z0-9][a-z0-9_-]*, valid OCI
+        # repository segments; the base's prefix is checked by the transport
+        # when the repository path is built.
+        repository = f"{prefix}/{path}"
+    else:
+        repository = path
+    return f"{parts.scheme}://{netloc}", repository, version
+
+
+def pypi_distribution_package(channel: str, step: str) -> str:
+    """The PyPI package name of a step release: ``<channel>-<step-dashes>``.
+
+    Raises:
+        ChannelError: If ``channel`` or ``step`` is malformed.
+    """
+    if not isinstance(channel, str) or not _CHANNEL_NAME_RE.fullmatch(channel):
+        raise ChannelError(
+            f"channel name must match [a-z0-9][a-z0-9-]*: {channel!r}"
+        )
+    return f"{channel}-{step_distribution_path(step)}"
+
+
+def channel_index_package(channel: str) -> str:
+    """The PyPI package name of a channel's signed index: ``gb-channel-<name>``.
+
+    Raises:
+        ChannelError: If ``channel`` is not a channel name.
+    """
+    if not isinstance(channel, str) or not _CHANNEL_NAME_RE.fullmatch(channel):
+        raise ChannelError(
+            f"channel name must match [a-z0-9][a-z0-9-]*: {channel!r}"
+        )
+    return f"gb-channel-{channel}"
+
+
 def _parse_index(data: Any, source: str) -> ChannelIndex:
     """Validate a parsed channel index mapping.
 
@@ -448,6 +659,7 @@ def _parse_repository(
         _fail(where, "records", "must be a string")
     if records:
         _check_records(records, where)
+    distributions = _parse_distributions(value.get("distributions"), where)
     steps_value = value.get("steps")
     if steps_value is None:
         steps_value = {}
@@ -470,7 +682,13 @@ def _parse_repository(
                 f"step {name!r} is already distributed from {seen_steps[name]!r}",
             )
         seen_steps[name] = uri
-    return ChannelRepository(uri=uri, signer=signer, records=records, steps=steps)
+    return ChannelRepository(
+        uri=uri,
+        signer=signer,
+        records=records,
+        distributions=distributions,
+        steps=steps,
+    )
 
 
 def _parse_step(value: Any, where: str) -> ChannelStep:

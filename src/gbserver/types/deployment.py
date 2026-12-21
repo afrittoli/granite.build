@@ -113,11 +113,19 @@ class GBServerDeploymentSettings(BaseModel):
 
     accepted_channels: List[Dict[str, Any]] = []
     """Channels this server accepts steps from (YAML only): each entry
-    holds a channel's ``name`` (its namespace), ``uri`` (its repository),
+    holds a channel's ``name`` (its namespace), ``uri`` (its repository, or
+    an ``oci+``/``pypi+`` location its signed index is published to),
     ``keys`` (the public key fingerprints allowed to sign its
     ``channel.yaml``) and ``gate`` (how its new versions are admitted).
     Parsed and checked by
     :func:`gbserver.catalogue.channels_config.parse_accepted_channels`."""
+
+    channel_mirrors: List[Dict[str, Any]] = []
+    """Internal mirrors tried before a channel location (YAML only): each
+    entry maps a ``from`` prefix — the start of a git URI, an OCI registry
+    base or a PyPI index base — to a ``to`` prefix it is rewritten to.
+    Parsed and checked by
+    :func:`gbserver.catalogue.channels_config.parse_channel_mirrors`."""
 
     catalogue_space_steps: CatalogueSpaceSteps = "allow"
     """``allow``: an unqualified ``space://steps/<step>`` resolves the space's
@@ -188,6 +196,7 @@ ENV_VARS: Dict[str, str] = {
 YAML_ONLY_FIELDS = {
     "public_space_lh_subnamespace",
     "accepted_channels",
+    "channel_mirrors",
 }
 
 _BOOL_FIELDS = {

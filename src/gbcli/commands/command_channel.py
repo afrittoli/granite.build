@@ -302,6 +302,149 @@ def _token() -> str:
     return get_user_token()
 
 
+# ---------------------------------------------------------------------------
+# Offline distribution commands (no gbserver needed)
+# ---------------------------------------------------------------------------
+
+
+@cli.command()
+@click.argument("directory", type=click.Path(file_okay=False))
+@click.option(
+    "--version",
+    required=True,
+    help="The index's MAJOR.MINOR.PATCH version; on an index server it "
+    "orders the published indexes.",
+)
+@click.option(
+    "--out",
+    required=True,
+    type=click.Path(file_okay=False),
+    help="Directory to write the wheel and/or OCI layout into.",
+)
+@click.option(
+    "--wheel/--no-wheel",
+    default=True,
+    help="Build a wheel carrying the channel repository's tree.",
+)
+@click.option(
+    "--oci/--no-oci",
+    default=True,
+    help="Build an OCI image layout carrying the channel repository's tree.",
+)
+def package(directory, version, out, wheel, oci):
+    """Build distribution artifacts of the signed index at DIRECTORY.
+
+    The artifacts carry the channel repository's tree — channel.yaml, its
+    signature and the keys/ it carries, minus git metadata and the private
+    .keys/ — so a server that cannot reach git accepts the channel from an
+    OCI registry or a Python package index and verifies the index exactly as
+    it does a git checkout.  The channel.yaml.sig must exist next to the
+    index (gb channel sign writes it).
+    """
+    from gbcommon.catalogue.channel import ChannelError, load_channel_index
+    from gbcommon.catalogue.distribution import (
+        DistributionError,
+        build_channel_oci_layout,
+        build_channel_wheel,
+    )
+
+    if not wheel and not oci:
+        _fail("nothing to build: pass --wheel and/or --oci")
+    path = Path(directory)
+    signature_path = path / "channel.yaml.sig"
+    try:
+        index = load_channel_index(path)
+    except ChannelError as exc:
+        _fail(str(exc))
+    try:
+        signature = signature_path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        _fail(f"no {signature_path}; run: gb channel sign .")
+    except (OSError, UnicodeDecodeError) as exc:
+        _fail(f"cannot read {signature_path}: {exc}")
+    if not signature:
+        _fail(f"{signature_path} is empty; run: gb channel sign .")
+    try:
+        wheel_path = layout_path = None
+        if wheel:
+            wheel_path = build_channel_wheel(path, index.channel, version, Path(out))
+        if oci:
+            layout_path = build_channel_oci_layout(
+                path, index.channel, version, Path(out)
+            )
+    except (DistributionError, OSError) as exc:
+        _fail(str(exc))
+    if wheel_path is not None:
+        click.echo(str(wheel_path))
+    if layout_path is not None:
+        click.echo(str(layout_path))
+
+
+@cli.command("push-oci")
+@click.argument("layout", type=click.Path(file_okay=False))
+@click.option(
+    "--registry",
+    required=True,
+    help="The registry's base URL.",
+)
+@click.option(
+    "--repository",
+    required=True,
+    help="The repository path, e.g. acme/channel.",
+)
+@click.option(
+    "--tag",
+    default="index",
+    show_default=True,
+    help="The tag to create or update; a server accepting the channel from "
+    "an OCI location reads this tag.",
+)
+def push_oci(layout, registry, repository, tag):
+    """Push a channel index OCI layout to a registry."""
+    from gbcommon.catalogue.distribution import DistributionError
+    from gbcommon.catalogue.distribution import push_oci as push
+
+    try:
+        digest = push(Path(layout), registry, repository, tag)
+    except (DistributionError, OSError) as exc:
+        _fail(str(exc))
+    click.echo(f"pushed {registry}/{repository}:{tag}@{digest}")
+
+
+@cli.command("publish-pypi")
+@click.argument("wheel", type=click.Path(dir_okay=False))
+@click.option(
+    "--upload-url",
+    required=True,
+    help="The index's upload endpoint URL.",
+)
+@click.option(
+    "--username",
+    required=True,
+    help="Basic-auth user name for the upload.",
+)
+@click.option(
+    "--password-env",
+    required=True,
+    metavar="VAR",
+    help="Name of the environment variable holding the upload password.",
+)
+def publish_pypi(wheel, upload_url, username, password_env):
+    """Upload a channel index wheel to a Python package index."""
+    import os
+
+    from gbcommon.catalogue.distribution import DistributionError, publish_wheel
+
+    password = os.environ.get(password_env)
+    if not password:
+        _fail(f"--password-env names an unset or empty variable: {password_env}")
+    try:
+        publish_wheel(Path(wheel), upload_url, username, password)
+    except (DistributionError, OSError) as exc:
+        _fail(str(exc))
+    click.echo(f"published {wheel} to {upload_url}")
+
+
 @cli.command()
 @click.argument("name")
 def refresh(name):

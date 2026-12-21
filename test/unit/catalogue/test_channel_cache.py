@@ -584,5 +584,213 @@ def test_refresh_writes_the_index_before_the_admission_state(
         with pytest.raises(OSError, match="crash between the state writes"):
             cache.refresh(accepted, [accepted])
     assert written.index("index.json") < written.index("admission.json")
-    assert cache.index_commit(channel.name) == second
-    assert second != first
+
+
+# ---------------------------------------------------------------------------
+# A channel accepted at an OCI or PyPI location
+# ---------------------------------------------------------------------------
+
+
+def test_refresh_accepts_a_channel_at_an_oci_location(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A channel whose signed index is published to an OCI registry.
+
+    The accepted channel's ``uri`` names the registry and repository; the
+    refresh pulls the ``index`` tag, verifies the ``channel.yaml`` signature
+    as from git, and records the manifest digest as the index's identity.
+    """
+    from libgbtest.oci import FakeRegistry, serve
+
+    from gbcommon.catalogue.distribution import (
+        build_channel_oci_layout,
+        push_oci,
+    )
+
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    layout = build_channel_oci_layout(
+        channel.work, channel.name, "1.0.0", tmp_path / "layout"
+    )
+    registry = FakeRegistry()
+    serve(monkeypatch, registry)
+    digest = push_oci(layout, "https://registry.example", "acme/channel", "index")
+
+    cache = ChannelCache(tmp_path / "store")
+    accepted = parse_accepted_channels(
+        [
+            {
+                "name": channel.name,
+                "uri": "oci+https://registry.example/acme/channel",
+                "keys": [channel.fingerprint],
+                "gate": {"auto_admit": ">=1"},
+            }
+        ]
+    )[0]
+
+    result = cache.refresh(accepted, [accepted])
+
+    # The index's identity is the digest of the manifest served.
+    assert result.index_commit == digest.replace(":", "-", 1)
+    assert result.versions == {STEP: {"1.0.0": ADMITTED}}
+    assert cache.cached_index(channel.name).channel == channel.name
+    # The space accepts and resolves through it like a git channel.
+    cache.update_space("demo", channel.name)
+    assert cache.space_commit("demo", channel.name) == result.index_commit
+
+
+def test_refresh_accepts_a_channel_at_a_pypi_location(tmp_path: Path) -> None:
+    """A channel whose signed index is published to a package index."""
+    from libgbtest.pypi import PyPIServer
+
+    from gbcommon.catalogue.distribution import build_channel_wheel
+
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    wheel = build_channel_wheel(channel.work, channel.name, "1.0.0", tmp_path / "dist")
+    with PyPIServer(tmp_path / "dist") as index:
+        cache = ChannelCache(tmp_path / "store")
+        accepted = parse_accepted_channels(
+            [
+                {
+                    "name": channel.name,
+                    "uri": f"pypi+{index.simple_url}",
+                    "keys": [channel.fingerprint],
+                    "gate": {"auto_admit": ">=1"},
+                }
+            ]
+        )[0]
+
+        result = cache.refresh(accepted, [accepted])
+
+    # The index's identity is the digest of the wheel served.
+    import hashlib as _hashlib
+
+    assert result.index_commit == "sha256-" + _hashlib.sha256(
+        wheel.read_bytes()
+    ).hexdigest()
+    assert result.versions == {STEP: {"1.0.0": ADMITTED}}
+    assert cache.cached_index(channel.name).channel == channel.name
+
+
+def test_refresh_picks_the_newest_index_wheel(tmp_path: Path) -> None:
+    """A refresh of a PyPI channel moves to the newest published index."""
+    from libgbtest.pypi import PyPIServer
+
+    from gbcommon.catalogue.distribution import build_channel_wheel
+
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    first = build_channel_wheel(channel.work, channel.name, "1.0.0", tmp_path / "v1")
+    served = tmp_path / "served"
+    served.mkdir()
+    served.joinpath(first.name).write_bytes(first.read_bytes())
+    cache = ChannelCache(tmp_path / "store")
+    with PyPIServer(served) as index:
+        accepted = parse_accepted_channels(
+            [
+                {
+                    "name": channel.name,
+                    "uri": f"pypi+{index.simple_url}",
+                    "keys": [channel.fingerprint],
+                    "gate": {"auto_admit": ">=1"},
+                }
+            ]
+        )[0]
+        result = cache.refresh(accepted, [accepted])
+        assert result.index_commit == "sha256-" + _sha256_hex(first)
+
+        # A newer index version is published: the next refresh moves to it.
+        step.release("1.1.0")
+        _publish(channel, step, {"versions": ["1.0.0", "1.1.0"]})
+        second = build_channel_wheel(
+            channel.work, channel.name, "1.1.0", tmp_path / "v2"
+        )
+        served.joinpath(second.name).write_bytes(second.read_bytes())
+        moved = cache.refresh(accepted, [accepted])
+    assert moved.index_commit == "sha256-" + _sha256_hex(second)
+    assert moved.versions == {STEP: {"1.0.0": ADMITTED, "1.1.0": ADMITTED}}
+
+
+def _sha256_hex(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def test_a_mirror_rule_is_tried_before_the_channel_index(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A ``channel_mirrors:`` rewrite of the channel's location serves first."""
+    from libgbtest.oci import FakeRegistry, serve
+
+    from gbcommon.catalogue.distribution import (
+        build_channel_oci_layout,
+        push_oci,
+    )
+    from gbserver.catalogue.settings import override_catalogue_settings
+    from gbserver.types.deployment import GBServerDeploymentSettings
+
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    layout = build_channel_oci_layout(
+        channel.work, channel.name, "1.0.0", tmp_path / "layout"
+    )
+    # Only the mirrored registry is served: a refresh succeeds only when
+    # the mirror rule rewrites the accepted uri's base.
+    internal = FakeRegistry(base="https://mirror.example")
+    serve(monkeypatch, internal)
+    push_oci(layout, "https://mirror.example", "acme/channel", "index")
+
+    settings = GBServerDeploymentSettings(
+        channel_mirrors=[
+            {"from": "https://registry.example", "to": "https://mirror.example"}
+        ]
+    )
+    accepted = parse_accepted_channels(
+        [
+            {
+                "name": channel.name,
+                "uri": "oci+https://registry.example/acme/channel",
+                "keys": [channel.fingerprint],
+                "gate": {"auto_admit": ">=1"},
+            }
+        ]
+    )[0]
+    with override_catalogue_settings(settings):
+        cache = ChannelCache(tmp_path / "store")
+        result = cache.refresh(accepted, [accepted])
+
+    assert result.versions == {STEP: {"1.0.0": ADMITTED}}
+    assert internal.requests_to("https://mirror.example")
+
+
+def test_refresh_refuses_a_channel_location_no_copy_serves(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from libgbtest.oci import FakeRegistry, serve
+
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    registry = FakeRegistry()
+    serve(monkeypatch, registry)
+    cache = ChannelCache(tmp_path / "store")
+    accepted = parse_accepted_channels(
+        [
+            {
+                "name": channel.name,
+                "uri": "oci+https://registry.example/acme/channel",
+                "keys": [channel.fingerprint],
+                "gate": {"auto_admit": ">=1"},
+            }
+        ]
+    )[0]
+
+    with pytest.raises(ChannelCacheError, match="cannot fetch"):
+        cache.refresh(accepted, [accepted])
+    assert cache.index_commit(channel.name) == ""

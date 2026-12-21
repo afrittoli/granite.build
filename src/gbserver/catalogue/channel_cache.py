@@ -30,7 +30,9 @@ Layout, under the catalogue store root (the existing catalogue cache
 setting)::
 
     <root>/channels/<name>/index/<commit>/    the channel repo's tree
-    <root>/channels/<name>/index.json         the recorded index commit
+    <root>/channels/<name>/index.json         the recorded index commit (or,
+                                              for an OCI or PyPI channel,
+                                              the artifact digest served)
     <root>/channels/<name>/admission.json     {step: {version: state}}
     <root>/channels/<name>/sources.json       {step: {repository, signer}}
     <root>/channels/<name>/reasons.json       withdrawal reasons, if any
@@ -90,28 +92,25 @@ from gbcommon.catalogue.signing import (
     public_key_fingerprint,
 )
 from gbcommon.catalogue.source import same_source
-from gbcommon.catalogue.steprelease import (
-    ReleaseError,
-    StepReleaseRecord,
-    parse_tag,
-    verify_step_release,
+from gbcommon.catalogue.steprelease import parse_tag
+from gbserver.catalogue.channel_fetch import (
+    ChannelIndexFetchError,
+    fetch_channel_index,
+    fetch_step_release,
 )
 from gbserver.catalogue.channels_config import (
     AcceptedChannel,
     SpaceChannel,
     accepted_channels,
     admit_decision,
+    channel_mirrors,
 )
 from gbserver.catalogue.settings import catalogue_settings
 from gbserver.catalogue.step_sources import is_development_deployment
 from gbserver.catalogue.store import (
     CatalogueStore,
-    FetchError,
-    fetch_commit_tree,
-    fetch_git_record,
     fetch_uri,
     list_git_tags,
-    resolve_head,
     space_scope,
 )
 from gbserver.utils.logger import get_logger
@@ -458,16 +457,19 @@ class ChannelCache:
     ) -> RefreshResult:
         """Refresh a channel: fetch, verify, check overlaps, admit versions.
 
-        The channel repo's tip is fetched, its ``channel.yaml`` verified
-        against the accepted key fingerprints, and the index checked against
-        every other accepted channel's cached index: a repository URI or
-        channel name claimed by two accepted channels is refused.  Only then
-        is the index recorded and every new step version run through the
-        channel's gate.  Every admitted version's release record is also
-        re-verified against the keys the freshly verified index trusts: one
-        that no longer verifies is moved to the ``held`` state, its reason
-        recorded, and the refresh reports it (a held version stays held
-        until an approval re-verifies it; refresh never restores one).  The
+        The channel's current index is fetched from its accepted location —
+        a git repository's tip, or the OCI artifact or PyPI wheel its signed
+        index is published to, with the ``channel_mirrors:`` rewrites tried
+        first — its ``channel.yaml`` verified against the accepted key
+        fingerprints, and the index checked against every other accepted
+        channel's cached index: a repository URI or channel name claimed by
+        two accepted channels is refused.  Only then is the index recorded
+        and every new step version run through the channel's gate.  Every
+        admitted version's release record is also re-verified against the
+        keys the freshly verified index trusts: one that no longer verifies
+        is moved to the ``held`` state, its reason recorded, and the refresh
+        reports it (a held version stays held until an approval re-verifies
+        it; refresh never restores one).  The
         offered versions of a ``range:`` entry are resolved against the step
         repository's tags here, once, and pinned beside this commit's index
         tree (``offered.json``): a re-refresh of the same commit keeps the
@@ -486,22 +488,26 @@ class ChannelCache:
             What the refresh did.
 
         Raises:
-            ChannelCacheError: If the repo cannot be fetched, the index does
+            ChannelCacheError: If the index cannot be fetched, the index does
                 not verify or names another channel, another accepted
                 channel claims a repository or the name, or a repository's
                 signer key is missing from the channel repo.
         """
         if all_accepted is None:
             all_accepted = accepted_channels()
-        uri = fetch_uri(accepted.uri)
         try:
-            commit = resolve_head(uri)
-            tree = self._index_tree(accepted.name, commit)
-            fetch_commit_tree(uri, commit, tree)
-        except FetchError as exc:
+            fetched = fetch_channel_index(
+                accepted.name,
+                accepted.uri,
+                self._channel_dir(accepted.name) / "index",
+                channel_mirrors(),
+            )
+        except ChannelIndexFetchError as exc:
             raise ChannelCacheError(
                 f"channel {accepted.name!r}: cannot fetch {accepted.uri}: {exc}"
             ) from exc
+        commit = fetched.identity
+        tree = fetched.tree
         try:
             index = load_channel_index(tree)
         except ChannelError as exc:
@@ -866,19 +872,20 @@ class ChannelCache:
         version: str,
         keys: Dict[str, bytes],
     ) -> Optional[str]:
-        """Fetch and verify the step release record of one version.
+        """Fetch and verify the step release of one version.
 
-        The record is read from the repository's records location (the
-        repository itself by default), as ``<step>/<version>.json`` and
-        ``.sig``, verified with the repository's signer key (carried by the
-        channel repo), and checked against the step repo's tree at the
-        commit the record names.  The record must name exactly the
+        The release is fetched from the repository's records location (the
+        repository itself by default) or, when git cannot be reached, from
+        the distributions the channel index lists for the repository, in
+        order — every copy verified the same way, with the repository's
+        signer key (carried by the channel repo) and the tree's content
+        hash against the record.  The record must name exactly the
         ``(step, version, repository)`` being admitted — the fetched slot
         and the signed record must agree — and the tree lands in the shared
         catalogue store, where step resolution finds it.
 
         Returns:
-            None when the record verified; the reason it did not when it
+            None when the release verified; the reason it did not when it
             failed.  A failure is logged, never raised, so one broken
             release does not block the channel.
 
@@ -894,34 +901,18 @@ class ChannelCache:
                 f"{where}: the channel repo carries no key for the "
                 f"repository's signer {repository.signer!r}"
             )
-        records_uri = fetch_uri(repository.records or repository.uri)
         try:
-            record_json, signature = fetch_git_record(records_uri, step, version)
-        except Exception as exc:  # noqa: BLE001 - logged, retried next refresh
-            logger.warning("%s: cannot fetch the release record: %s", where, exc)
-            return f"cannot fetch the release record: {exc}"
-        try:
-            record = StepReleaseRecord.from_json(record_json)
-            if record.step != step or record.version != version:
-                raise ReleaseError(
-                    f"the record names {record.step} {record.version}, not "
-                    f"the {step} {version} being admitted"
-                )
-            if not same_source(record.source, repository.uri):
-                raise ReleaseError(
-                    f"the record names source {record.source!r}, not the "
-                    f"repository {repository.uri!r}"
-                )
-            self._store.fetch(fetch_uri(repository.uri), record.commit)
-            verify_step_release(
-                record_json,
-                signature,
+            fetch_step_release(
+                repository,
+                accepted.name,
+                step,
+                version,
                 pem,
-                self._store.tree_dir(fetch_uri(repository.uri), record.commit),
+                self._store,
             )
         except Exception as exc:  # noqa: BLE001 - logged, retried next refresh
-            logger.warning("%s: the release record does not verify: %s", where, exc)
-            return f"the release record does not verify: {exc}"
+            logger.warning("%s: the release does not verify: %s", where, exc)
+            return f"the release does not verify: {exc}"
         return None
 
     # ── approve / withdraw ───────────────────────────────────────────────

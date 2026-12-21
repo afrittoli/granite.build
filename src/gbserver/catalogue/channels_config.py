@@ -64,6 +64,8 @@ _GATE_FIELDS = frozenset({"auto_admit", "manual_approval", "checks", "hold_major
 _SUBSCRIPTION_FIELDS = frozenset({"name", "priority", "schedule", "narrow"})
 #: The fields a ``narrow:`` may have.
 _NARROW_FIELDS = frozenset({"steps", "caps"})
+#: The fields a ``channel_mirrors:`` entry may have.
+_MIRROR_FIELDS = frozenset({"from", "to"})
 
 #: What :func:`admit_decision` may decide about a new channel version.
 AdmitDecision = Literal["admit", "pending", "reject"]
@@ -145,6 +147,19 @@ class SpaceChannel:
     priority: Optional[int] = None
     schedule: str = ""
     narrow: Optional[Narrow] = None
+
+
+@dataclass(frozen=True)
+class ChannelMirror:
+    """One ``channel_mirrors:`` rule: serve a location from inside first.
+
+    Attributes:
+        source: The prefix a git URI or a distribution base must start with.
+        target: The prefix it is rewritten to.
+    """
+
+    source: str
+    target: str
 
 
 def admit_decision(
@@ -273,6 +288,74 @@ def parse_accepted_channels(
 def accepted_channels() -> List[AcceptedChannel]:
     """The channels this deployment accepts (the setting, parsed and checked)."""
     return parse_accepted_channels(catalogue_settings().accepted_channels)
+
+
+def parse_channel_mirrors(raw: Optional[List[Any]]) -> List[ChannelMirror]:
+    """Validate the ``channel_mirrors:`` list of a deployment config.
+
+    Each entry maps a ``from`` prefix — the start of a git URI, an OCI
+    registry base or a PyPI index base — to a ``to`` prefix it is rewritten
+    to, so a server behind a firewall can serve the same releases from an
+    internal mirror before trying the public location.
+
+    Args:
+        raw: The list as loaded from YAML (None when absent).
+
+    Returns:
+        The rules, in order.
+
+    Raises:
+        ValueError: If the list is not a list, an entry is not a mapping or
+            holds an unknown field, or a prefix is not a non-empty string
+            free of whitespace and backslashes.
+    """
+    mirrors: List[ChannelMirror] = []
+    for index, item in enumerate(_entries(raw, "channel_mirrors")):
+        where = f"channel_mirrors entry #{index}"
+        _check_mapping(item, where)
+        _check_fields(item, _MIRROR_FIELDS, where)
+        values = []
+        for field in ("from", "to"):
+            value = item.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"{where}: {field} must be a non-empty string, got {value!r}"
+                )
+            if any(c.isspace() or c == "\\" or ord(c) < 0x20 for c in value):
+                raise ValueError(
+                    f"{where}: {field} must not hold whitespace or backslashes"
+                )
+            values.append(value)
+        mirrors.append(ChannelMirror(source=values[0], target=values[1]))
+    return mirrors
+
+
+def channel_mirrors() -> List[ChannelMirror]:
+    """The deployment's mirror rules (the setting, parsed and checked)."""
+    return parse_channel_mirrors(catalogue_settings().channel_mirrors)
+
+
+def mirror_candidates(value: str, mirrors: List[ChannelMirror]) -> List[str]:
+    """The locations to try for ``value``: every mirror rewrite, then itself.
+
+    Args:
+        value: A git URI, a distribution base or a channel index location.
+        mirrors: The deployment's mirror rules.
+
+    Returns:
+        The rewritten locations whose rule ``value`` matches, in rule order,
+        followed by ``value`` itself; duplicates are dropped.  A ``value``
+        no rule matches is returned as the only candidate.
+    """
+    candidates: List[str] = []
+    for mirror in mirrors:
+        if value.startswith(mirror.source) and mirror.source:
+            rewritten = mirror.target + value[len(mirror.source) :]
+            if rewritten not in candidates:
+                candidates.append(rewritten)
+    if value not in candidates:
+        candidates.append(value)
+    return candidates
 
 
 def project_channel() -> AcceptedChannel:
