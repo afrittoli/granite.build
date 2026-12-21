@@ -71,11 +71,10 @@ results_json "$id" || fail "no results.json for build $id"
 check "the step received limit 20 and threshold 0.7" \
   gb_python -c 'import json,sys; r=json.loads(sys.argv[1]); sys.exit(0 if (r["limit"], r["threshold"]) == (20, 0.7) else 1)' "$(results_json "$id")"
 
-say "gb build lineage records the channel, the version and the lock: the step resolved through the acme channel at the locked release."
-show "gb build lineage <id>"
-out=$(gb build lineage "$id" -q 2>&1) || fail "the lineage could not be read"
-printf '%s\n' "$out" | shorten
-check "lineage names the channel resolution" \
-  grep -q "resolution=channel channel=acme" <<<"$out"
-check "lineage names version 1.0.0" grep -q "version=1.0.0" <<<"$out"
-check "lineage says the lock pinned the release" grep -q "locked=True" <<<"$out"
+say "The build's lineage records the channel, the version and the lock: the step resolved through the acme channel at the locked release. (gb build lineage is not available in standalone mode; the record comes from the REST API.)"
+show "step lineage of build <id>"
+step_catalogue_json "$id" | shorten
+check "lineage names the channel resolution" test "$(lineage_field "$id" resolution)" = channel
+check "lineage names channel acme" test "$(lineage_field "$id" channel)" = acme
+check "lineage names version 1.0.0" test "$(lineage_field "$id" version)" = 1.0.0
+check "lineage says the lock pinned the release" test "$(lineage_field "$id" locked)" = True
