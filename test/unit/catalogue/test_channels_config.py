@@ -575,14 +575,14 @@ def test_mirror_rule_errors():
 def test_mirror_candidates_rewrite_prefixes_then_the_original():
     mirrors = _mirrors(
         [
-            {"from": "https://registry.acme.io", "to": "http://reg.internal:5000"},
-            {"from": "https://", "to": "http://"},
+            {"from": "https://registry.acme.io", "to": "https://reg.internal:5000"},
+            {"from": "https://registry.acme.io/acme", "to": "https://deep.example"},
         ]
     )
     candidates = mirror_candidates("https://registry.acme.io/acme", mirrors)
     assert candidates == [
-        "http://reg.internal:5000/acme",
-        "http://registry.acme.io/acme",
+        "https://reg.internal:5000/acme",
+        "https://deep.example",
         "https://registry.acme.io/acme",
     ]
     # A value no rule matches comes back alone.
@@ -592,6 +592,56 @@ def test_mirror_candidates_rewrite_prefixes_then_the_original():
     # A rewrite that produces the value itself is not duplicated.
     same = _mirrors([{"from": "https://x", "to": "https://x"}])
     assert mirror_candidates("https://x/y", same) == ["https://x/y"]
+
+
+def test_mirror_prefixes_match_only_at_a_boundary():
+    """A ``from`` prefix captures its own locations, not a longer name.
+
+    Without the boundary, a rule for ``https://github.com/acme`` would
+    also rewrite ``https://github.com/acme-tools/x.git`` to the mirror,
+    and a bare-host rule for ``https://registry.acme.io`` would capture
+    ``https://registry.acme.io.evil.example``: another repository's
+    fetches would silently go to the wrong mirror.
+    """
+    mirrors = _mirrors(
+        [{"from": "https://github.com/acme", "to": "https://git.internal/acme"}]
+    )
+    # The prefix's own repository, and the exact prefix itself: matched.
+    assert mirror_candidates("https://github.com/acme/channel.git", mirrors) == [
+        "https://git.internal/acme/channel.git",
+        "https://github.com/acme/channel.git",
+    ]
+    assert mirror_candidates("https://github.com/acme", mirrors) == [
+        "https://git.internal/acme",
+        "https://github.com/acme",
+    ]
+    # A name that merely shares the start: not matched.
+    assert mirror_candidates("https://github.com/acme-tools/x.git", mirrors) == [
+        "https://github.com/acme-tools/x.git"
+    ]
+
+    host = _mirrors(
+        [{"from": "https://registry.acme.io", "to": "https://reg.internal"}]
+    )
+    # A bare host continues with a port or a path.
+    assert mirror_candidates("https://registry.acme.io:5000/acme", host) == [
+        "https://reg.internal:5000/acme",
+        "https://registry.acme.io:5000/acme",
+    ]
+    assert mirror_candidates("https://registry.acme.io/acme", host)[0] == (
+        "https://reg.internal/acme"
+    )
+    # A host that merely shares the start is not the same host.
+    assert mirror_candidates("https://registry.acme.io.evil.example/x", host) == [
+        "https://registry.acme.io.evil.example/x"
+    ]
+
+    # A scheme alone is not a boundary: a ``https://`` rule rewrites
+    # nothing (it would capture every https location).
+    scheme = _mirrors([{"from": "https://", "to": "http://"}])
+    assert mirror_candidates("https://registry.acme.io/acme", scheme) == [
+        "https://registry.acme.io/acme"
+    ]
 
 
 def test_mirror_rules_are_read_from_the_settings():

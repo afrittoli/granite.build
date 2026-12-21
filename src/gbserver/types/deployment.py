@@ -123,8 +123,8 @@ class GBServerDeploymentSettings(BaseModel):
     channel_mirrors: List[Dict[str, Any]] = []
     """Internal mirrors tried before a channel location (YAML only): each
     entry maps a ``from`` prefix — the start of a git URI, an OCI registry
-    base or a PyPI index base — to a ``to`` prefix it is rewritten to.
-    Parsed and checked by
+    base or a PyPI index base, matched only at a path or host boundary —
+    to a ``to`` prefix it is rewritten to.  Parsed and checked by
     :func:`gbserver.catalogue.channels_config.parse_channel_mirrors`."""
 
     catalogue_space_steps: CatalogueSpaceSteps = "allow"
