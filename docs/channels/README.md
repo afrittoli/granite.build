@@ -360,7 +360,7 @@ channel_mirrors:
   - from: https://github.com/acme            # a git URI prefix
     to: https://git.internal.acme
   - from: https://registry.acme.io           # or a distribution base
-    to: http://registry.internal.acme:5000
+    to: https://registry.internal.acme:5000
 ```
 
 Each rule maps a `from` prefix — the start of a git URI, an OCI registry
@@ -369,6 +369,10 @@ prefix it is rewritten to. Every location the server fetches (a channel
 index, a records location, a repository tree, a distribution) is tried
 through its matching mirror rewrites first, the listed location last; the
 rewrites change only where the bytes come from, never what verifies them.
+A `to` target follows the same URL policy as any fetch: plain HTTP is
+accepted only for `localhost` and `127.0.0.1`, so an internal mirror must
+be served over `https` (or `git+file`, for a git mirror on the same
+machine).
 
 ## Accepting channels
 

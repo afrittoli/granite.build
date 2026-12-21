@@ -5,6 +5,8 @@
 """The ``accepted_channels:`` server setting, its admission gate, and a
 space's ``channels:`` subscriptions."""
 
+import re
+
 import pytest
 
 from gbserver.catalogue.channels_config import (
@@ -600,3 +602,37 @@ def test_mirror_rules_are_read_from_the_settings():
         assert channel_mirrors() == [
             ChannelMirror(source="https://a", target="https://b")
         ]
+
+
+def test_the_readme_mirror_example_survives_the_url_policy():
+    """Every documented mirror target is a URL the fetch layer accepts.
+
+    Plain HTTP is refused off loopback by the URL policy every OCI and PyPI
+    fetch goes through, so a README example with an ``http://`` internal
+    mirror target would fail the first time an admin tried it: the example
+    must show an ``https`` target (or a loopback one).
+    """
+    from pathlib import Path
+
+    import yaml
+
+    from gbcommon.catalogue.distribution import _validate_url
+
+    readme = (
+        Path(__file__).resolve().parents[3] / "docs" / "channels" / "README.md"
+    ).read_text(encoding="utf-8")
+    blocks = [
+        yaml.safe_load(block)
+        for block in re.findall(r"```yaml\n(.*?)```", readme, re.DOTALL)
+    ]
+    mirrored = [
+        rule
+        for block in blocks
+        if isinstance(block, dict) and "channel_mirrors" in block
+        for rule in block["channel_mirrors"]
+    ]
+    assert mirrored, "the README must show a channel_mirrors example"
+    for rule in mirrored:
+        # A target the policy refuses would make the documented rule fail
+        # on first use; _validate_url raises DistributionError when it does.
+        _validate_url(rule["to"])
