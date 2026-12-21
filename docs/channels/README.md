@@ -22,7 +22,7 @@ server's cache and admission state). Working demo indexes sit in
 Four roles share the work.
 
 - **Step authors** name their steps, write the step's `definition.yaml`, and
-  cut releases with `gb step check` and `gb step release`.
+  cut releases with `gb step init`, `gb step check` and `gb step release`.
 - **Channel maintainers** maintain a channel's `channel.yaml`, sign it, and
   publish it in a git repository that carries the channel's public keys. A
   channel maintainer is independent of any deployed system.
@@ -61,6 +61,36 @@ change:
 The new version must be higher than the previous release, and its bump must
 not be lower than the contract requires. A higher bump than required is
 allowed.
+
+### `gb step init`
+
+```shell
+gb step init <category>/<name> [--dir DIR] [--with-workflow]
+```
+
+Scaffolds a new step at `DIR/<category>/<name>` (`DIR` defaults to the
+current directory), ready to be filled in and released. It writes:
+
+- `<category>/<name>/definition.yaml` — the step's contract at major 1,
+  version 1.0.0 (a definition's major must be 1 or greater, so a first
+  release cannot start at `0.x`), with one example config parameter to be
+  replaced or removed;
+- `<category>/<name>/bash/step.yaml` and
+  `<category>/<name>/bash/bash_scripts/<name>/run.sh` — a bash
+  implementation modelled on the
+  [demo catalogue steps](../../demo/catalogue/repos), launched through the
+  Bash environment with the shared `space://monitors/bash` monitor.
+
+With `--with-workflow` it also writes `.github/workflows/step-release.yml`
+under `DIR`, a GitHub Actions workflow that runs `gb step check` and
+`gb step release` when a tag is pushed or on manual dispatch, pushes the
+release tag the release creates and uploads the signed record as an
+artifact. The workflow holds no secret itself: it reads the PEM private
+key that signs the record from the repository's `GB_STEP_RELEASE_KEY`
+secret.
+
+The command refuses to overwrite anything that already exists, and runs
+without a gbserver.
 
 ### `gb step check`
 
