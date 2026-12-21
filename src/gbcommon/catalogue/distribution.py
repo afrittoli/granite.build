@@ -88,6 +88,20 @@ CHANNEL_TREE_MEDIA_TYPE = "application/vnd.granite-build.channel.tree.v1.tar+gzi
 # asks registries to accept at least 4 MiB) and tokens.
 MANIFEST_LIMIT = 4 * 1024 * 1024
 _TOKEN_LIMIT = 64 * 1024
+
+# Absolute caps on the bodies a fetch buffers before any signature or hash
+# check runs: a simple-index page, a wheel and an OCI blob.  The actors who
+# can trigger a fetch — a mirror, an index or a registry — are exactly the
+# actors the copy verification defends against, and verification protects
+# correctness, not availability: without the caps, a hostile server can
+# make the process buffer (and then extract) an arbitrarily large body by
+# declaring or serving one.  A step tree is code, not a model, so none of
+# these legitimately approaches the caps; a blob's fetch takes the lesser
+# of its descriptor's declared size and BLOB_LIMIT, so a self-declared size
+# cannot bound the buffer.
+SIMPLE_PAGE_LIMIT = 16 * 1024 * 1024
+WHEEL_LIMIT = 256 * 1024 * 1024
+BLOB_LIMIT = 256 * 1024 * 1024
 _READ_CHUNK = 64 * 1024
 
 #: The tag a channel index artifact is published under (a moving tag, like a
@@ -117,9 +131,12 @@ _TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
 _REPOSITORY_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _SEMVER_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 _WHEEL_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
-#: Names never packaged from a channel repository's root: git metadata and
-#: the maintainer's private keys (``.keys/`` is gitignored, not absent).
-_CHANNEL_ROOT_EXCLUDED = frozenset({".git", ".keys"})
+#: Names never packaged from a channel repository's root: git metadata, the
+#: maintainer's private keys (``.keys/`` is gitignored, not absent), and the
+#: server's offered-versions state — an ``offered.json`` at a channel root is
+#: server state a refresh keeps outside the fetched tree and ignores there,
+#: so it is never published either.
+_CHANNEL_ROOT_EXCLUDED = frozenset({".git", ".keys", "offered.json"})
 
 
 class DistributionError(ValueError):
@@ -1158,8 +1175,9 @@ def build_channel_wheel(
     """Build a wheel that carries a channel index.
 
     The tree is the channel repository's — ``channel.yaml``, its signature
-    and the ``keys/`` it carries — minus git metadata and the maintainer's
-    private ``.keys/``, so the server unpacks it and verifies the index
+    and the ``keys/`` it carries — minus git metadata, the maintainer's
+    private ``.keys/`` and any ``offered.json`` (the server's own state,
+    never published), so the server unpacks it and verifies the index
     exactly as it does a git checkout.
 
     Args:
@@ -1486,12 +1504,18 @@ def _simple_page_links(
 ) -> tuple[str, list[tuple[str, str, str]]]:
     """Fetch a project's simple page; return its URL and wheel links.
 
+    The page is streamed and refused once it exceeds
+    :data:`SIMPLE_PAGE_LIMIT`, before any of it is parsed: the index is one
+    of the actors verification defends against, and an unbounded page is a
+    way to exhaust the process before a hash is ever checked.
+
     Returns:
         ``(page_url, [(filename, absolute url, fragment sha256 hex)])`` for
         every wheel link on the page.
 
     Raises:
-        DistributionError: If the page cannot be fetched or parsed.
+        DistributionError: If the page cannot be fetched or parsed, or is
+            larger than the cap.
     """
     if not isinstance(package, str) or not package:
         raise DistributionError("a package name is required")
@@ -1500,7 +1524,7 @@ def _simple_page_links(
     page_url = f"{simple_url.rstrip('/')}/{quote(normalised)}"
     if not page_url.endswith("/"):
         page_url += "/"
-    response = _request("GET", page_url, access=access)
+    response = _request("GET", page_url, access=access, max_bytes=SIMPLE_PAGE_LIMIT)
     parser = _LinkParser()
     try:
         parser.feed(response.text)
@@ -1523,7 +1547,13 @@ def _download_wheel(
     pinned: str,
     access: HttpAccess,
 ) -> Path:
-    """Download one wheel link, checking its fragment and pinned sha256."""
+    """Download one wheel link, checking its fragment and pinned sha256.
+
+    The body is streamed and refused once it exceeds :data:`WHEEL_LIMIT`,
+    before the sha256 is computed: the download happens before any
+    verification, so an unbounded response is a way to exhaust the process
+    (and the scratch disk) with bytes no hash ever checks.
+    """
     parts = urlsplit(download_url)
     # Fragments are client-side only; do not send them on the request line.
     fetch_url = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
@@ -1533,6 +1563,7 @@ def _download_wheel(
         follow_redirects=True,
         access=access,
         credential_origin=page_url,
+        max_bytes=WHEEL_LIMIT,
     )
     actual_hash = hashlib.sha256(downloaded.content).hexdigest()
     expected_hash = _fragment_sha256(parts.fragment)
@@ -1874,9 +1905,9 @@ def build_channel_oci_layout(
     """Write an OCI image layout holding a channel index.
 
     The manifest has a config blob naming the channel and version and one
-    layer: the channel repository's tree (minus git metadata and the
-    maintainer's private ``.keys/``), whose ``channel.yaml.sig`` the server
-    verifies as usual.
+    layer: the channel repository's tree (minus git metadata, the
+    maintainer's private ``.keys/`` and any ``offered.json``, the server's
+    own state), whose ``channel.yaml.sig`` the server verifies as usual.
 
     Args:
         channel_root: The channel repository's root directory.
@@ -2008,8 +2039,11 @@ def _fetch_blob(
 ) -> bytes:
     """Download a blob and verify its size and digest.
 
-    The body is streamed and the download stops once it exceeds the
-    descriptor's size.
+    The body is streamed and the download stops once it exceeds the lesser
+    of the descriptor's size and :data:`BLOB_LIMIT`: the registry writes
+    the descriptor, so its declared size alone cannot bound the buffer —
+    a registry that declares a huge layer and streams data must be refused
+    by the absolute cap, not accommodated until the process dies.
     """
     digest = descriptor["digest"]
     response = _request(
@@ -2018,7 +2052,7 @@ def _fetch_blob(
         follow_redirects=True,
         access=access,
         scope=scope or _pull_scope(repository),
-        max_bytes=descriptor["size"],
+        max_bytes=min(descriptor["size"], BLOB_LIMIT),
     )
     data = response.content
     if len(data) != descriptor["size"]:

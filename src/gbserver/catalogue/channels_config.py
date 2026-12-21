@@ -56,6 +56,12 @@ PROJECT_CHANNEL_URI = "https://github.com/ibm-granite/granite-build.git"
 
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 
+#: A mirror ``from`` prefix that names a bare host — ``scheme://host`` or
+#: ``scheme://host:port``, no path.  A value may continue such a prefix
+#: with a port or a path, but with nothing else: ``https://registry.acme.io``
+#: must not match ``https://registry.acme.io.evil.example``.
+_BARE_HOST_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/]+")
+
 #: The fields an ``accepted_channels:`` entry may have.
 _ENTRY_FIELDS = frozenset({"name", "uri", "keys", "gate"})
 #: The fields a ``gate:`` may have.
@@ -154,7 +160,13 @@ class ChannelMirror:
     """One ``channel_mirrors:`` rule: serve a location from inside first.
 
     Attributes:
-        source: The prefix a git URI or a distribution base must start with.
+        source: The prefix a git URI or a distribution base must start with,
+            at a boundary: the value ends there, or continues it with ``/``
+            (a path segment) — or, when the prefix names a bare host, with
+            ``:`` (a port) or ``/``.  A ``from`` of
+            ``https://github.com/acme`` therefore rewrites
+            ``https://github.com/acme/channel.git`` but not
+            ``https://github.com/acme-tools/x.git``.
         target: The prefix it is rewritten to.
     """
 
@@ -296,7 +308,9 @@ def parse_channel_mirrors(raw: Optional[List[Any]]) -> List[ChannelMirror]:
     Each entry maps a ``from`` prefix — the start of a git URI, an OCI
     registry base or a PyPI index base — to a ``to`` prefix it is rewritten
     to, so a server behind a firewall can serve the same releases from an
-    internal mirror before trying the public location.
+    internal mirror before trying the public location.  A ``from`` prefix
+    matches only at a boundary (see :func:`_prefix_matches`), so a prefix
+    never captures another repository that merely shares its start.
 
     Args:
         raw: The list as loaded from YAML (None when absent).
@@ -335,22 +349,66 @@ def channel_mirrors() -> List[ChannelMirror]:
     return parse_channel_mirrors(catalogue_settings().channel_mirrors)
 
 
+def _prefix_matches(value: str, source: str) -> bool:
+    """Whether ``value`` starts with ``source`` at a boundary.
+
+    The prefix must end the value, or the value must continue it with a
+    ``/`` (a path segment boundary); a prefix that names a bare host (no
+    path of its own) may also be continued with ``:`` (a port).  Anything
+    else — ``https://github.com/acme`` matching
+    ``https://github.com/acme-tools/x.git``, say — is not the prefix's
+    location and is left alone.
+    """
+    if not source or not value.startswith(source):
+        return False
+    remainder = value[len(source) :]
+    if not remainder:
+        return True
+    if _BARE_HOST_RE.fullmatch(source):
+        return remainder[0] in (":", "/")
+    return remainder[0] == "/"
+
+
+def _git_prefix(value: str) -> str:
+    """The ``git+`` transport prefix of a location, ``""`` when it has none.
+
+    A git location may be written either way — the pip-style ``git+``
+    form the fetch layer speaks, or the plain human-facing form — and the
+    two spellings name the same repository, so mirror rules match them
+    the same (see :func:`mirror_candidates`).
+    """
+    return value[:4] if value[:4].lower() == "git+" else ""
+
+
 def mirror_candidates(value: str, mirrors: List[ChannelMirror]) -> List[str]:
     """The locations to try for ``value``: every mirror rewrite, then itself.
+
+    A git location matches a rule in its ``git+`` transport form exactly
+    as in its plain form: the prefix is normalised away on both sides
+    before matching, and a rewrite keeps the value's own ``git+`` prefix
+    (a ``to`` target that already carries one is used as written).  An
+    OCI or PyPI base never carries the prefix and matches as written.
 
     Args:
         value: A git URI, a distribution base or a channel index location.
         mirrors: The deployment's mirror rules.
 
     Returns:
-        The rewritten locations whose rule ``value`` matches, in rule order,
-        followed by ``value`` itself; duplicates are dropped.  A ``value``
-        no rule matches is returned as the only candidate.
+        The rewritten locations whose rule ``value`` matches at a boundary
+        (see :func:`_prefix_matches`), in rule order, followed by ``value``
+        itself; duplicates are dropped.  A ``value`` no rule matches is
+        returned as the only candidate.
     """
+    prefix = _git_prefix(value)
+    location = value[len(prefix) :]
     candidates: List[str] = []
     for mirror in mirrors:
-        if value.startswith(mirror.source) and mirror.source:
-            rewritten = mirror.target + value[len(mirror.source) :]
+        source = mirror.source[len(_git_prefix(mirror.source)) :]
+        if _prefix_matches(location, source):
+            target = mirror.target
+            if prefix and not _git_prefix(target):
+                target = prefix + target
+            rewritten = target + location[len(source) :]
             if rewritten not in candidates:
                 candidates.append(rewritten)
     if value not in candidates:

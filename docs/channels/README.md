@@ -97,11 +97,15 @@ current directory), ready to be filled in and released. It writes:
 
 With `--with-workflow` it also writes `.github/workflows/step-release.yml`
 under `DIR`, a GitHub Actions workflow that runs `gb step check` and
-`gb step release` when a tag is pushed or on manual dispatch, pushes the
-release tag the release creates and uploads the signed record as an
-artifact. The workflow holds no secret itself: it reads the PEM private
-key that signs the record from the repository's `GB_STEP_RELEASE_KEY`
-secret.
+`gb step release` when a `v*` marker tag is pushed (`v1`, `v2`, ...) or on
+manual dispatch, pushes the release tag the release creates and uploads
+the signed record as an artifact. The trigger is deliberately the plain
+`v*` form, never the release tags themselves: `gb step release` creates
+`<step>/v<version>` tags, and a run on one of those would fail
+`gb step check` with "tag already exists" (the check requires the release
+tag not to exist yet). The workflow holds no secret itself: it reads the
+PEM private key that signs the record from the repository's
+`GB_STEP_RELEASE_KEY` secret.
 
 The command refuses to overwrite anything that already exists, and runs
 without a gbserver.
@@ -360,15 +364,21 @@ channel_mirrors:
   - from: https://github.com/acme            # a git URI prefix
     to: https://git.internal.acme
   - from: https://registry.acme.io           # or a distribution base
-    to: http://registry.internal.acme:5000
+    to: https://registry.internal.acme:5000
 ```
 
 Each rule maps a `from` prefix — the start of a git URI, an OCI registry
 base, a PyPI index base or a channel's `oci+`/`pypi+` location — to a `to`
-prefix it is rewritten to. Every location the server fetches (a channel
+prefix it is rewritten to. A git URI matches in either spelling, `git+`
+transport form or plain: the prefix is normalised away before matching.
+Every location the server fetches (a channel
 index, a records location, a repository tree, a distribution) is tried
 through its matching mirror rewrites first, the listed location last; the
 rewrites change only where the bytes come from, never what verifies them.
+A `to` target follows the same URL policy as any fetch: plain HTTP is
+accepted only for `localhost` and `127.0.0.1`, so an internal mirror must
+be served over `https` (or `git+file`, for a git mirror on the same
+machine).
 
 ## Accepting channels
 
@@ -467,10 +477,19 @@ admission state and commit. The verified step trees land in the shared
 catalogue store, where step resolution finds them.
 
 A `range:` step entry is resolved to a concrete version list once, at the
-refresh of the index commit it belongs to: the list is pinned beside that
-commit's cached index tree (`offered.json`) and a later refresh of the same
-commit keeps it, so a tag pushed after the channel published the index
-changes nothing until the channel publishes a new one. A space's step
+refresh of the index commit it belongs to: the list is pinned as server
+state keyed by that commit (`offered/<commit>.json` under the channel's
+cache directory, outside the fetched index tree) and a later refresh of the
+same commit keeps it, so a tag pushed after the channel published the index
+changes nothing until the channel publishes a new one. The tags are listed
+through the `channel_mirrors:` rewrites like every other fetch; a repository
+no location can list leaves its step out of that refresh (reported, and
+retried on the next one) instead of failing the whole channel. An
+`offered.json`
+inside a fetched index tree — a git checkout, an OCI artifact or a wheel —
+is ignored (and excluded when a channel is packaged): the pinned list is
+the server's own record of what it resolved against the signed index, not
+something a repository or mirror supplies. A space's step
 resolution reads the pinned list of the index commit the space accepted and
 never contacts the step repository to list tags.
 
@@ -487,9 +506,12 @@ A version ends in one of five states: `admitted`, `pending`, `rejected`,
 - `gb channel withdraw NAME STEP VERSION --reason REASON` (admin) withdraws a
   version, recording the reason. The version must be one the channel offered,
   spelled canonically (`1.2.3`, not `01.2.3`): a withdrawal that would
-  silently miss its version is refused. A withdrawn version never comes
-  back: approval of a withdrawn version is refused. After withdrawing, the
-  command prints the builds on the server that used the withdrawn version
+  silently miss its version is refused. A version the index offers but that
+  was never processed (its release could not be fetched or verified, so it
+  never resolved) can be withdrawn all the same, so an operator can tombstone
+  a known-bad version they can see in the index. A withdrawn version never
+  comes back: approval of a withdrawn version is refused. After withdrawing,
+  the command prints the builds on the server that used the withdrawn version
   (see below).
 - `gb channel status NAME` (admin) prints the channel's cached index commit
   and every step version with its state, the reason a version is held for,

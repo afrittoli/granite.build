@@ -936,10 +936,17 @@ echo "$example"
 
 # No secret is written to the workflow: the private key that signs the
 # release record is read from the repository's GB_STEP_RELEASE_KEY secret.
-_WORKFLOW_TEMPLATE = r"""# Releases __STEP__ with gb's offline release tooling: it runs when a tag is
-# pushed or on manual dispatch (the "Run workflow" button), checks the step,
-# builds and signs the release record, pushes the release tag the release
-# creates and uploads the record as an artifact.
+_WORKFLOW_TEMPLATE = r"""# Releases __STEP__ with gb's offline release tooling: it runs when a v*
+# marker tag is pushed or on manual dispatch (the "Run workflow" button),
+# checks the step, builds and signs the release record, pushes the release
+# tag the release creates and uploads the record as an artifact.
+#
+# The trigger is deliberately the plain v* form, never the release tags
+# themselves: gb step release creates <step>/v<version> tags (for __STEP__,
+# __STEP__/v1.2.3), and a run on one of those would fail gb step check
+# with "tag already exists" (the check requires the release tag not to
+# exist yet). Bump the step's version, push a marker tag (v1, v2, ...),
+# and this workflow releases it.
 #
 # The private key that signs the record is never written to this file: it is
 # read from the repository's GB_STEP_RELEASE_KEY secret (an ECDSA P-256 key
@@ -1019,8 +1026,9 @@ def _render_scaffold(template: str, step: str, name: str) -> str:
     is_flag=True,
     default=False,
     help="Also write .github/workflows/step-release.yml, a GitHub Actions "
-    "workflow that runs gb step check and gb step release on tag pushes "
-    "and manual dispatch.",
+    "workflow that runs gb step check and gb step release when a v* marker "
+    "tag is pushed (never the <step>/v<version> release tags the release "
+    "itself creates) and on manual dispatch.",
 )
 def init(step_name, directory, with_workflow):
     """Scaffold a new step at <category>/<name>, ready to release.

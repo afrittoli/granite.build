@@ -5,6 +5,8 @@
 """The ``accepted_channels:`` server setting, its admission gate, and a
 space's ``channels:`` subscriptions."""
 
+import re
+
 import pytest
 
 from gbserver.catalogue.channels_config import (
@@ -573,14 +575,14 @@ def test_mirror_rule_errors():
 def test_mirror_candidates_rewrite_prefixes_then_the_original():
     mirrors = _mirrors(
         [
-            {"from": "https://registry.acme.io", "to": "http://reg.internal:5000"},
-            {"from": "https://", "to": "http://"},
+            {"from": "https://registry.acme.io", "to": "https://reg.internal:5000"},
+            {"from": "https://registry.acme.io/acme", "to": "https://deep.example"},
         ]
     )
     candidates = mirror_candidates("https://registry.acme.io/acme", mirrors)
     assert candidates == [
-        "http://reg.internal:5000/acme",
-        "http://registry.acme.io/acme",
+        "https://reg.internal:5000/acme",
+        "https://deep.example",
         "https://registry.acme.io/acme",
     ]
     # A value no rule matches comes back alone.
@@ -592,6 +594,103 @@ def test_mirror_candidates_rewrite_prefixes_then_the_original():
     assert mirror_candidates("https://x/y", same) == ["https://x/y"]
 
 
+def test_mirror_prefixes_match_only_at_a_boundary():
+    """A ``from`` prefix captures its own locations, not a longer name.
+
+    Without the boundary, a rule for ``https://github.com/acme`` would
+    also rewrite ``https://github.com/acme-tools/x.git`` to the mirror,
+    and a bare-host rule for ``https://registry.acme.io`` would capture
+    ``https://registry.acme.io.evil.example``: another repository's
+    fetches would silently go to the wrong mirror.
+    """
+    mirrors = _mirrors(
+        [{"from": "https://github.com/acme", "to": "https://git.internal/acme"}]
+    )
+    # The prefix's own repository, and the exact prefix itself: matched.
+    assert mirror_candidates("https://github.com/acme/channel.git", mirrors) == [
+        "https://git.internal/acme/channel.git",
+        "https://github.com/acme/channel.git",
+    ]
+    assert mirror_candidates("https://github.com/acme", mirrors) == [
+        "https://git.internal/acme",
+        "https://github.com/acme",
+    ]
+    # A name that merely shares the start: not matched.
+    assert mirror_candidates("https://github.com/acme-tools/x.git", mirrors) == [
+        "https://github.com/acme-tools/x.git"
+    ]
+
+    host = _mirrors(
+        [{"from": "https://registry.acme.io", "to": "https://reg.internal"}]
+    )
+    # A bare host continues with a port or a path.
+    assert mirror_candidates("https://registry.acme.io:5000/acme", host) == [
+        "https://reg.internal:5000/acme",
+        "https://registry.acme.io:5000/acme",
+    ]
+    assert mirror_candidates("https://registry.acme.io/acme", host)[0] == (
+        "https://reg.internal/acme"
+    )
+    # A host that merely shares the start is not the same host.
+    assert mirror_candidates("https://registry.acme.io.evil.example/x", host) == [
+        "https://registry.acme.io.evil.example/x"
+    ]
+
+    # A scheme alone is not a boundary: a ``https://`` rule rewrites
+    # nothing (it would capture every https location).
+    scheme = _mirrors([{"from": "https://", "to": "http://"}])
+    assert mirror_candidates("https://registry.acme.io/acme", scheme) == [
+        "https://registry.acme.io/acme"
+    ]
+
+
+def test_mirror_rules_match_a_git_prefixed_uri():
+    """A ``git+`` location matches a rule written without the prefix.
+
+    The channels README shows an accepted channel URI in the ``git+``
+    form next to a mirrors example whose ``from`` is the plain prefix, so
+    a rule must rewrite both spellings of the same repository: only the
+    transport prefix differs, and a rewrite keeps the value's own.
+    """
+    mirrors = _mirrors(
+        [{"from": "https://github.com/acme", "to": "https://git.internal/acme"}]
+    )
+    # The documented pair: a git+ channel URI, an unprefixed from:.
+    assert mirror_candidates("git+https://github.com/acme/channel.git", mirrors) == [
+        "git+https://git.internal/acme/channel.git",
+        "git+https://github.com/acme/channel.git",
+    ]
+    # The unprefixed spelling matches the same rule the same way.
+    assert mirror_candidates("https://github.com/acme/channel.git", mirrors) == [
+        "https://git.internal/acme/channel.git",
+        "https://github.com/acme/channel.git",
+    ]
+    # A from: written in the git+ form matches the plain spelling too.
+    prefixed = _mirrors(
+        [{"from": "git+https://github.com/acme", "to": "https://git.internal/acme"}]
+    )
+    assert mirror_candidates("https://github.com/acme/channel.git", prefixed) == [
+        "https://git.internal/acme/channel.git",
+        "https://github.com/acme/channel.git",
+    ]
+    # A to: target that already carries the git+ prefix is used as written.
+    local = _mirrors(
+        [{"from": "git+file:///repos/acme", "to": "git+file:///mirror/acme"}]
+    )
+    assert mirror_candidates("git+file:///repos/acme/steps", local) == [
+        "git+file:///mirror/acme/steps",
+        "git+file:///repos/acme/steps",
+    ]
+    # An OCI or PyPI base never carries the prefix and matches as written.
+    oci = _mirrors(
+        [{"from": "https://registry.example", "to": "https://reg.internal"}]
+    )
+    assert mirror_candidates("https://registry.example/acme", oci) == [
+        "https://reg.internal/acme",
+        "https://registry.example/acme",
+    ]
+
+
 def test_mirror_rules_are_read_from_the_settings():
     settings = GBServerDeploymentSettings(
         channel_mirrors=[{"from": "https://a", "to": "https://b"}]
@@ -600,3 +699,37 @@ def test_mirror_rules_are_read_from_the_settings():
         assert channel_mirrors() == [
             ChannelMirror(source="https://a", target="https://b")
         ]
+
+
+def test_the_readme_mirror_example_survives_the_url_policy():
+    """Every documented mirror target is a URL the fetch layer accepts.
+
+    Plain HTTP is refused off loopback by the URL policy every OCI and PyPI
+    fetch goes through, so a README example with an ``http://`` internal
+    mirror target would fail the first time an admin tried it: the example
+    must show an ``https`` target (or a loopback one).
+    """
+    from pathlib import Path
+
+    import yaml
+
+    from gbcommon.catalogue.distribution import _validate_url
+
+    readme = (
+        Path(__file__).resolve().parents[3] / "docs" / "channels" / "README.md"
+    ).read_text(encoding="utf-8")
+    blocks = [
+        yaml.safe_load(block)
+        for block in re.findall(r"```yaml\n(.*?)```", readme, re.DOTALL)
+    ]
+    mirrored = [
+        rule
+        for block in blocks
+        if isinstance(block, dict) and "channel_mirrors" in block
+        for rule in block["channel_mirrors"]
+    ]
+    assert mirrored, "the README must show a channel_mirrors example"
+    for rule in mirrored:
+        # A target the policy refuses would make the documented rule fail
+        # on first use; _validate_url raises DistributionError when it does.
+        _validate_url(rule["to"])

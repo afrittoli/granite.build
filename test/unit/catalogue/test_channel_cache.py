@@ -10,6 +10,7 @@ the channel repo carries its own key and its repositories' signer keys as
 ``keys/<fingerprint>.pem``, as the cache expects.
 """
 
+import json
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -98,6 +99,127 @@ def test_refresh_takes_an_exact_versions_list(tmp_path: Path) -> None:
     result = cache.refresh(accepted, [accepted])
 
     assert result.versions == {STEP: {"1.0.0": ADMITTED}}
+
+
+def test_a_range_entry_is_resolved_through_its_mirror(tmp_path: Path) -> None:
+    """A ``range:`` entry lists the step repo's tags through the mirrors.
+
+    Every other network read of the refresh applies ``channel_mirrors:``
+    rewrites; without the tag listing doing the same, a deployment whose
+    only route to a step repository is its mirror (the air-gap case the
+    setting exists for) could never refresh a channel that uses a
+    ``range:`` entry for it.
+    """
+    import shutil
+
+    from gbserver.catalogue.settings import override_catalogue_settings
+    from gbserver.types.deployment import GBServerDeploymentSettings
+
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    channel = release_channel(tmp_path)
+    commit = _publish(channel, step, {"range": ">=1,<2"})
+    # An internal mirror of the step repo, and the upstream repo gone:
+    # only the mirror's rewrite can serve the tags (and the releases).
+    mirror = tmp_path / "mirror-repo"
+    shutil.copytree(step.work, mirror)
+    shutil.rmtree(step.work)
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1,<2"})
+
+    settings = GBServerDeploymentSettings(
+        channel_mirrors=[{"from": step.uri, "to": f"git+file://{mirror}"}]
+    )
+    with override_catalogue_settings(settings):
+        result = cache.refresh(accepted, [accepted])
+
+    assert result.index_commit == commit
+    assert result.versions == {STEP: {"1.0.0": ADMITTED, "1.1.0": ADMITTED}}
+    assert cache.pinned_offered(channel.name, commit) == {STEP: ["1.0.0", "1.1.0"]}
+
+
+def test_an_unlistable_range_entry_does_not_abort_the_refresh(
+    tmp_path: Path, caplog
+) -> None:
+    """A step whose tags cannot be listed is left out, not fatal.
+
+    A release copy that cannot be fetched or verified is skipped and
+    retried on the next refresh; a ``range:`` entry whose repository
+    cannot be listed behaves the same way, instead of failing every other
+    repository's steps with it. A previously pinned list for an unchanged
+    commit is kept, so a repository that is unreachable only sometimes
+    never narrows what the channel offers.
+    """
+    import shutil
+
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    other = release_step(
+        tmp_path, step="eval/other", versions=("1.0.0",), key_stem="other"
+    )
+    channel = release_channel(tmp_path)
+    commit = channel.publish(
+        channel.index(
+            [
+                step.repository_entry(steps={STEP: {"range": ">=1,<2"}}),
+                other.repository_entry(steps={"eval/other": {"versions": ["1.0.0"]}}),
+            ]
+        ),
+        keys={
+            public_key_fingerprint(step.public_key.read_bytes()): step.public_key,
+            public_key_fingerprint(other.public_key.read_bytes()): other.public_key,
+        },
+    )
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1,<2"})
+
+    # The step repo is gone: its range cannot be resolved from anywhere.
+    # The refresh still succeeds, resolves the other repository's step and
+    # reports the unlistable one.
+    away = tmp_path / "away"
+    shutil.move(step.work, away)
+    with caplog.at_level("WARNING"):
+        result = cache.refresh(accepted, [accepted])
+
+    assert result.index_commit == commit
+    assert result.versions == {"eval/other": {"1.0.0": ADMITTED}}
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING"
+    ]
+    assert any(
+        f"cannot list the tags of {step.uri}" in message for message in warnings
+    ), warnings
+    # No pinned list was written for the unresolvable step; the resolution
+    # of an accepted index fails closed for it, never inventing versions.
+    assert cache.pinned_offered(channel.name, commit) == {"eval/other": ["1.0.0"]}
+
+    # The repository comes back (the same repo, moved away and back): the
+    # next refresh of the same commit resolves and pins its list, and the
+    # versions it offers are decided then — the earlier refresh decided
+    # nothing for the step.
+    shutil.move(away, step.work)
+    result = cache.refresh(accepted, [accepted])
+    assert result.versions == {
+        STEP: {"1.0.0": ADMITTED, "1.1.0": ADMITTED},
+        "eval/other": {"1.0.0": ADMITTED},
+    }
+    assert cache.pinned_offered(channel.name, commit) == {
+        STEP: ["1.0.0", "1.1.0"],
+        "eval/other": ["1.0.0"],
+    }
+
+    # The repository goes away again: the pinned list of the unchanged
+    # commit is kept — the refresh does not narrow what the index offers
+    # because a listing failed (the admitted versions are held instead,
+    # their records no longer being verifiable, which is the usual rule).
+    shutil.move(step.work, away)
+    result = cache.refresh(accepted, [accepted])
+    assert result.versions[STEP] == {"1.0.0": HELD, "1.1.0": HELD}
+    assert cache.pinned_offered(channel.name, commit) == {
+        STEP: ["1.0.0", "1.1.0"],
+        "eval/other": ["1.0.0"],
+    }
+    shutil.move(away, step.work)
 
 
 def test_bad_signature_keeps_the_old_index(tmp_path: Path) -> None:
@@ -533,6 +655,69 @@ def test_withdraw_refuses_a_version_the_channel_never_offered(
     assert cache.reasons(channel.name) == {}
 
 
+def test_withdraw_accepts_a_version_the_channel_offers_but_never_processed(
+    tmp_path: Path,
+) -> None:
+    """An offered version with no admission entry can be withdrawn.
+
+    A version whose release copy could not be fetched or verified is left
+    out of the admission state entirely, and a step whose only offered
+    version is such leaves no entry at all — but the channel *does* offer
+    them, and an operator must be able to tombstone a known-bad version
+    they can see in the index. The withdrawal records the state and the
+    reason exactly as for a processed version.
+    """
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    other = release_step(
+        tmp_path, step="eval/other", versions=("2.0.0",), key_stem="other"
+    )
+    channel = release_channel(tmp_path)
+    # 1.1.0's record is broken, so it is never admitted; eval/other's only
+    # version is broken too, so the step leaves no admission entry at all.
+    (step.work / STEP / "1.1.0.sig").write_text("not a signature", encoding="utf-8")
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "break the 1.1.0 record")
+    (other.work / "eval" / "other" / "2.0.0.sig").write_text(
+        "not a signature", encoding="utf-8"
+    )
+    git(other.work, "add", "-A")
+    git(other.work, "commit", "-q", "-m", "break the 2.0.0 record")
+    commit = channel.publish(
+        channel.index(
+            [
+                step.repository_entry(steps={STEP: {"versions": ["1.0.0", "1.1.0"]}}),
+                other.repository_entry(steps={"eval/other": {"versions": ["2.0.0"]}}),
+            ]
+        ),
+        keys={
+            public_key_fingerprint(step.public_key.read_bytes()): step.public_key,
+            public_key_fingerprint(other.public_key.read_bytes()): other.public_key,
+        },
+    )
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": ADMITTED}}
+
+    # A version with no admission entry: withdrawn through the pinned
+    # offered list, and the reason recorded.
+    cache.withdraw(channel.name, STEP, "1.1.0", "known bad")
+    assert cache.admission(channel.name)[STEP]["1.1.0"] == WITHDRAWN
+    assert cache.reasons(channel.name) == {f"{STEP}/1.1.0": "known bad"}
+
+    # A step with no admission entry at all, and no pinned list either
+    # (a cache written by an older server): withdrawn through the cached
+    # index entry's own versions list.
+    cache._offered_path(channel.name, commit).unlink()
+    cache.withdraw(channel.name, "eval/other", "2.0.0", "known bad too")
+    assert cache.admission(channel.name)["eval/other"] == {"2.0.0": WITHDRAWN}
+    assert cache.reasons(channel.name)[f"eval/other/2.0.0"] == "known bad too"
+
+    # A version the channel does not offer is still refused.
+    with pytest.raises(ChannelCacheError, match="never offered"):
+        cache.withdraw(channel.name, STEP, "9.9.9", "never distributed")
+
+
 def test_a_records_uri_is_fetched_through_its_git_transport(
     tmp_path: Path,
 ) -> None:
@@ -555,6 +740,44 @@ def test_a_records_uri_is_fetched_through_its_git_transport(
     result = cache.refresh(accepted, [accepted])
 
     assert result.versions == {STEP: {"1.0.0": ADMITTED}}
+
+
+def test_an_offered_list_inside_the_fetched_tree_is_ignored(
+    tmp_path: Path,
+) -> None:
+    """The pinned offered list is server state, never read from the tree.
+
+    A hostile mirror or index publisher can ship the genuine signed
+    ``channel.yaml`` together with an ``offered.json`` of its own; the
+    refresh must resolve and pin the offered versions itself (here: both
+    versions the signed index offers, not the planted list's one) and keep
+    the pinned list outside the fetched tree.
+    """
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    channel = release_channel(tmp_path)
+    # A planted list the fetched tree carries: a hostile suppression of one
+    # of the two versions the signed index offers.
+    planted = json.dumps({STEP: ["1.1.0"]})
+    (channel.work / "offered.json").write_text(planted, encoding="utf-8")
+    commit = _publish(channel, step, {"versions": ["1.0.0", "1.1.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+
+    result = cache.refresh(accepted, [accepted])
+
+    # Both index versions were offered and admitted, the planted list none
+    # of its own: the tree's file changed nothing.
+    assert result.versions == {STEP: {"1.0.0": ADMITTED, "1.1.0": ADMITTED}}
+    tree = cache.index_tree(channel.name, commit)
+    # The planted file is still in the fetched tree, ignored, and the
+    # server's pinned state lives outside it.
+    assert (tree / "offered.json").read_text(encoding="utf-8") == planted
+    assert not (tree / "offered.json").samefile(
+        cache._offered_path(channel.name, commit)
+    )
+    assert cache.pinned_offered(channel.name, commit) == {
+        STEP: ["1.0.0", "1.1.0"]
+    }
 
 
 def test_refresh_writes_the_index_before_the_admission_state(

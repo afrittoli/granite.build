@@ -20,7 +20,7 @@ import os
 import stat
 import tarfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 import yaml
@@ -396,6 +396,36 @@ def test_channel_wheel_requires_a_semver_version(tmp_path: Path) -> None:
         build_channel_wheel(root, _CHANNEL, "latest", tmp_path / "dist")
 
 
+def test_channel_packaging_excludes_the_offered_state(tmp_path: Path) -> None:
+    """An ``offered.json`` at the channel root is never published.
+
+    The offered-versions list is server state a refresh keeps outside the
+    fetched index tree and ignores there, so a packaged index (wheel or OCI
+    artifact) carries no copy of it either.
+    """
+    root = _channel_repo(tmp_path)
+    (root / "offered.json").write_text('{"eval/toy": ["9.9.9"]}', encoding="utf-8")
+
+    wheel = build_channel_wheel(root, _CHANNEL, "1.0.0", tmp_path / "dist")
+    with zipfile.ZipFile(wheel) as archive:
+        assert not any(name.endswith("/offered.json") for name in archive.namelist())
+    tree = unpack_channel_wheel(wheel, tmp_path / "unpacked")
+    assert not (tree / "offered.json").exists()
+
+    layout = build_channel_oci_layout(root, _CHANNEL, "1.0.0", tmp_path / "layout")
+    manifest = _layout_manifest(layout)
+    tree_digest = manifest["layers"][0]["digest"]
+    with tarfile.open(
+        fileobj=io.BytesIO(
+            (layout / "blobs" / "sha256" / tree_digest[7:]).read_bytes()
+        ),
+        mode="r:gz",
+    ) as archive:
+        assert not any(
+            member.name == "offered.json" for member in archive.getmembers()
+        )
+
+
 # ---------------------------------------------------------------------------
 # Publishing and fetching wheels
 
@@ -509,6 +539,46 @@ def test_fetch_wheel_refuses_an_unknown_project(tmp_path: Path) -> None:
     empty.mkdir()
     with PyPIServer(empty) as index:
         with pytest.raises(DistributionError, match="HTTP 404"):
+            fetch_wheel(index.simple_url, "acme-eval-toy", "1.2.0", tmp_path / "d")
+
+
+def test_a_simple_page_larger_than_the_cap_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A simple page over :data:`SIMPLE_PAGE_LIMIT` is refused, streamed.
+
+    The page is read before any wheel hash is known, so a hostile or
+    compromised index must not be able to exhaust the process with an
+    unbounded page: the fetch stops once the body passes the cap, instead
+    of buffering whatever the index serves.
+    """
+    monkeypatch.setattr(distribution, "SIMPLE_PAGE_LIMIT", 64)
+    # The project page is 256 bytes of body, over the patched cap.
+    with PyPIServer(
+        tmp_path / "dist", extra_files={"/simple/acme-eval-toy/": b"x" * 256}
+    ) as index:
+        with pytest.raises(DistributionError, match="larger than 64"):
+            fetch_wheel(index.simple_url, "acme-eval-toy", "1.2.0", tmp_path / "d")
+        with pytest.raises(DistributionError, match="larger than 64"):
+            fetch_latest_wheel(index.simple_url, "acme-eval-toy", tmp_path / "d")
+
+
+def test_a_wheel_larger_than_the_cap_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A wheel over :data:`WHEEL_LIMIT` is refused before its hash is read.
+
+    The download happens before the fragment or pinned sha256 is checked,
+    so an unbounded response would let a hostile index or mirror exhaust
+    the process (and the scratch disk) with bytes no hash ever verifies.
+    """
+    repo = _step_repo(tmp_path)
+    _record, record_json, signature, _public = _release(repo, tmp_path)
+    build_step_wheel(repo, record_json, signature, _CHANNEL, tmp_path / "dist")
+    monkeypatch.setattr(distribution, "WHEEL_LIMIT", 64)
+
+    with PyPIServer(tmp_path / "dist") as index:
+        with pytest.raises(DistributionError, match="larger than 64"):
             fetch_wheel(index.simple_url, "acme-eval-toy", "1.2.0", tmp_path / "d")
 
 
@@ -688,6 +758,175 @@ def test_pull_step_oci_rejects_a_wrong_layer_shape(
         pull_step_oci(
             "https://registry.example", "acme/eval-toy", "1.2.0", tmp_path / "pull"
         )
+
+
+def test_a_blob_larger_than_the_cap_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An OCI blob over :data:`BLOB_LIMIT` is refused while streaming.
+
+    Blobs are read before the record signature or the tree content hash
+    is checked, so a registry that streams an arbitrarily large body must
+    be refused by the absolute cap, not buffered until the process dies.
+    """
+    repo = _step_repo(tmp_path)
+    _record, record_json, signature, _public = _release(repo, tmp_path)
+    layout = build_step_oci_layout(
+        repo, record_json, signature, _CHANNEL, tmp_path / "layout"
+    )
+    registry = FakeRegistry()
+    serve(monkeypatch, registry)
+    push_oci(layout, "https://registry.example", "acme/eval-toy", "1.2.0")
+    # Every blob of the artifact (the config included) is larger than the
+    # patched cap, so the first fetch refuses.
+    monkeypatch.setattr(distribution, "BLOB_LIMIT", 64)
+
+    with pytest.raises(DistributionError, match="larger than 64"):
+        pull_step_oci(
+            "https://registry.example", "acme/eval-toy", "1.2.0", tmp_path / "pull"
+        )
+
+
+def test_a_blob_size_the_registry_declares_cannot_bound_the_buffer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A blob fetch is capped at the lesser of its size and the limit.
+
+    The manifest's descriptor size is the registry's own claim: a registry
+    that declares a huge layer and streams data must hit the absolute cap,
+    not be believed until the process dies buffering the layer.
+    """
+    repo = _step_repo(tmp_path)
+    _record, record_json, signature, _public = _release(repo, tmp_path)
+    layout = build_step_oci_layout(
+        repo, record_json, signature, _CHANNEL, tmp_path / "layout"
+    )
+    registry = FakeRegistry()
+    serve(monkeypatch, registry)
+    push_oci(layout, "https://registry.example", "acme/eval-toy", "1.2.0")
+    # The served manifest declares the tree layer at 1 GiB while the
+    # registry streams 4 KiB for it: over the patched cap either way, but
+    # only the cap (not the declared size) may bound the read.
+    manifest = _layout_manifest(layout)
+    tree_digest = manifest["layers"][0]["digest"]
+    registry.blobs[tree_digest] = b"x" * 4096
+    manifest["layers"][0]["size"] = 1024**3
+    manifest_bytes = json.dumps(
+        manifest, sort_keys=True, separators=(",", ":")
+    ).encode()
+    registry.blobs["sha256:" + hashlib.sha256(manifest_bytes).hexdigest()] = (
+        manifest_bytes
+    )
+    registry.manifests[("acme/eval-toy", "1.2.0")] = manifest_bytes
+    monkeypatch.setattr(distribution, "BLOB_LIMIT", 1024)
+
+    # "larger than 1024" (the cap refusing mid-stream), not "size
+    # mismatch" (the whole body having been buffered first).
+    with pytest.raises(DistributionError, match="larger than 1024"):
+        pull_step_oci(
+            "https://registry.example", "acme/eval-toy", "1.2.0", tmp_path / "pull"
+        )
+
+
+def _tar_member(
+    archive: tarfile.TarFile, name: str, kind: str, data: bytes = b""
+) -> None:
+    """Add one member of ``kind`` to a tar archive.
+
+    ``kind`` is one of ``file``, ``dir``, ``symlink``, ``hardlink``,
+    ``device`` or ``fifo``; a symlink points outside, a hardlink at
+    another member, a device at ``/dev/null``'s numbers.
+    """
+    info = tarfile.TarInfo(name)
+    info.mode = 0o644
+    if kind == "file":
+        archive.addfile(info, io.BytesIO(data))
+    elif kind == "dir":
+        info.type = tarfile.DIRTYPE
+        archive.addfile(info)
+    elif kind == "symlink":
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/passwd"
+        archive.addfile(info)
+    elif kind == "hardlink":
+        info.type = tarfile.LNKTYPE
+        info.linkname = "target/file"
+        archive.addfile(info)
+    elif kind == "device":
+        info.type = tarfile.CHRTYPE
+        info.devmajor = 1
+        info.devminor = 3
+        archive.addfile(info)
+    elif kind == "fifo":
+        info.type = tarfile.FIFOTYPE
+        archive.addfile(info)
+    else:  # pragma: no cover - the tests name the kinds above only
+        raise AssertionError(f"unknown member kind {kind!r}")
+
+
+def _tree_tar(members: list) -> bytes:
+    """A gzipped tar layer holding ``[(name, kind, data?)]`` members."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for member in members:
+            _tar_member(archive, *member)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("members", "message"),
+    [
+        ([("link", "symlink")], "symbolic links"),
+        ([("hard", "hardlink")], "hard links"),
+        ([("dev", "device")], "device files"),
+        ([("fifo", "fifo")], "device files"),
+        ([("dup", "file", b"one"), ("dup", "file", b"two")], "duplicate path"),
+        # A file where a parent directory is needed: the write phase
+        # cannot create it, and the unpack is refused (the outer handler
+        # reports the file that stands in the way).
+        (
+            [("parent", "file", b"one"), ("parent/child", "file", b"two")],
+            "cannot unpack tree layer",
+        ),
+    ],
+)
+def test_extract_tree_tar_rejects_unsafe_members(
+    tmp_path: Path, members: list, message: str
+) -> None:
+    """The tar layer unpack refuses every unsafe member kind.
+
+    The tar path is the one fed by remote OCI registries and mirrors —
+    arguably the riskiest unpack in the system — and the wheel tests do
+    not reach its own checks: the symlink/hardlink/device/special-file
+    rejection, the tar duplicate-path check, and a file standing where a
+    parent directory is needed. All members are validated before the
+    first byte is written, so a refused layer leaves nothing behind.
+    """
+    dest = tmp_path / "dest"
+    with pytest.raises(DistributionError, match=message):
+        distribution._extract_tree_tar(_tree_tar(members), dest)
+    assert not (tmp_path / "escape").exists()
+    assert not (tmp_path / "windows-escape").exists()
+
+
+def test_safe_target_refuses_a_path_through_a_symlink(tmp_path: Path) -> None:
+    """A member whose path crosses a symlink stays inside the destination.
+
+    ``_validate_member_name`` refuses ``..`` long before containment
+    matters, so the containment branch of ``_safe_target`` is reached
+    only through a symlink planted inside the destination: the resolved
+    target must still be within it, or the member is refused.
+    """
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    (dest / "link").symlink_to(outside)
+
+    with pytest.raises(DistributionError, match="extracts outside"):
+        distribution._safe_target(dest, PurePosixPath("link/file"), "link/file")
+    # Nothing was written through the symlink.
+    assert list(outside.iterdir()) == []
 
 
 def test_pull_refuses_plain_http_off_localhost(tmp_path: Path) -> None:
