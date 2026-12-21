@@ -26,6 +26,7 @@ from gbserver.asset.asset import Asset
 from gbserver.build.run import Run
 from gbserver.build.target import Target
 from gbserver.build.targetstep import TargetStep
+from gbserver.catalogue.step_sources import current_step_sources
 from gbserver.types.buildconfig import BuildTargetStepConfig, reject_host_file_uri
 from gbserver.types.buildevent import (
     BuildEvent,
@@ -623,17 +624,21 @@ class TargetStepRun(Run):
         for the space's own steps (legacy resolution),
         ``{"resolution": "file", "verified": false}`` for a step referenced
         outside the space (a ``file://`` path or a direct git URI), or
-        ``{"resolution": "builtin"}`` for a builtin.
+        ``{"resolution": "builtin"}`` for a builtin.  Either kind of record
+        also carries ``step_sources``: the step-sources policy in force
+        when the step resolved (``any`` or ``channels-only``).
         """
+        policy = current_step_sources()
         lineage = getattr(targetstep, "catalogue_lineage", None)
         if lineage:
+            record = {**lineage, "step_sources": policy}
             self.dispatch_event(
                 BuildEvent(
                     run_metadata=self.get_runmetadata(),
                     type=BuildEventType.STEP_METADATA_UPDATE_EVENT,
                     payload=StepMetadataUpdateEventPayload(
                         metadata_key="catalogue",
-                        metadata_value=json.dumps(lineage, sort_keys=True),
+                        metadata_value=json.dumps(record, sort_keys=True),
                     ),
                 )
             )
@@ -641,7 +646,7 @@ class TargetStepRun(Run):
         resolution = getattr(targetstep, "step_resolution", None)
         if not resolution:
             return
-        record = {"resolution": resolution}
+        record = {"resolution": resolution, "step_sources": policy}
         if resolution in ("space", "file"):
             record["verified"] = False
         self.dispatch_event(

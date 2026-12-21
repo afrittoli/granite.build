@@ -43,6 +43,7 @@ ServerMode = Literal["standalone", "shared"]
 CatalogueSpaceSteps = Literal["allow", "refuse"]
 CatalogueLocalRecipes = Literal["allow", "refuse"]
 CatalogueConfigCoercion = Literal["literal", "off"]
+CatalogueStepSources = Literal["channels-only", "any"]
 
 
 class GBServerDeploymentSettings(BaseModel):
@@ -137,6 +138,19 @@ class GBServerDeploymentSettings(BaseModel):
     migration aid, to be turned off by default and removed.  ``off``: no
     conversion happens."""
 
+    step_sources: Optional[CatalogueStepSources] = None
+    """Where a build's steps may come from.  ``channels-only``: a channel
+    reference (``space://steps/<channel>:<step>@<major>``, the ``gb``
+    channel included) or a builtin step; anything else — the space's own
+    steps, a ``file://`` path, a direct git URI — is refused at build
+    validation.  ``any``: no restriction beyond the other settings.  None
+    (the default) follows the deployment: ``any`` on a development,
+    standalone or local deployment, ``channels-only`` otherwise.  A space
+    may narrow it to ``channels-only`` with its space.yaml
+    ``step_sources:``; a space setting ``any`` under a ``channels-only``
+    system is refused at space load.  Read through
+    :mod:`gbserver.catalogue.step_sources`."""
+
     # Capabilities advertised to clients (they gate which APIs the CLI uses).
     build_update: bool = True
     build_events: bool = True
@@ -167,6 +181,7 @@ ENV_VARS: Dict[str, str] = {
     "catalogue_space_steps": "GBSERVER_CATALOGUE_SPACE_STEPS",
     "catalogue_local_recipes": "GBSERVER_CATALOGUE_LOCAL_RECIPES",
     "catalogue_config_coercion": "GBSERVER_CATALOGUE_CONFIG_COERCION",
+    "step_sources": "GBSERVER_STEP_SOURCES",
     "build_update": "GBSERVER_BUILD_UPDATE",
     "build_events": "GBSERVER_BUILD_EVENTS",
 }

@@ -24,3 +24,8 @@ class SpaceConfig(Config):
     cache at the index commits the space accepted; each is
     ``{name, priority, schedule, narrow}`` (see
     ``gbserver.catalogue.channels_config.parse_space_channels``)."""
+    step_sources: Optional[str] = Field(default=None)
+    """Narrows the server's step-sources policy to ``channels-only`` (a
+    channel reference or a builtin step only); setting ``any`` is refused
+    when the server's policy is ``channels-only`` (see
+    ``gbserver.catalogue.step_sources.space_step_sources``)."""

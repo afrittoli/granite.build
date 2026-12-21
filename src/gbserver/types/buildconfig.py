@@ -17,6 +17,7 @@ from gbcommon.uri.env import is_relative_env_uri
 from gbcommon.uri.space import GBSPACE_SCHEME, SPACE_SCHEME, STEPS_PREFIX, SpaceURI
 from gbcommon.uri.uri import URI, UndefinedSpaceVariable, missing_space_variables
 from gbserver.catalogue.settings import catalogue_settings
+from gbserver.catalogue.step_sources import CHANNELS_ONLY, current_step_sources
 from gbserver.types.artifact import ArtifactType
 from gbserver.types.config import Config
 from gbserver.types.constants import (
@@ -150,6 +151,89 @@ def space_steps_refusal(
         "(catalogue_space_steps: refuse); pin a channel that provides it "
         "and write space://steps/<channel>:<step>@<major>"
     )
+
+
+def _under_builtins(path: Optional[str]) -> bool:
+    """Whether ``path`` (a local path of a resolved/rendered URI) is a builtin's.
+
+    Args:
+        path: The path part of a URI, or None.
+
+    Returns:
+        True when ``path`` resolves under the server's builtins directory.
+    """
+    if not path:
+        return False
+    try:
+        Path(path).resolve().relative_to(CODE_GBSERVER_BUILTINS_DIR.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def step_sources_refusal(
+    uri: Optional[str], resolved: Optional[URI] = None
+) -> Optional[str]:
+    """The refusal for a step reference under ``step_sources: channels-only``.
+
+    The policy (the deployment's ``step_sources`` setting, narrowed by the
+    space's) allows a channel reference — a qualified
+    ``space://steps/<channel>:<step>@<major>``, the default ``gb`` channel
+    included — and a builtin step; every other step URI (the space's own
+    steps, a ``file://`` path, a direct git URI) is refused at build
+    validation, with an error naming the URI and the policy.  Like
+    :func:`space_steps_refusal`, the reference is rendered first, with the
+    same ``fill_template`` the resolver applies, so a template cannot hide
+    what the check sees.
+
+    Args:
+        uri: The step reference as written in the build.yaml.
+        resolved: The URI the reference resolved to, when the caller has
+            it; an unqualified ``space://steps/<step>`` is decided only
+            then (a builtin is allowed).  Without it such a reference is
+            left to the caller's resolved pass (None returned); a
+            ``file://`` or git reference is refused either way.
+
+    Returns:
+        The error message, or ``None`` when the reference is allowed (or
+        deferred to the resolved pass).
+    """
+    if current_step_sources() != CHANNELS_ONLY:
+        return None
+    if not uri:
+        return None
+    rendered = fill_template(uri, URI.get_space_config(), True)
+    parsed = urlparse(rendered, FILE_SCHEME)
+    refusal = (
+        f"step_uri '{uri}': refused by the step_sources policy "
+        f"({CHANNELS_ONLY}); a step must be a channel reference "
+        "(space://steps/<channel>:<step>@<major>), the gb channel, or a "
+        "builtin step"
+    )
+    if parsed.scheme in (SPACE_SCHEME, GBSPACE_SCHEME):
+        after = ""
+        for scheme in (SPACE_SCHEME, GBSPACE_SCHEME):
+            prefix = f"{scheme}://{STEPS_PREFIX}"
+            if rendered.startswith(prefix):
+                after = rendered[len(prefix) :]
+                break
+        if after and ":" in after.split("/")[0]:
+            return None  # a channel reference, the gb channel included
+        # An unqualified reference (or not a steps/ one): a builtin, or a
+        # step a recipe pin served from a channel, is allowed.
+        if SpaceURI.catalogue_lineage(rendered) is not None:
+            return None
+        if resolved is None:
+            return None  # decided by the caller's resolved pass
+        if _under_builtins(urlparse(str(resolved)).path):
+            return None  # a builtin step
+        return refusal
+    if parsed.scheme == FILE_SCHEME:
+        if _under_builtins(parsed.path):
+            return None  # a builtin step (the default gbstep URI too)
+        return refusal
+    # Any other scheme (git, https, ...): never a channel or a builtin.
+    return refusal
 
 
 #: The tags that open Jinja syntax (expression, statement, comment).

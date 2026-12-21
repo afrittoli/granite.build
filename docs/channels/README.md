@@ -305,6 +305,37 @@ the space's `space.yaml` subscribes to it; without it, every subscription
 whose schedule is due. The command needs an admin of the space or a
 super-admin. The space records the accepted index commit and the time of the
 update for each channel.
+
+## Step sources
+
+The `step_sources` policy decides where a build's steps may come from:
+
+- `channels-only`: a step URI must be a channel reference
+  (`space://steps/<channel>:<step>@<major>`, the default `gb` channel
+  included) or a builtin step (the `command` step, the default gbstep).
+  Anything else — the space's own steps, a `file://` path, a direct
+  `git://` URI — is refused at build validation, with an error naming the
+  URI and the policy.
+- `any`: no restriction beyond the other settings.
+
+The server sets it with the `step_sources` deployment setting (env
+`GBSERVER_STEP_SOURCES`). Left unset, the default follows the deployment:
+`any` on a development, standalone or local deployment, `channels-only`
+otherwise (a shared or production server).
+
+A space may narrow the policy with a `step_sources: channels-only` setting
+in its `space.yaml`; a space setting `any` under a `channels-only` system
+is refused when the space is loaded, with an error naming the policy.
+Every step's lineage records the policy that was in force when it
+resolved (`step_sources: any` or `channels-only`).
+
+Production deployments should use `channels-only`: every step a build
+runs then comes from a channel the deployment accepted (verified against
+its release record) or from the builtins the server ships. Unreleased
+steps — one still being developed, not yet cut as a release — are tested
+on a development server, where the `any` policy admits them by `git://`
+URI, by `file://` path, or with the CLI's `--with-step` override.
+
 ## Lock files
 
 A recipe refers to steps by reference, `<namespace>:<step>@<major>`, where the
