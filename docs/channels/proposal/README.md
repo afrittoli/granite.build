@@ -709,6 +709,8 @@ db-backed spaces (#698) exist so that builds run with no git access; serving ste
 
 Seven phases are built in the MVP, on the `channels-mvp` branch; the framework steps and prod come next. Each phase leaves the repo working.
 
+The MVP demonstrates the design; it does not run in production as it is. Once the design is approved, a separate plan takes production from today to channels in incremental steps: the code still to write, migrating the framework steps, moving spaces onto channel subscriptions, and naming who owns each role (gate review, the `gb` channel, internal channels).
+
 | Phase | Delivers | Done when | Status |
 | --- | --- | --- | --- |
 | CH-1. Step release and bump checks | The definition format with `version`; the contract-diff tool and the bump rules; `gb step check` and `gb step release`; the signed record format (canonical JSON, ECDSA P-256); path-prefixed annotated tags; the content hash over the step tree and declared shared files | A step in a scratch repo is checked, released and signed, and a bump lower than the contract requires is refused | Done in the MVP |
@@ -816,6 +818,7 @@ Risks:
 - **The gate is owned by system admins in the MVP.** An approval means “admitted on this system”, not a content review. Consequence: an admin could admit unreviewed content. Mitigation: admission is a recorded, named action, every refresh rechecks admitted versions against the current trusted keys, and lineage shows what verified. A separate security role may come later.
 - **Refresh cost.** A refresh fetches the channel repository and the tree of every newly offered version. On a cold system, the first refresh of a large channel delays the first available step. Mitigation: the cache is shared across spaces and filled at refresh, not per build.
 - **Drift is real today.** The contract checks may show that variants of a step take different config. Those become separate definitions or a definition with a wider schema; the count is unknown until the checks run on the framework steps.
+- **An older index is accepted.** A refresh takes any channel index that verifies, so a mirror or registry can serve an older signed index, or keep serving one past its time, and the server does not notice. Mitigation to design: the new git commit must descend from the accepted one, and `channel.yaml` carries a version that only increases and an expiry for OCI and PyPI locations. TUF covers this together with key rotation, revocation and thresholds, and is the candidate for the index.
 - **Recipes are unsigned in the MVP.** A private recipe repo relies on space credentials, and a recipe’s requirements and lock are checked against channel content, but nothing ties a recipe file to its author. Consequence: whoever can write the recipe repo chooses what the recipe runs, within what the space can resolve. Recipe signing is follow-up work.
 
 Resolved by the channels work:
