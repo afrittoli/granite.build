@@ -58,19 +58,39 @@ def _is_development(settings) -> bool:
     return str(settings.deployment_name or "").strip().upper() in _DEVELOPMENT_NAMES
 
 
+def is_development_deployment(settings=None) -> bool:
+    """Whether the deployment in force (or ``settings``) is a development one.
+
+    A development, standalone or local deployment (see :func:`_is_development`
+    for what counts).  Other catalogue code reads this to relax a production
+    rule for development servers only — a channel accepted without a pinned
+    signer, say — so the relaxation follows the deployment, not a second
+    setting.
+
+    Args:
+        settings: The deployment settings to read; None (the default) reads
+            the settings in force through
+            :func:`gbserver.catalogue.settings.catalogue_settings`.
+
+    Returns:
+        True when the deployment is a development, standalone or local one.
+    """
+    return _is_development(settings if settings is not None else catalogue_settings())
+
+
 def system_step_sources() -> str:
     """The system policy: the ``step_sources`` setting, or the deployment's default.
 
     Returns:
         :data:`ANY` or :data:`CHANNELS_ONLY`.  The setting wins when set;
         otherwise the default is ``any`` on a development, standalone or
-        local deployment (:meth:`_is_development`) and ``channels-only``
-        otherwise.
+        local deployment (:func:`is_development_deployment`) and
+        ``channels-only`` otherwise.
     """
     settings = catalogue_settings()
     if settings.step_sources:
         return settings.step_sources
-    return ANY if _is_development(settings) else CHANNELS_ONLY
+    return ANY if is_development_deployment(settings) else CHANNELS_ONLY
 
 
 def space_step_sources(raw: Optional[str]) -> str:

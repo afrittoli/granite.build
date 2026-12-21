@@ -8,7 +8,12 @@ A *channel* is a repository a catalogue comes through, signed with keys the
 server configures.  The deployment's ``accepted_channels:`` list (YAML only)
 names every channel the server accepts, the public key fingerprints allowed
 to sign its ``channel.yaml``, and the gate that decides how its new versions
-are admitted on refresh.  A space subscribes to accepted channels with a
+are admitted on refresh.  Every entry must pin its signer: a channel
+accepted without a pinned signer public key fingerprint is refused, unless
+the server is a development one (see
+:func:`gbserver.catalogue.step_sources.is_development_deployment`), where it
+is accepted with a warning and its index verifies against the keys its own
+repository carries.  A space subscribes to accepted channels with a
 ``channels:`` list of its space.yaml::
 
     accepted_channels:
@@ -40,6 +45,10 @@ from gbcommon.catalogue.signing import FINGERPRINT_RE
 from gbserver.catalogue.semver_range import Range, parse_version
 from gbserver.catalogue.semver_range import parse as parse_range
 from gbserver.catalogue.settings import catalogue_settings
+from gbserver.catalogue.step_sources import is_development_deployment
+from gbserver.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 #: The URI of the project channel: the only channel that may be configured
 #: under the reserved ``gb`` name.  A placeholder until the channel exists.
@@ -92,7 +101,9 @@ class AcceptedChannel:
         name: The channel's namespace.
         uri: The channel repository's URI.
         keys: Fingerprints of the public keys allowed to sign the channel's
-            ``channel.yaml``.
+            ``channel.yaml`` — the pinned signer.  Empty only on a
+            development server, which accepts the channel with a warning
+            and verifies its index against the keys its repository carries.
         gate: How the channel's new versions are admitted.
     """
 
@@ -181,11 +192,19 @@ def admit_decision(
     return "pending" if gate.manual_approval else "reject"
 
 
-def parse_accepted_channels(raw: Optional[List[Any]]) -> List[AcceptedChannel]:
+def parse_accepted_channels(
+    raw: Optional[List[Any]], development: Optional[bool] = None
+) -> List[AcceptedChannel]:
     """Validate the ``accepted_channels:`` list of a deployment config.
 
     Args:
         raw: The list as loaded from YAML (None when absent).
+        development: Whether the server accepting the channels is a
+            development one; None (the default) reads it from the settings
+            in force (:func:`is_development_deployment`).  An entry without
+            a pinned signer — an empty or absent ``keys`` list — is refused
+            on a production server and accepted, with a warning logged, on
+            a development one.
 
     Returns:
         The accepted channels, in order.
@@ -195,9 +214,13 @@ def parse_accepted_channels(raw: Optional[List[Any]]) -> List[AcceptedChannel]:
             holds an unknown field, or an entry breaks one of the rules:
             names are channel namespaces and unique, URIs unique, the
             reserved ``gb`` name only names the project channel, keys are
-            public key fingerprints (64 lowercase hex characters).  Every
-            message names the entry and the field.
+            public key fingerprints (64 lowercase hex characters), and
+            every channel pins at least one signer fingerprint unless the
+            server is a development one.  Every message names the entry
+            and the field.
     """
+    if development is None:
+        development = is_development_deployment()
     channels: List[AcceptedChannel] = []
     names: Dict[str, str] = {}
     uris: Dict[str, str] = {}
@@ -225,6 +248,22 @@ def parse_accepted_channels(raw: Optional[List[Any]]) -> List[AcceptedChannel]:
                 f"{PROJECT_CHANNEL_URI!r}, or not at all"
             )
         gate = _check_gate(item.get("gate"), where)
+        if not keys:
+            if development:
+                logger.warning(
+                    "%s: keys: no signer public key or fingerprint is "
+                    "pinned; accepted because this is a development server "
+                    "(the channel's index verifies against the keys its "
+                    "own repository carries)",
+                    where,
+                )
+            else:
+                raise ValueError(
+                    f"{where}: keys: no signer public key or fingerprint is "
+                    "pinned; a production server refuses a channel whose "
+                    "signer is not pinned (a development server accepts "
+                    "it, with a warning)"
+                )
         names[name] = uri
         uris[uri] = name
         channels.append(AcceptedChannel(name=name, uri=uri, keys=keys, gate=gate))
@@ -363,18 +402,28 @@ def _check_uri(value: Any, where: str) -> str:
 
 
 def _check_keys(value: Any, where: str) -> Tuple[str, ...]:
-    if (
-        not isinstance(value, (list, tuple))
-        or not value
-        or not all(isinstance(key, str) for key in value)
+    """The pinned signer fingerprints; () when the entry pins none.
+
+    An empty or absent list is returned as ``()``: whether a channel may be
+    accepted without a pinned signer is the deployment's call (see
+    :func:`parse_accepted_channels`), not the field's.  Every fingerprint
+    listed must be in the form :func:`public_key_fingerprint` produces, so a
+    typo'd or mis-spelled key is refused here, not at the first refresh.
+
+    Raises:
+        ValueError: If ``value`` is not a list of strings, or a fingerprint
+            is not 64 lowercase hex characters.
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)) or not all(
+        isinstance(key, str) for key in value
     ):
         raise ValueError(
-            f"{where}: keys must list at least one public key fingerprint "
-            f"(64 lowercase hex characters), got {value!r}"
+            f"{where}: keys must list public key fingerprints (64 "
+            f"lowercase hex characters), got {value!r}"
         )
     for key in value:
-        # The same format public_key_fingerprint produces, so a typo'd or
-        # mis-spelled key is refused here, not at the first refresh.
         if not FINGERPRINT_RE.fullmatch(key):
             raise ValueError(
                 f"{where}: keys: every fingerprint must be 64 lowercase hex "

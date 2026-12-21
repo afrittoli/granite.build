@@ -29,8 +29,11 @@ ACME = {
 
 
 def _accepted(**entry) -> AcceptedChannel:
-    """Parse one entry, alone."""
-    return parse_accepted_channels([{**ACME, **entry}])[0]
+    """Parse one entry, alone, on a production server (unless told otherwise)."""
+    development = entry.pop("_development", False)
+    return parse_accepted_channels(
+        [{**ACME, **entry}], development=development
+    )[0]
 
 
 def _reason(entry: dict) -> str:
@@ -111,9 +114,9 @@ def test_invalid_uri():
         assert "uri must not hold whitespace or backslashes" in _reason({"uri": bad})
 
 
-def test_keys_non_empty():
-    for bad in (None, [], "ab" * 32, [7]):
-        assert "keys must list at least one" in _reason({"keys": bad})
+def test_keys_must_list_fingerprints():
+    for bad in ("ab" * 32, [7]):
+        assert "keys must list public key fingerprints" in _reason({"keys": bad})
 
 
 def test_keys_fingerprint_format():
@@ -130,6 +133,34 @@ def test_keys_fingerprint_format():
         "ab" * 31 + "g",
     ):
         assert "every fingerprint must be 64 lowercase hex" in _reason({"keys": [bad]})
+
+
+def test_a_channel_without_a_pinned_signer_is_refused_on_production():
+    # No pinned signer public key or fingerprint: a production server
+    # refuses the channel outright.
+    for bad in (None, []):
+        reason = _reason({"keys": bad})
+        assert "no signer public key or fingerprint is pinned" in reason
+        assert "development server" in reason
+    # The same entry with a pinned key is accepted.
+    assert _accepted().keys == ("ab" * 32,)
+
+
+def test_a_channel_without_a_pinned_signer_is_allowed_on_development(caplog):
+    # On a development server the channel is accepted with empty keys —
+    # and the allowance is loud: a warning names the entry.
+    with caplog.at_level("WARNING"):
+        channel = _accepted(keys=[], _development=True)
+    assert channel.keys == ()
+    absent = {key: value for key, value in ACME.items() if key != "keys"}
+    assert parse_accepted_channels([absent], development=True)[0].keys == ()
+    warnings = [
+        record.message
+        for record in caplog.records
+        if "no signer public key or fingerprint is pinned" in record.message
+    ]
+    assert len(warnings) == 2, caplog.records
+    assert "accepted_channels entry 'acme'" in warnings[0]
 
 
 def test_duplicate_name():
@@ -193,12 +224,23 @@ def test_setting_accessor():
                 name="acme", uri=ACME["uri"], keys=("ab" * 32,)
             )
         ]
-    settings = GBServerDeploymentSettings(
-        accepted_channels=[{"name": "gb", "keys": []}]
+    # A channel without a pinned signer is refused on a production server
+    # and accepted, with empty keys, on a development one (the default
+    # standalone settings are a development server).
+    unpinned = {"name": "acme", "uri": ACME["uri"], "keys": []}
+    production = GBServerDeploymentSettings(
+        mode="shared", deployment_name="prod", accepted_channels=[unpinned]
     )
-    with override_catalogue_settings(settings):
-        with pytest.raises(ValueError, match="keys"):
+    with override_catalogue_settings(production):
+        with pytest.raises(
+            ValueError, match="no signer public key or fingerprint is pinned"
+        ):
             accepted_channels()
+    development = GBServerDeploymentSettings(accepted_channels=[unpinned])
+    with override_catalogue_settings(development):
+        assert accepted_channels() == [
+            AcceptedChannel(name="acme", uri=ACME["uri"], keys=())
+        ]
 
 
 # semver_range ------------------------------------------------------------

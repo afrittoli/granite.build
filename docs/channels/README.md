@@ -17,6 +17,18 @@ This document describes what exists in the code today. The format modules are
 server's cache and admission state). Working demo indexes sit in
 [`demo/catalogue/channels/`](../../demo/catalogue/channels/).
 
+## Scope
+
+The MVP targets **sharing steps between teams inside one organisation**: a
+deployment accepts the channels its organisation maintains, pins their signing
+keys, and gates what its spaces take from them. The design is deliberately
+prepared for a public marketplace — signed indexes, pinned signer keys per
+repository, per-version release records with content hashes, and an admission
+gate with withdrawal — but the MVP runs no hosted registry of its own, and
+publishing to public registries is refused. A deployment that wants to share
+beyond its organisation is expected to host its own gbserver and accept
+channels explicitly, until a marketplace exists.
+
 ## Roles
 
 Four roles share the work.
@@ -217,6 +229,16 @@ fingerprint allowed to sign the channel's `channel.yaml`, and a `gate`.
 Channel names and URIs are unique across the setting. The reserved name `gb`
 may only be configured for the project channel.
 
+The `keys` list is the deployment's **pinned signer** for the channel, and
+pinning one is required: accepting a channel without a pinned signer public
+key or fingerprint is refused on a production server. A development server
+(a standalone server, or one whose deployment name is a development one — the
+same rule the `step_sources` policy follows) accepts it instead, logging a
+warning, and verifies the channel's index against the keys its own repository
+carries: a trust-on-first-use arrangement for local experimentation, never
+for a shared deployment. `gb channel status` prints `signer not pinned` for
+such a channel, so the relaxation never reads as a configured pin.
+
 ### The gate
 
 The gate decides how a new step version of the channel is admitted on
@@ -257,6 +279,18 @@ is left out and retried on the next refresh. A version already in the
 admission state keeps its state, so a pending version stays pending until
 approved.
 
+Every refresh also re-checks what it already admitted: each `admitted`
+version's release record is fetched and verified again, against the keys the
+freshly verified index trusts for its repository. Trust changes — a signer
+key rotated, a record rewritten, a key the channel repo no longer carries —
+and a version that no longer verifies moves to the `held` state, with the
+reason recorded beside the admission state. The refresh reports every held
+version (`gb channel refresh` prints each one with its reason), and
+`gb channel status` shows them. A held version is not admitted (no step
+resolution serves it) and not withdrawn (a withdrawal is terminal): it stays
+held until an approval re-verifies it, and a refresh never restores one on
+its own.
+
 Any failure before the index is recorded keeps the previous cached index,
 admission state and commit. The verified step trees land in the shared
 catalogue store, where step resolution finds them.
@@ -271,18 +305,23 @@ never contacts the step repository to list tags.
 
 ### Approve, withdraw, status
 
-A version ends in one of four states: `admitted`, `pending`, `rejected` or
-`withdrawn`.
+A version ends in one of five states: `admitted`, `pending`, `rejected`,
+`withdrawn` or `held`.
 
 - `gb channel approve NAME STEP VERSION` (admin) approves a pending or
-  rejected version, moving it to `admitted`.
+  rejected version, moving it to `admitted`. Approving a **held** version
+  re-verifies its release record first — against the channel's cached index
+  and the keys it carries — and refuses, with the reason, while the record
+  still does not verify; an approval is the only way back from `held`.
 - `gb channel withdraw NAME STEP VERSION --reason REASON` (admin) withdraws a
   version, recording the reason. The version must be one the channel offered,
   spelled canonically (`1.2.3`, not `01.2.3`): a withdrawal that would
   silently miss its version is refused. A withdrawn version never comes
   back: approval of a withdrawn version is refused.
 - `gb channel status NAME` (admin) prints the channel's cached index commit
-  and every step version with its state.
+  and every step version with its state, the reason a version is held for,
+  and `signer not pinned` when the deployment accepted the channel without a
+  pinned signer (a development server only).
 
 These commands call the server's admin REST API and need a super-admin token.
 ## Spaces
