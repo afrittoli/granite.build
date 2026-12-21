@@ -161,7 +161,7 @@ PY
 }
 
 # subscribe_channels NAME... -- set the space's channels: list to the named
-# channels (a bare subscription each: no priority, schedule or narrowing).
+# channels (a bare subscription each: no schedule or narrowing).
 subscribe_channels() {
   local space="$(bash "$DEMO_BIN/demo-server" space-dir)/space.yaml"
   [[ $# -gt 0 ]] || die "subscribe_channels needs a channel name"

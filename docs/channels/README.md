@@ -581,7 +581,6 @@ A space subscribes to accepted channels with a `channels:` list in its
 ```yaml
 channels:                           # a space.yaml
   - name: acme
-    priority: 10
     schedule: "@daily"
     narrow:
       steps: [train, evaluate]
@@ -591,7 +590,6 @@ channels:                           # a space.yaml
 
 Each subscription names an accepted channel and may hold:
 
-- `priority`: an integer, unique among the space's subscriptions.
 - `schedule`: when the channel is refreshed for the space. Without a cron
   library only the `@hourly`, `@daily` and `@weekly` names are understood;
   any other schedule is refused. A subscription without a schedule is always

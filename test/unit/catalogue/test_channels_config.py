@@ -416,7 +416,6 @@ def test_space_subscription():
         [
             {
                 "name": "acme",
-                "priority": 10,
                 "schedule": "0 6 * * *",
                 "narrow": {
                     "steps": ["train", "evaluate"],
@@ -426,7 +425,6 @@ def test_space_subscription():
         ]
     )
     assert channel.name == "acme"
-    assert channel.priority == 10
     assert channel.schedule == "0 6 * * *"
     assert channel.narrow is not None
     assert channel.narrow.steps == ("train", "evaluate")
@@ -436,7 +434,6 @@ def test_space_subscription():
 
 def test_space_minimal_subscription():
     (channel,) = _space([{"name": "acme"}])
-    assert channel.priority is None
     assert channel.schedule == ""
     assert channel.narrow is None
 
@@ -463,31 +460,26 @@ def test_space_unknown_field():
 
 
 def test_space_name_required():
-    assert "name must be a channel name" in _space_reason({"priority": 1})
+    assert "name must be a channel name" in _space_reason({})
 
 
 def test_space_name_must_be_accepted():
-    assert "not an accepted channel" in _space_reason(
-        {"name": "other", "priority": 1}
-    )
+    assert "not an accepted channel" in _space_reason({"name": "other"})
     # With no channel accepted, every name is refused.
     assert "not an accepted channel" in _space_reason(
         {"name": "acme"}, accepted=[]
     )
 
 
-def test_space_unique_priorities():
-    with pytest.raises(ValueError, match="priority: 1 is already used"):
-        _space([{"name": "acme", "priority": 1}, {"name": "acme", "priority": 1}])
-    # Priorities left unset never collide.
+def test_space_duplicate_names():
+    # Two subscriptions may name the same channel.
     assert len(_space([{"name": "acme"}, {"name": "acme"}])) == 2
 
 
-def test_space_priority_type():
-    for bad in ("1", 1.5, True):
-        assert "priority must be an integer" in _space_reason(
-            {"name": "acme", "priority": bad}
-        )
+def test_space_priority_refused():
+    assert "unknown field 'priority'" in _space_reason(
+        {"name": "acme", "priority": 1}
+    )
 
 
 def test_space_schedule():

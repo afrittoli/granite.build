@@ -22,7 +22,7 @@ class SpaceConfig(Config):
     channels: Optional[List[Dict[str, Any]]] = Field(default=None)
     """The channels the space subscribes to, served from the server's channel
     cache at the index commits the space accepted; each is
-    ``{name, priority, schedule, narrow}`` (see
+    ``{name, schedule, narrow}`` (see
     ``gbserver.catalogue.channels_config.parse_space_channels``)."""
     step_sources: Optional[str] = Field(default=None)
     """Narrows the server's step-sources policy to ``channels-only`` (a

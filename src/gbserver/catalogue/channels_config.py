@@ -28,7 +28,6 @@ repository carries.  A space subscribes to accepted channels with a
 
     channels:                           # a space.yaml
       - name: acme
-        priority: 10
         schedule: "0 6 * * *"
         narrow:
           steps: [train, evaluate]
@@ -67,7 +66,7 @@ _ENTRY_FIELDS = frozenset({"name", "uri", "keys", "gate"})
 #: The fields a ``gate:`` may have.
 _GATE_FIELDS = frozenset({"auto_admit", "manual_approval", "checks", "hold_majors"})
 #: The fields a ``channels:`` entry of a space.yaml may have.
-_SUBSCRIPTION_FIELDS = frozenset({"name", "priority", "schedule", "narrow"})
+_SUBSCRIPTION_FIELDS = frozenset({"name", "schedule", "narrow"})
 #: The fields a ``narrow:`` may have.
 _NARROW_FIELDS = frozenset({"steps", "caps"})
 #: The fields a ``channel_mirrors:`` entry may have.
@@ -141,8 +140,6 @@ class SpaceChannel:
 
     Attributes:
         name: The accepted channel's name.
-        priority: The channel's priority among the space's subscriptions;
-            None when the space does not set one.
         schedule: When the channel is refreshed (a cron expression the
             server reads elsewhere); empty when unset.
         narrow: The steps subscribed to, and their version caps; None when
@@ -150,7 +147,6 @@ class SpaceChannel:
     """
 
     name: str
-    priority: Optional[int] = None
     schedule: str = ""
     narrow: Optional[Narrow] = None
 
@@ -451,13 +447,11 @@ def parse_space_channels(
 
     Raises:
         ValueError: If the list is not a list, an entry is not a mapping or
-            holds an unknown field, its name is missing or not an accepted
-            channel, or two entries set the same priority.  Every message
-            names the entry and the field.
+            holds an unknown field, or its name is missing or not an
+            accepted channel.  Every message names the entry and the field.
     """
     accepted_names = {channel.name for channel in accepted}
     subscriptions: List[SpaceChannel] = []
-    priorities: Dict[int, str] = {}
     for index, item in enumerate(_entries(raw, "channels")):
         where = f"channels entry {_label(item, index)!r}"
         _check_mapping(item, where)
@@ -470,16 +464,6 @@ def parse_space_channels(
                 f"{where}: name: {name!r} is not an accepted channel "
                 f"(accepted: {', '.join(sorted(accepted_names)) or 'none'})"
             )
-        priority = item.get("priority")
-        if priority is not None:
-            if isinstance(priority, bool) or not isinstance(priority, int):
-                raise ValueError(f"{where}: priority must be an integer")
-            if priority in priorities:
-                raise ValueError(
-                    f"{where}: priority: {priority} is already used by "
-                    f"channel {priorities[priority]!r}"
-                )
-            priorities[priority] = name
         schedule = item.get("schedule")
         if schedule is not None and (
             not isinstance(schedule, str) or not schedule.strip()
@@ -489,7 +473,6 @@ def parse_space_channels(
         subscriptions.append(
             SpaceChannel(
                 name=name,
-                priority=priority,
                 schedule=schedule or "",
                 narrow=narrow,
             )
