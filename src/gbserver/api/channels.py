@@ -7,7 +7,9 @@
 These endpoints drive :class:`gbserver.catalogue.channel_cache.ChannelCache`
 for an administrator: refreshing an accepted channel, approving or
 withdrawing one of its versions, reading its admission state, and moving a
-space's subscriptions to the freshly cached indexes.  They sit next to the
+space's subscriptions to the indexes the server already cached (a space
+update never refreshes; the refresh endpoints need a super-admin).  They
+sit next to the
 catalogue resolution the server does at build time, and are admin-only the
 same way the catalogue approval endpoints are: the channel endpoints need a
 super-admin, the space one an admin of the space (or a super-admin).  The
@@ -38,6 +40,11 @@ from gbserver.spaces.user_spaces_list import space_access_check
 from gbserver.storage.singleton_storage import get_admin_storage
 
 channels_api = FastAPI()
+
+#: The most channel step references one recipe-lock request may resolve.
+#: Each reference runs a full channel pool lookup, so an unbounded request
+#: would turn one cheap authenticated call into unbounded server load.
+MAX_RECIPE_LOCK_STEPS = 200
 
 
 class VersionRequest(BaseModel):
@@ -195,15 +202,17 @@ def _last_update(cache: ChannelCache, space: str, channel: str) -> Optional[date
     return parsed
 
 
-def _refresh_and_update(
+def _move_to_cached(
     cache: ChannelCache, space: str, accepted: AcceptedChannel
 ) -> SpaceChannelUpdate:
-    """Refresh the channel, then move the space to the cached index.
+    """Move the space to the channel's cached index, without refreshing it.
 
-    A failed refresh raises before the space's accepted commit is touched.
+    The update never refreshes: it only records an index commit a refresh
+    (a super-admin's, or the schedule's) already fetched and verified, so a
+    space admin cannot accelerate the deployment-wide gate.  A channel that
+    was never refreshed is refused before the space's state is touched.
     """
     try:
-        cache.refresh(accepted)
         commit = cache.update_space(space, accepted.name)
     except ChannelCacheError as exc:
         raise HTTPException(
@@ -280,13 +289,15 @@ def channel_status(name: str, request: Request) -> dict:
 def update_space_channels(
     space_name: str, body: SpaceUpdateRequest, request: Request
 ) -> SpaceUpdateResponse:
-    """Move a space's channel subscriptions to freshly cached indexes.
+    """Move a space's channel subscriptions to the server's cached indexes.
 
     With ``name``, only that channel — one the space's space.yaml
     subscribes to, so a space never holds subscription state for a channel
     it does not subscribe to; without it, every subscribed channel whose
-    schedule is due.  Each channel is refreshed first: a space only moves
-    to an index the refresh verified.
+    schedule is due.  No channel is refreshed here: the update only records
+    an index commit a refresh (a super-admin's, or the schedule's) already
+    fetched and verified, so a space admin cannot trigger the
+    deployment-wide gate.
     """
     _require_space_admin(request, space_name)
     cache = ChannelCache.from_settings()
@@ -300,7 +311,7 @@ def update_space_channels(
                     f"'{body.name}'"
                 ),
             )
-        updated = [_refresh_and_update(cache, space_name, _accepted(body.name))]
+        updated = [_move_to_cached(cache, space_name, _accepted(body.name))]
         return SpaceUpdateResponse(space=space_name, channels=updated)
     updated = []
     for subscription in _space_subscriptions(space_name):
@@ -317,7 +328,7 @@ def update_space_channels(
         if not is_due:
             continue
         updated.append(
-            _refresh_and_update(cache, space_name, _accepted(subscription.name))
+            _move_to_cached(cache, space_name, _accepted(subscription.name))
         )
     return SpaceUpdateResponse(space=space_name, channels=updated)
 
@@ -358,12 +369,22 @@ def resolve_recipe_lock(
 
     Each reference of the recipe's ``steps:`` requirements resolves through
     the space's channel pool, at the versions the space accepted, narrowed
-    by the requirement the recipe states for it.  Read-only: nothing the
-    endpoint reads — the space's subscriptions, the cached indexes — is
-    changed.  A member or an admin of the space (or a super-admin) may call
-    it; ``gb recipe lock`` writes the lock file it returns.
+    by the requirement the recipe states for it.  At most
+    ``MAX_RECIPE_LOCK_STEPS`` references are resolved per call.  Read-only:
+    nothing the endpoint reads — the space's subscriptions, the cached
+    indexes — is changed.  A member or an admin of the space (or a
+    super-admin) may call it; ``gb recipe lock`` writes the lock file it
+    returns.
     """
     _require_space_member_or_admin(request, space_name)
+    if len(body.steps) > MAX_RECIPE_LOCK_STEPS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"A recipe may name at most {MAX_RECIPE_LOCK_STEPS} channel "
+                f"steps; the request names {len(body.steps)}"
+            ),
+        )
     pool = ChannelPool(
         space_name,
         _space_subscriptions(space_name),

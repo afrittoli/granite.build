@@ -266,6 +266,41 @@ def test_a_reference_the_recipe_does_not_name_resolves_freely(subscribed):
     assert _marker(resolved) == f"{STEP}:2.4.1"
 
 
+def test_a_reference_without_a_major_cannot_dodge_the_recipe(subscribed):
+    """A step the recipe constrains must be asked for by a named major.
+
+    Without this, a build author writes ``space://steps/acme:eval/score``
+    (no ``@2``) and resolves the newest admitted version of any major,
+    ignoring both the recipe's requirement and its lock — exactly in the
+    configuration where the recipe is trusted and the build is not.
+    """
+    channel = _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+    SpaceURI.set_recipe_channels({ref: ">=2.3"}, {})
+
+    with pytest.raises(ValueError, match="names no @<major>"):
+        _resolve(f"space://steps/{channel.name}:{STEP}")
+
+
+def test_a_major_the_recipe_does_not_name_cannot_dodge_it(subscribed):
+    channel = _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+    SpaceURI.set_recipe_channels({ref: ">=2.3"}, {})
+
+    with pytest.raises(ValueError, match="not 3"):
+        _resolve(f"space://steps/{channel.name}:{STEP}@3")
+
+
+def test_a_reference_without_a_major_cannot_dodge_the_lock(subscribed):
+    _step, channel, _settings, pool = subscribed
+    _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+    SpaceURI.set_recipe_channels({}, {ref: _entry(pool, channel, "2.3.0")})
+
+    with pytest.raises(ValueError, match="names no @<major>"):
+        _resolve(f"space://steps/{channel.name}:{STEP}")
+
+
 # ── install_recipe: the requirements and the lock file ───────────────────────
 
 
@@ -505,4 +540,47 @@ def test_recipe_lock_endpoint_needs_an_existing_space(subscribed, as_member):
         with pytest.raises(HTTPException, match="not found"):
             channels_api.resolve_recipe_lock(
                 "nosuch", _request(channel), _fake_request()
+            )
+
+
+class _StubPool:
+    """A channel pool whose every lookup succeeds (cap testing only)."""
+
+    def __init__(self, space, accepted, cache):
+        pass
+
+    def lookup(self, channel, step, major, requirement=None, locked=None):
+        return SimpleNamespace(
+            version="2.4.1",
+            commit="c" * 40,
+            content_hash="sha256:" + "0" * 64,
+            repository="git+file:///repo",
+        )
+
+
+def test_recipe_lock_endpoint_caps_the_references(subscribed, as_member):
+    """At most MAX_RECIPE_LOCK_STEPS references resolve per call.
+
+    Each reference runs a full channel pool lookup, so an unbounded request
+    would turn one cheap authenticated call into unbounded server load.
+    """
+    _step, channel, settings, _pool = subscribed
+    cap = channels_api.MAX_RECIPE_LOCK_STEPS
+    at_cap = {f"acme:step-{index}@1": ">=2" for index in range(cap)}
+    over = {f"acme:step-{index}@1": ">=2" for index in range(cap + 1)}
+    with override_catalogue_settings(settings), patch.object(
+        channels_api, "_space_subscriptions", return_value=[]
+    ), patch.object(channels_api, "ChannelPool", _StubPool):
+        result = channels_api.resolve_recipe_lock(
+            SPACE,
+            channels_api.RecipeLockRequest(name="chan-smoke", steps=at_cap),
+            _fake_request(),
+        )
+        assert len(result.steps) == cap
+
+        with pytest.raises(HTTPException, match="at most 200 channel steps"):
+            channels_api.resolve_recipe_lock(
+                SPACE,
+                channels_api.RecipeLockRequest(name="chan-smoke", steps=over),
+                _fake_request(),
             )

@@ -343,7 +343,9 @@ class SpaceURI(URI):
         resolves through the channel's pool, at the versions the index the
         space accepted offers, narrowed by the requirement the build's
         recipe states for the reference and pinned by its lock entry when
-        it holds one (see :meth:`set_recipe_channels`).  The longest step
+        it holds one (see :meth:`set_recipe_channels`).  A step the recipe
+        constrains must be asked for by one of the majors it names for it
+        (:meth:`_recipe_channel_pin`).  The longest step
         name is tried first; a
         shorter one is tried only when the channel serves no step of the
         longer name (the remainder is then a sub-asset path inside the
@@ -390,8 +392,11 @@ class SpaceURI(URI):
         Reads what :meth:`set_recipe_channels` installed for this build:
         the version range its ``recipe.yaml`` states for
         ``<channel>:<step>@<major>``, and the entry its lock file pins for
-        that reference.  A reference without a major (or one the recipe
-        does not name) gets neither — the lookup then resolves freely.
+        that reference.  A step no recipe key names at all resolves freely;
+        a step the recipe does name (under ``steps:``, or in its lock) must
+        be asked for by one of the majors the recipe names for it — a
+        reference without a major, or with one the recipe does not name,
+        is refused, or it would dodge the recipe's requirement and lock.
 
         Args:
             channel: The channel's name (the namespace of the reference).
@@ -401,12 +406,42 @@ class SpaceURI(URI):
         Returns:
             ``(requirement, locked)`` — the version range string and the
             lock entry, either possibly None.
+
+        Raises:
+            ValueError: When the recipe names the step but the reference
+                carries no major, or a major the recipe does not name for
+                it.
         """
         tl = SpaceURI._thread_local
         requirements = getattr(tl, "recipe_requirements", None) or {}
         locked = getattr(tl, "recipe_lock", None) or {}
-        if major is None or (not requirements and not locked):
+        if not requirements and not locked:
             return None, None
+        prefix = f"{channel}:{step}@"
+        named = {
+            ref[len(prefix) :]
+            for ref in requirements
+            if ref.startswith(prefix)
+        }
+        named |= {
+            ref[len(prefix):] for ref in locked if ref.startswith(prefix)
+        }
+        if not named:
+            # The recipe constrains no major of this step: free resolution.
+            return None, None
+        listed = ", ".join(sorted(named))
+        if major is None:
+            raise ValueError(
+                f"Unresolvable space uri : the reference {channel}:{step} "
+                "names no @<major>, but the build's recipe constrains it at "
+                f"major {listed}; a channel step the recipe constrains must "
+                "be asked for by major"
+            )
+        if str(major) not in named:
+            raise ValueError(
+                f"Unresolvable space uri : the build's recipe constrains "
+                f"{channel}:{step} at major {listed}, not {major}"
+            )
         ref = f"{channel}:{step}@{major}"
         return requirements.get(ref), locked.get(ref)
 

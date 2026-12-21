@@ -14,7 +14,11 @@ from gbcommon.catalogue.contenthash import step_content_hash
 from gbcommon.catalogue.contractdiff import Change, ContractDiff, Severity
 from gbcommon.catalogue.definition import StepDefinition, parse_definition
 from gbcommon.catalogue.release import ReleaseError
-from gbcommon.catalogue.signing import SignatureError, generate_keypair
+from gbcommon.catalogue.signing import (
+    SignatureError,
+    generate_keypair,
+    sign_blob,
+)
 from gbcommon.catalogue.steprelease import (
     STEP_RELEASE_SCHEMA,
     StepReleaseRecord,
@@ -554,6 +558,28 @@ def test_verify_step_release_refuses_tampered_record(tmp_path: Path) -> None:
     ).to_canonical_json()
     with pytest.raises(SignatureError):
         verify_step_release(tampered, signature, public.read_bytes(), tmp_path)
+
+
+def test_verify_step_release_requires_the_canonical_form(tmp_path: Path) -> None:
+    """A valid signature must imply the record's canonical byte form.
+
+    A semantically equal record, encoded differently (spacing) and signed
+    as such by the legitimate key, verifies as a signature but is refused:
+    two byte-different spellings of one record must never both be accepted.
+    """
+    _step(tmp_path)
+    record = build_step_release_record(
+        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
+    )
+    private, public = tmp_path / "k.pem", tmp_path / "k.pub"
+    generate_keypair(private, public)
+    malleable = json.dumps(
+        json.loads(record.to_canonical_json()), separators=(", ", ": ")
+    ).encode("utf-8")
+    assert malleable != record.to_canonical_json()
+    signature = sign_blob(malleable, private.read_bytes())
+    with pytest.raises(ReleaseError, match="canonical form"):
+        verify_step_release(malleable, signature, public.read_bytes(), tmp_path)
 
 
 def test_definition_from_yaml() -> None:

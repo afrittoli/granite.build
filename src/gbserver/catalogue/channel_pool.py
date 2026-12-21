@@ -8,9 +8,11 @@ A space subscribes to the channels its space.yaml ``channels:`` lists; the
 :class:`ChannelPool` serves the steps of those subscriptions from the
 server's :class:`~gbserver.catalogue.channel_cache.ChannelCache`.  A lookup
 offers the versions the channel's index carried at the index commit the
-space accepted, that the channel's gate admitted and nobody withdrew,
-within the narrowing of the space's subscription; the requested major and
-the recipe's requirement (CH-4) narrow the choice further, and a lock entry
+space accepted — the entry's exact ``versions`` list, or the ``range:``
+resolution a refresh of that commit pinned beside the tree — that the
+channel's gate admitted and nobody withdrew, within the narrowing of the
+space's subscription; the requested major and the recipe's requirement
+(CH-4) narrow the choice further, and a lock entry
 (:class:`~gbcommon.catalogue.lockfile.LockEntry`) pins it exactly.  The
 step tree of the release a lookup picks is fetched and its content hash
 verified before the hit is returned.
@@ -33,9 +35,8 @@ from gbserver.catalogue.channel_cache import (
     ADMITTED,
     WITHDRAWN,
     ChannelCache,
-    ChannelCacheError,
     _carried_keys,
-    _offered_versions,
+    pinned_offered_versions,
 )
 from gbserver.catalogue.channels_config import SpaceChannel
 from gbserver.catalogue.errors import CatalogueError
@@ -192,7 +193,7 @@ class ChannelPool:
         admitted = sorted(
             version for version, state in states.items() if state == ADMITTED
         )
-        offered = self._offered(channel, index, step)
+        offered = self._offered(channel, index, index_tree, step)
         candidates = [
             version
             for version in offered
@@ -283,20 +284,36 @@ class ChannelPool:
             ) from exc
         return index, tree
 
-    def _offered(self, channel: str, index: Any, step: str) -> List[str]:
+    def _offered(
+        self, channel: str, index: Any, index_tree: Path, step: str
+    ) -> List[str]:
         """The versions the index offers for ``step``, ascending.
 
-        A repository the index does not distribute ``step`` from offers
-        nothing; the lookup then reports no candidate.
+        The list is read from the accepted index tree alone — the exact
+        ``versions`` of the index, or the ``range:`` resolution a refresh of
+        that commit pinned beside it — so a lookup never contacts the step
+        repository.  A repository the index does not distribute ``step``
+        from offers nothing; the lookup then reports no candidate.
+
+        Raises:
+            CatalogueError: When a ``range:`` entry's resolution is not
+                pinned beside the accepted tree (a tree cached by an older
+                server): fail closed, never fall back to live tags.
         """
         try:
             repository, entry = index.step(step)
         except KeyError:
             return []
-        try:
-            return _offered_versions(repository.uri, step, entry)
-        except ChannelCacheError as exc:
-            raise CatalogueError(channel, str(exc)) from exc
+        pinned = pinned_offered_versions(index_tree)
+        if step in pinned:
+            return pinned[step]
+        if entry.versions:
+            return sorted(entry.versions)
+        raise CatalogueError(
+            channel,
+            f"the accepted index pins no offered versions of {step}; "
+            "refresh the channel (gb channel refresh) to record them",
+        )
 
     def _within(
         self, subscription: SpaceChannel, step: str, version: str
