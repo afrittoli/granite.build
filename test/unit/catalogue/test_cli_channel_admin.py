@@ -19,13 +19,14 @@ import pytest
 from click.testing import CliRunner
 from fastapi import HTTPException
 from libgbtest.catalogue import (
+    git,
     new_keypair,
     release_channel,
     release_step,
 )
 
 from gbcommon.catalogue.channel import load_channel_index, sign_channel_index
-from gbcommon.catalogue.signing import public_key_fingerprint
+from gbcommon.catalogue.signing import public_key_fingerprint, sign_blob
 from gbcli.commands.command_channel import cli as channel_cli
 from gbcli.commands.command_space import cli as space_cli
 from gbcli.utils import gbcredentials as gbcredentials_module
@@ -34,6 +35,7 @@ from gbcli.utils.gbserver_errors import GBServerHTTPError
 from gbserver.api import channels as channels_api
 from gbserver.catalogue.channel_cache import (
     ADMITTED,
+    HELD,
     PENDING,
     ChannelCache,
 )
@@ -172,9 +174,14 @@ def test_channel_approve_and_withdraw(published, token) -> None:
     assert f"approved acme {STEP} 1.0.0" in result.stdout
     approve.assert_called_once_with(token, "acme", STEP, "1.0.0")
 
-    with patch.object(
-        gbserver_client, "channel_withdraw", return_value={}
-    ) as withdraw:
+    with (
+        patch.object(gbserver_client, "channel_withdraw", return_value={}) as withdraw,
+        patch.object(
+            gbserver_client,
+            "channel_step_lineage_builds",
+            return_value={"builds": []},
+        ),
+    ):
         result = _invoke(
             channel_cli,
             ["withdraw", "acme", STEP, "1.0.0", "--reason", "broken upstream"],
@@ -182,6 +189,77 @@ def test_channel_approve_and_withdraw(published, token) -> None:
     assert result.exit_code == 0, result.stderr
     assert f"withdrawn acme {STEP} 1.0.0 (broken upstream)" in result.stdout
     withdraw.assert_called_once_with(token, "acme", STEP, "1.0.0", "broken upstream")
+
+
+def test_channel_withdraw_prints_the_builds_that_used_the_version(
+    published, token
+) -> None:
+    builds = {
+        "builds": [
+            {
+                "build_id": "b" * 36,
+                "name": "nightly-eval",
+                "space_name": "demo",
+                "status": "SUCCESS",
+                "created_time": "2026-01-02T00:00:00Z",
+                "channel": "acme",
+                "step": STEP,
+                "version": "1.0.0",
+                "content_hash": "sha256:" + "a" * 64,
+            }
+        ]
+    }
+    with (
+        patch.object(gbserver_client, "channel_withdraw", return_value={}),
+        patch.object(
+            gbserver_client, "channel_step_lineage_builds", return_value=builds
+        ) as lineage,
+    ):
+        result = _invoke(
+            channel_cli,
+            ["withdraw", "acme", STEP, "1.0.0", "--reason", "broken upstream"],
+        )
+    assert result.exit_code == 0, result.stderr
+    assert f"builds that used acme {STEP} 1.0.0:" in result.stdout
+    assert f"{'b' * 36} nightly-eval demo SUCCESS" in result.stdout
+    # The listing queries by the withdrawn release, read-only.
+    lineage.assert_called_once_with(token, channel="acme", step=STEP, version="1.0.0")
+
+
+def test_channel_withdraw_prints_no_builds_when_none_used_the_version(
+    published, token
+) -> None:
+    with (
+        patch.object(gbserver_client, "channel_withdraw", return_value={}),
+        patch.object(
+            gbserver_client,
+            "channel_step_lineage_builds",
+            return_value={"builds": []},
+        ),
+    ):
+        result = _invoke(
+            channel_cli,
+            ["withdraw", "acme", STEP, "1.0.0", "--reason", "broken upstream"],
+        )
+    assert result.exit_code == 0, result.stderr
+    assert f"no build on this server used acme {STEP} 1.0.0" in result.stdout
+
+
+def test_channel_withdraw_warns_when_the_build_listing_fails(published, token) -> None:
+    # The withdrawal itself succeeded, so a listing that fails is a warning,
+    # never a failed command.
+    error = GBServerHTTPError(503, "The lineage index could not be read")
+    with (
+        patch.object(gbserver_client, "channel_withdraw", return_value={}),
+        patch.object(gbserver_client, "channel_step_lineage_builds", side_effect=error),
+    ):
+        result = _invoke(
+            channel_cli,
+            ["withdraw", "acme", STEP, "1.0.0", "--reason", "broken upstream"],
+        )
+    assert result.exit_code == 0, result.stderr
+    assert f"withdrawn acme {STEP} 1.0.0 (broken upstream)" in result.stdout
+    assert "cannot list the builds that used" in result.stderr
 
 
 def test_channel_commands_refuse_a_malformed_version(published) -> None:
@@ -226,6 +304,63 @@ def test_channel_status_prints_versions_and_states(published, token) -> None:
     assert "1.0.0 admitted" in result.stdout
     assert "1.1.0 pending" in result.stdout
     status.assert_called_once_with(token, "acme")
+
+
+def test_channel_refresh_reports_held_versions(published, token) -> None:
+    _step, _channel, commit, _settings = published
+    with patch.object(
+        gbserver_client,
+        "channel_refresh",
+        return_value={
+            "channel": "acme",
+            "index_commit": commit,
+            "previous_commit": "",
+            "versions": {STEP: {"1.0.0": "admitted", "1.1.0": "held"}},
+            "held": {STEP: {"1.1.0": "the release record does not verify: bad"}},
+        },
+    ):
+        result = _invoke(channel_cli, ["refresh", "acme"])
+    assert result.exit_code == 0, result.stderr
+    assert "1 admitted, 0 pending, 0 rejected, 0 withdrawn, 1 held" in result.stdout
+    assert (
+        f"held {STEP} 1.1.0: the release record does not verify: bad"
+        in result.stdout
+    )
+
+
+def test_channel_status_shows_held_versions_and_an_unpinned_signer(
+    published, token
+) -> None:
+    with patch.object(
+        gbserver_client,
+        "channel_status",
+        return_value={
+            "channel": "acme",
+            "index_commit": "c" * 40,
+            "versions": {STEP: {"1.0.0": "admitted", "1.1.0": "held"}},
+            "held": {STEP: {"1.1.0": "the release record does not verify: bad"}},
+            "signer_pinned": False,
+        },
+    ):
+        result = _invoke(channel_cli, ["status", "acme"])
+    assert result.exit_code == 0, result.stderr
+    assert "signer not pinned" in result.stdout
+    assert "1.1.0 held (the release record does not verify: bad)" in result.stdout
+    # A pinned signer is not called out.
+    with patch.object(
+        gbserver_client,
+        "channel_status",
+        return_value={
+            "channel": "acme",
+            "index_commit": "c" * 40,
+            "versions": {STEP: {"1.0.0": "admitted"}},
+            "held": {},
+            "signer_pinned": True,
+        },
+    ):
+        result = _invoke(channel_cli, ["status", "acme"])
+    assert result.exit_code == 0, result.stderr
+    assert "signer not pinned" not in result.stdout
 
 
 def test_channel_admin_commands_report_server_errors(published, token) -> None:
@@ -328,6 +463,112 @@ def test_approve_and_withdraw_endpoints(tmp_path: Path, as_admin) -> None:
         assert withdrawn["reason"] == "broken upstream"
         status = channels_api.channel_status(channel.name, request)
     assert status["versions"] == {STEP: {"1.0.0": "withdrawn"}}
+
+
+def test_refresh_holds_a_version_and_approve_reverifies(tmp_path: Path, as_admin) -> None:
+    """A version whose record stops verifying is held; approval re-verifies.
+
+    The refresh endpoint re-verifies every admitted version's release
+    record, holds one that no longer verifies and reports it (with its
+    reason); the approve endpoint refuses a held version while its record
+    still fails and admits it once the record verifies again.
+    """
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    settings = _settings(tmp_path, channel, gate={"auto_admit": ">=1"})
+    request = _fake_request()
+    record = (step.work / STEP / "1.0.0.json").read_bytes()
+    with override_catalogue_settings(settings):
+        refreshed = channels_api.refresh_channel(channel.name, request)
+        assert refreshed["versions"] == {STEP: {"1.0.0": ADMITTED}}
+        assert refreshed["held"] == {}
+
+        # The record's signature breaks: the next refresh holds the version.
+        (step.work / STEP / "1.0.0.sig").write_text(
+            "not a signature", encoding="utf-8"
+        )
+        git(step.work, "add", "-A")
+        git(step.work, "commit", "-q", "-m", "break the record")
+        refreshed = channels_api.refresh_channel(channel.name, request)
+        assert refreshed["versions"] == {STEP: {"1.0.0": HELD}}
+        (reason,) = refreshed["held"][STEP].values()
+        assert "does not verify" in reason
+        status = channels_api.channel_status(channel.name, request)
+        assert status["versions"] == {STEP: {"1.0.0": "held"}}
+        assert status["held"] == refreshed["held"]
+        assert status["signer_pinned"] is True
+
+        # The approval re-verifies and refuses while the record still fails.
+        with pytest.raises(HTTPException, match="held and still does not verify"):
+            channels_api.approve_version(
+                channel.name,
+                channels_api.VersionRequest(step=STEP, version="1.0.0"),
+                request,
+            )
+
+        # Signed again with the repository's signer: the approval brings
+        # the version back.
+        (step.work / STEP / "1.0.0.sig").write_text(
+            sign_blob(record, step.private_key.read_bytes()), encoding="utf-8"
+        )
+        git(step.work, "add", "-A")
+        git(step.work, "commit", "-q", "-m", "fix the record")
+        approved = channels_api.approve_version(
+            channel.name,
+            channels_api.VersionRequest(step=STEP, version="1.0.0"),
+            request,
+        )
+        assert approved["version"] == "1.0.0"
+        status = channels_api.channel_status(channel.name, request)
+    assert status["versions"] == {STEP: {"1.0.0": ADMITTED}}
+    assert status["held"] == {}
+
+
+def test_an_unpinned_channel_is_accepted_on_a_development_server(
+    tmp_path: Path, as_admin
+) -> None:
+    """A channel without a pinned signer refreshes on a development server.
+
+    The default (standalone) settings are a development server: the channel
+    is accepted with no pinned keys, its index verifies against the keys
+    its own repository carries, and its status reports the signer as not
+    pinned.
+    """
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    settings = GBServerDeploymentSettings(
+        catalogue_store_dir=str(tmp_path / "store"),
+        accepted_channels=[
+            {
+                "name": channel.name,
+                "uri": channel.uri,
+                "keys": [],
+                "gate": {"auto_admit": ">=1"},
+            }
+        ],
+    )
+    request = _fake_request()
+    with override_catalogue_settings(settings):
+        refreshed = channels_api.refresh_channel(channel.name, request)
+        assert refreshed["versions"] == {STEP: {"1.0.0": ADMITTED}}
+        status = channels_api.channel_status(channel.name, request)
+    assert status["signer_pinned"] is False
+
+    # A production server refuses the same channel outright, at the
+    # setting: no unpinned channel is ever accepted on one.
+    production = GBServerDeploymentSettings(
+        mode="shared",
+        deployment_name="prod",
+        catalogue_store_dir=str(tmp_path / "store"),
+        accepted_channels=[
+            {"name": channel.name, "uri": channel.uri, "keys": []}
+        ],
+    )
+    with override_catalogue_settings(production):
+        with pytest.raises(ValueError, match="no signer public key"):
+            channels_api.refresh_channel(channel.name, request)
 
 
 def test_space_update_endpoint_moves_to_the_cached_index_without_refreshing(

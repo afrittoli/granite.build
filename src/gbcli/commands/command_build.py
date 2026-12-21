@@ -20,7 +20,11 @@ from gbcli.commands.common_options import (
     enforce_version_check,
     pass_context_and_reject_standalone,
 )
-from gbcli.services.service_build import step_lineage_lines
+from gbcli.services.service_build import (
+    mark_withdrawn_step_lineage,
+    step_lineage_channels,
+    step_lineage_lines,
+)
 from gbcli.utils.click_utils import validation_formatting
 from gbcli.utils.context import cli_config
 from gbcli.utils.gbconstants import (
@@ -40,6 +44,8 @@ from gbcli.utils.gbconstants import (
     PROJECT_NAME,
 )
 from gbcli.utils.gbcredentials import get_user_token
+from gbcli.utils.gbserver import channel_withdrawn, gbserver_error_reason
+from gbcli.utils.gbserver_errors import GBServerHTTPError
 from gbcli.utils.lh_auth import AuthException
 from gbcli.utils.utils import (
     change_timestamp_by_days,
@@ -1216,6 +1222,37 @@ gb build status {restarted_build_id}
         ctx.exit(1)  # Exit with a non-zero status
 
 
+def _fetch_withdrawn_versions(token: str, lineage_rows: List[Dict]) -> Dict:
+    """The current withdrawn state of the channels the rows' steps name.
+
+    One read-only call per channel a channel step lineage record names; the
+    result maps ``{channel: {step: {version: reason}}}``.  A channel whose
+    state cannot be read is skipped with a warning on stderr — the
+    decoration is auxiliary, so the lineage itself still prints undecorated
+    rather than failing the command.
+    """
+    withdrawn: Dict = {}
+    for channel in step_lineage_channels(lineage_rows):
+        try:
+            state = channel_withdrawn(token, channel)
+        except Exception as exc:  # noqa: BLE001 - a decoration must not fail the command
+            reason = (
+                gbserver_error_reason(exc.status_code, exc.detail)
+                if isinstance(exc, GBServerHTTPError)
+                else str(exc)
+            )
+            click.echo(
+                f"warning: cannot read the withdrawn versions of channel "
+                f"{channel}: {reason}",
+                err=True,
+            )
+            continue
+        versions = state.get("withdrawn") if isinstance(state, dict) else None
+        if isinstance(versions, dict):
+            withdrawn[channel] = versions
+    return withdrawn
+
+
 @cli.command()
 @pass_context_and_reject_standalone("build lineage")
 @click.argument("build_id", required=True)
@@ -1225,8 +1262,18 @@ gb build status {restarted_build_id}
     type=click.Choice(["simple", "full", "json"], case_sensitive=True),
     help="Lineage contents format: simple (default), full, json",
 )
+@click.option(
+    "--show-withdrawn",
+    is_flag=True,
+    default=False,
+    help=(
+        "Decorate channel steps whose version the channel has since "
+        "withdrawn, reading the channel's current state (the stored record "
+        "is unchanged)."
+    ),
+)
 @common_options
-def lineage(ctx, build_id, format, skip_version_check, quiet):
+def lineage(ctx, build_id, format, show_withdrawn, skip_version_check, quiet):
     """
     Access build lineage
 
@@ -1236,6 +1283,11 @@ def lineage(ctx, build_id, format, skip_version_check, quiet):
     whether a lock entry pinned it, config_sha256), or a space, file or
     builtin step's resolution. The json format carries the same records
     under each row's ``step_lineage``.
+
+    With --show-withdrawn, a channel step whose version the channel has
+    since withdrawn is decorated (``withdrawn=True`` and, when recorded, the
+    reason; ``withdrawn: true`` in the json format). The decoration reads
+    the channel's current state; the stored lineage record is unchanged.
     """
     enforce_version_check(ctx, skip_version_check)
 
@@ -1299,7 +1351,8 @@ def lineage(ctx, build_id, format, skip_version_check, quiet):
                 pass  # Ignore unknown events
 
     try:
-        build_client = GBClient.Build(get_user_token())
+        token = get_user_token()
+        build_client = GBClient.Build(token)
 
         status, lineage_dict = build_client.build_lineage(
             build_id, id_format, echo_callback
@@ -1315,8 +1368,21 @@ def lineage(ctx, build_id, format, skip_version_check, quiet):
                 click.echo("\nNo lineage found.")
             return
 
+        # The channel's current state, read only when decorating: the
+        # stored lineage records are never rewritten to match it.
+        withdrawn = (
+            _fetch_withdrawn_versions(token, lineage_dict) if show_withdrawn else None
+        )
+
         if format == "json":
-            click.echo("\n" + json.dumps(lineage_dict, indent=2, default=str))
+            click.echo(
+                "\n"
+                + json.dumps(
+                    mark_withdrawn_step_lineage(lineage_dict, withdrawn),
+                    indent=2,
+                    default=str,
+                )
+            )
 
         else:
             table = Table(title="Build Lineage", padding=(0, 1))
@@ -1379,7 +1445,7 @@ def lineage(ctx, build_id, format, skip_version_check, quiet):
             # Step lineage: one line per step that carries a lineage record
             # (a channel step's origin, or any other step's resolution),
             # printed after the table so the table itself is unchanged.
-            step_lines = step_lineage_lines(lineage_dict)
+            step_lines = step_lineage_lines(lineage_dict, withdrawn)
             if step_lines:
                 click.echo("\nStep lineage:")
                 for line in step_lines:

@@ -16,7 +16,7 @@ from base64 import b64decode, b64encode
 from datetime import datetime, timezone
 from glob import glob
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit, urlunsplit
 
 import yaml
@@ -781,7 +781,25 @@ def step_lineage_from_job_input_params(job_input_params: Any) -> List[Dict]:
     return records
 
 
-def format_step_lineage(record: Dict) -> str:
+def _withdrawn_reason(
+    withdrawn: Optional[Mapping[str, Mapping[str, Mapping[str, str]]]], record: Dict
+) -> Optional[str]:
+    """Why a channel record's version is withdrawn; ``None`` when it is not.
+
+    ``withdrawn`` is the current channel state ``gb build lineage
+    --show-withdrawn`` fetched: ``{channel: {step: {version: reason}}}``,
+    with "" for a withdrawn version no reason was recorded for.  A version
+    absent from it is not withdrawn (``None``), which is distinct from a
+    withdrawn version whose reason is empty.
+    """
+    if not withdrawn:
+        return None
+    steps = withdrawn.get(str(record.get("channel") or "")) or {}
+    versions = steps.get(str(record.get("step") or "")) or {}
+    return versions.get(str(record.get("version") or ""))
+
+
+def format_step_lineage(record: Dict, withdrawn=None) -> str:
     """One line describing a step's recorded lineage, for ``gb build lineage``.
 
     A channel step prints its ``step@major`` label and the channel, version,
@@ -790,14 +808,23 @@ def format_step_lineage(record: Dict) -> str:
     file or builtin step prints only its label (the step's uri) and its
     ``resolution`` (and ``verified``).
 
+    With ``withdrawn`` (the current channel state, ``{channel: {step:
+    {version: reason}}}``), a channel step whose version is now withdrawn
+    gains ``withdrawn=True`` and, when one is recorded, the reason in
+    parentheses.  The stored record is unchanged; the decoration reads the
+    channel's current state only.
+
     Args:
         record: a parsed step lineage record (see
             :func:`step_lineage_from_job_input_params`).
+        withdrawn: the currently withdrawn versions per channel, step and
+            version, mapping to the withdrawal reason ("" when none); None
+            (the default) decorates nothing.
 
     Returns:
         The formatted line, e.g. ``eval/score@2: resolution=channel
         channel=acme version=2.4.1 commit=... content_hash=deadbeef
-        verified=True locked=True``.
+        verified=True locked=True withdrawn=True (broken upstream)``.
     """
     step = str(record.get("step") or "")
     major = record.get("major")
@@ -828,10 +855,13 @@ def format_step_lineage(record: Dict) -> str:
         parts.append(f"location={record['location']}")
     if record.get("config_sha256"):
         parts.append(f"config_sha256={record['config_sha256']}")
+    reason = _withdrawn_reason(withdrawn, record)
+    if reason is not None:
+        parts.append("withdrawn=True" + (f" ({reason})" if reason else ""))
     return f"{label}: " + " ".join(parts)
 
 
-def step_lineage_lines(lineage_rows: List[Dict]) -> List[str]:
+def step_lineage_lines(lineage_rows: List[Dict], withdrawn=None) -> List[str]:
     """One formatted line per step across the rows of a build.
 
     :func:`format_lineage` (in ``build_lineage_gbserver``) emits one row per
@@ -841,6 +871,9 @@ def step_lineage_lines(lineage_rows: List[Dict]) -> List[str]:
 
     Args:
         lineage_rows: the rows ``build_lineage_gbserver`` formatted.
+        withdrawn: the currently withdrawn versions per channel, step and
+            version (see :func:`format_step_lineage`); None (the default)
+            decorates nothing.
 
     Returns:
         The formatted lines (see :func:`format_step_lineage`), in row order;
@@ -873,8 +906,70 @@ def step_lineage_lines(lineage_rows: List[Dict]) -> List[str]:
             step_lineage = [step_lineage]
         for record in step_lineage:
             if isinstance(record, dict):
-                lines.append(format_step_lineage(record))
+                lines.append(format_step_lineage(record, withdrawn))
     return lines
+
+
+def step_lineage_channels(lineage_rows: List[Dict]) -> List[str]:
+    """The channels the rows' channel step lineage records name, sorted.
+
+    The list ``gb build lineage --show-withdrawn`` fetches the current
+    withdrawn state for: one channel per name, whatever the steps and
+    versions.  Non-channel records (a space, file or builtin resolution)
+    name no channel and contribute nothing.
+    """
+    channels = set()
+    if not isinstance(lineage_rows, list):
+        return []
+    for row in lineage_rows:
+        if not isinstance(row, dict):
+            continue
+        step_lineage = row.get("step_lineage") or []
+        if isinstance(step_lineage, dict):
+            step_lineage = [step_lineage]
+        for record in step_lineage:
+            if isinstance(record, dict):
+                channel = record.get("channel")
+                if isinstance(channel, str) and channel:
+                    channels.add(channel)
+    return sorted(channels)
+
+
+def mark_withdrawn_step_lineage(
+    lineage_rows: List[Dict],
+    withdrawn: Optional[Mapping[str, Mapping[str, Mapping[str, str]]]],
+) -> List[Dict]:
+    """Copies of the rows with their withdrawn channel records marked.
+
+    What ``gb build lineage --show-withdrawn`` feeds the json format: each
+    row is copied (never mutated — the stored record is unchanged), and a
+    channel step lineage record whose version is now withdrawn gains
+    ``withdrawn: True`` and, when one is recorded, ``withdrawn_reason``.
+    Rows and records that match nothing are passed through as they stand.
+    """
+    if not withdrawn or not isinstance(lineage_rows, list):
+        return lineage_rows
+    rows: List[Dict] = []
+    for row in lineage_rows:
+        if not isinstance(row, dict) or not row.get("step_lineage"):
+            rows.append(row)
+            continue
+        step_lineage = row["step_lineage"]
+        if isinstance(step_lineage, dict):
+            step_lineage = [step_lineage]
+        marked: List[Dict] = []
+        changed = False
+        for record in step_lineage:
+            if isinstance(record, dict):
+                reason = _withdrawn_reason(withdrawn, record)
+                if reason is not None:
+                    record = {**record, "withdrawn": True}
+                    if reason:
+                        record["withdrawn_reason"] = reason
+                    changed = True
+            marked.append(record)
+        rows.append({**row, "step_lineage": marked} if changed else row)
+    return rows
 
 
 def build_lineage_gbserver(

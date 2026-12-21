@@ -457,12 +457,21 @@ def refresh(name):
         _token(),
     )
     states = [state for versions in result["versions"].values() for state in versions.values()]
-    counts = {state: states.count(state) for state in ("admitted", "pending", "rejected", "withdrawn")}
+    counts = {
+        state: states.count(state)
+        for state in ("admitted", "pending", "rejected", "withdrawn", "held")
+    }
     click.echo(f"refreshed {result['channel']} at {result['index_commit']}")
     click.echo(
         f"{counts['admitted']} admitted, {counts['pending']} pending, "
-        f"{counts['rejected']} rejected, {counts['withdrawn']} withdrawn"
+        f"{counts['rejected']} rejected, {counts['withdrawn']} withdrawn, "
+        f"{counts['held']} held"
     )
+    # A version whose release record no longer verifies is held with a
+    # reason: the refresh reports each one.
+    for step, versions in sorted((result.get("held") or {}).items()):
+        for version, reason in sorted(versions.items()):
+            click.echo(f"held {step} {version}: {reason}")
 
 
 @cli.command()
@@ -470,7 +479,11 @@ def refresh(name):
 @click.argument("step")
 @click.argument("version")
 def approve(name, step, version):
-    """Approve a pending VERSION of the channel NAME's STEP (admin)."""
+    """Approve a pending (or held) VERSION of the channel NAME's STEP (admin).
+
+    A held version is re-verified first: the approval refuses while its
+    release record still does not verify.
+    """
     if not _VERSION_RE.fullmatch(version):
         _fail("VERSION must be MAJOR.MINOR.PATCH")
     from gbcli.utils.gbserver import channel_approve
@@ -500,6 +513,46 @@ def withdraw(name, step, version, reason):
         _token(),
     )
     click.echo(f"withdrawn {name} {step} {version} ({reason})")
+    _print_builds_that_used(name, step, version)
+
+
+def _print_builds_that_used(name: str, step: str, version: str) -> None:
+    """Print the builds whose step lineage used a just-withdrawn version.
+
+    Stored lineage is never modified by a withdrawal, so the builds that ran
+    the version are found by asking the server whose step lineage records it
+    (read-only, scoped by the caller's space access — an admin sees every
+    build).  The listing is informational: the withdrawal already succeeded,
+    so a listing that fails prints a warning and never fails the command.
+    """
+    from gbcli.utils.gbserver import (
+        channel_step_lineage_builds,
+        gbserver_error_reason,
+    )
+    from gbcli.utils.gbserver_errors import GBServerHTTPError
+
+    try:
+        result = channel_step_lineage_builds(
+            _token(), channel=name, step=step, version=version
+        )
+    except GBServerHTTPError as exc:
+        click.echo(
+            "warning: cannot list the builds that used "
+            f"{name} {step} {version}: "
+            f"{gbserver_error_reason(exc.status_code, exc.detail)}",
+            err=True,
+        )
+        return
+    builds = result.get("builds") or []
+    if not builds:
+        click.echo(f"no build on this server used {name} {step} {version}")
+        return
+    click.echo(f"builds that used {name} {step} {version}:")
+    for build in builds:
+        click.echo(
+            f"  {build['build_id']} {build['name']} "
+            f"{build['space_name']} {build['status']}"
+        )
 
 
 @cli.command()
@@ -514,7 +567,17 @@ def status(name):
         _token(),
     )
     click.echo(f"channel {result['channel']} at {result['index_commit']}")
+    if result.get("signer_pinned") is False:
+        # A channel accepted without a pinned signer (a development
+        # server only): say so, or the relaxation reads as configured.
+        click.echo("signer not pinned")
+    held = result.get("held") or {}
     for step, versions in sorted(result["versions"].items()):
         click.echo(f"{step}:")
         for version, state in sorted(versions.items()):
-            click.echo(f"  {version} {state}")
+            if state == "held":
+                reason = held.get(step, {}).get(version, "")
+                suffix = f" ({reason})" if reason else ""
+                click.echo(f"  {version} held{suffix}")
+            else:
+                click.echo(f"  {version} {state}")

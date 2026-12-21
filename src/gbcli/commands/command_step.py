@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -839,3 +840,256 @@ def publish_pypi(wheel, upload_url, username, password_env):
     except (DistributionError, OSError) as exc:
         _fail(str(exc))
     click.echo(f"published {wheel} to {upload_url}")
+
+
+# ---------------------------------------------------------------------------
+# Step scaffolding (offline, no gbserver needed)
+# ---------------------------------------------------------------------------
+
+# A step name is [a-z0-9][a-z0-9_-]* segments joined by "/"; `gb step init`
+# scaffolds a two-segment <category>/<name> step, the shape a channel
+# distributes (the same segment rule gbcommon.catalogue.definition applies).
+_STEP_SEGMENT_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
+
+# The generated tree is modelled on the demo catalogue steps
+# (demo/catalogue/repos): a definition.yaml next to a per-environment
+# implementation directory holding the step.yaml and its bash_scripts/.
+_DEFINITION_TEMPLATE = """\
+# The written contract of __STEP__: its name, major number and version, the
+# JSON Schema of its config, and the inputs and outputs it binds. The
+# release tooling (gb step check, gb step release) reads it; the format is
+# documented in docs/channels/README.md of the granite.build repository.
+#
+# A first release starts at major 1, version 1.0.0: a definition's major
+# number must be 1 or greater, and the version's MAJOR part must equal it.
+name: __STEP__
+major: 1
+version: 1.0.0
+description: TODO describe what the step does.
+config:
+  type: object
+  additionalProperties: false
+  properties:
+    # One example parameter. Replace it with the step's real parameters (or
+    # remove it): every property needs a description, and its default is
+    # applied when a build leaves the parameter unset.
+    example:
+      type: string
+      default: example
+      description: An example parameter.
+inputs: {}
+outputs: {}
+"""
+
+_STEP_YAML_TEMPLATE = """\
+# The bash implementation of __STEP__: how the Bash environment
+# (space://environments/bash) launches it. The contract it implements is
+# the definition.yaml next to this directory.
+name: __NAME__
+version: v1
+type: custom
+implements: __STEP__@1
+config: {}
+# No named inputs yet: allow_unknown keeps a build free to bind some.
+inputs:
+  allow_unknown: true
+
+environment_configs:
+  Bash:
+    launchers:
+      __NAME__:
+        type: nohup
+        config:
+          # The launcher runs this script from bash_scripts/__NAME__/ (the
+          # directory name must match the name above).
+          script_path: run.sh
+        monitors:
+          - log_monitor
+    monitors:
+      log_monitor:
+        ref: space://monitors/bash
+"""
+
+_RUN_SH_TEMPLATE = r"""#!/bin/sh
+
+# SPDX-License-Identifier: Apache-2.0
+
+set -eu
+
+# The launcher runs steps with a PATH-less environment and passes its own
+# Python directory; put it first so python3 is the launcher's (>= 3.11).
+export PATH="${LLMB_BASH_PYTHON_DIR:+$LLMB_BASH_PYTHON_DIR:}/usr/local/bin:/usr/bin:/bin"
+
+# Every parameter of the step's config (definition.yaml) reaches the script
+# as GB_CONFIG_<UPPERCASED_PARAMETER>; default each one here, in the script.
+example=${GB_CONFIG_EXAMPLE:-example}
+
+echo "$example"
+
+# Write outputs under $GB_BASH_OUTPUT_DIR and register each one (as declared
+# in the definition's outputs) with a line the monitor parses:
+#
+#   output_dir=${GB_BASH_OUTPUT_DIR:-.}/results
+#   mkdir -p "$output_dir"
+#   echo "GB_ARTIFACT_ID:results GB_ARTIFACT_PATH:$output_dir"
+"""
+
+# No secret is written to the workflow: the private key that signs the
+# release record is read from the repository's GB_STEP_RELEASE_KEY secret.
+_WORKFLOW_TEMPLATE = r"""# Releases __STEP__ with gb's offline release tooling: it runs when a tag is
+# pushed or on manual dispatch (the "Run workflow" button), checks the step,
+# builds and signs the release record, pushes the release tag the release
+# creates and uploads the record as an artifact.
+#
+# The private key that signs the record is never written to this file: it is
+# read from the repository's GB_STEP_RELEASE_KEY secret (an ECDSA P-256 key
+# in PKCS#8 PEM form).
+name: step-release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The release reads the step's previous release tags.
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install gb
+        # Pin this to the version the repository targets.
+        run: pip install granite.build
+      - name: Check
+        run: gb step check "$GITHUB_WORKSPACE" "__STEP__"
+      - name: Release
+        env:
+          GB_STEP_RELEASE_KEY: ${{ secrets.GB_STEP_RELEASE_KEY }}
+        run: |
+          set -eu
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$GB_STEP_RELEASE_KEY" >"$key"
+          gb step release "$GITHUB_WORKSPACE" "__STEP__" \
+            --key "$key" --out step-records
+      - name: Push the release tag
+        run: git push origin --tags
+      - uses: actions/upload-artifact@v4
+        with:
+          name: step-records
+          path: step-records/
+"""
+
+
+def _render_scaffold(template: str, step: str, name: str) -> str:
+    """Fill a scaffold template's ``__STEP__`` and ``__NAME__`` tokens.
+
+    Args:
+        template: The template text.
+        step: The full step name, ``<category>/<name>``.
+        name: The step's last segment, the implementation name.
+
+    Returns:
+        The rendered text.
+    """
+    return template.replace("__STEP__", step).replace("__NAME__", name)
+
+
+@cli.command()
+@click.argument("step_name", metavar="<category>/<name>")
+@click.option(
+    "--dir",
+    "directory",
+    type=click.Path(file_okay=False),
+    default=".",
+    help="The directory to create the step under; the step lands in "
+    "<dir>/<category>/<name>. Defaults to the current directory.",
+)
+@click.option(
+    "--with-workflow",
+    is_flag=True,
+    default=False,
+    help="Also write .github/workflows/step-release.yml, a GitHub Actions "
+    "workflow that runs gb step check and gb step release on tag pushes "
+    "and manual dispatch.",
+)
+def init(step_name, directory, with_workflow):
+    """Scaffold a new step at <category>/<name>, ready to release.
+
+    Writes the step's contract (definition.yaml, at version 1.0.0) and a
+    bash implementation (bash/step.yaml and bash/bash_scripts/<name>/run.sh),
+    modelled on the demo catalogue steps. Nothing that already exists is
+    overwritten. This command runs without a gbserver.
+    """
+    import yaml
+
+    from gbcommon.catalogue.definition import parse_definition
+
+    category, _, name = step_name.partition("/")
+    if (
+        not category
+        or not name
+        or "/" in name
+        or not _STEP_SEGMENT_RE.fullmatch(category)
+        or not _STEP_SEGMENT_RE.fullmatch(name)
+    ):
+        _fail(
+            f"step name must be <category>/<name>, '/'-joined segments of "
+            f"[a-z0-9][a-z0-9_-]*: {step_name!r}"
+        )
+    step = f"{category}/{name}"
+    step_dir = Path(directory) / category / name
+    if step_dir.exists():
+        _fail(f"{step_dir} already exists; gb step init does not overwrite")
+    workflow_path = Path(directory) / ".github" / "workflows" / "step-release.yml"
+    if with_workflow and workflow_path.exists():
+        _fail(f"{workflow_path} already exists; gb step init does not overwrite")
+
+    definition = _render_scaffold(_DEFINITION_TEMPLATE, step, name)
+    # The generated contract must satisfy the definition format the release
+    # tooling applies (the same parse `gb step check` runs) before it is
+    # written anywhere.
+    parse_definition(yaml.safe_load(definition), source="<generated definition>")
+
+    # (path, text, mode): the launcher refuses to run a script that is not
+    # executable, so run.sh is written with the execute bit set.
+    files = [
+        (step_dir / "definition.yaml", definition, 0o644),
+        (
+            step_dir / "bash" / "step.yaml",
+            _render_scaffold(_STEP_YAML_TEMPLATE, step, name),
+            0o644,
+        ),
+        (
+            step_dir / "bash" / "bash_scripts" / name / "run.sh",
+            _render_scaffold(_RUN_SH_TEMPLATE, step, name),
+            0o755,
+        ),
+    ]
+    if with_workflow:
+        files.append(
+            (
+                workflow_path,
+                _render_scaffold(_WORKFLOW_TEMPLATE, step, name),
+                0o644,
+            )
+        )
+
+    for path, text, mode in files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        path.chmod(mode)
+        click.echo(f"wrote {path}")
+    click.echo(
+        f"next: edit the step, commit it, then run "
+        f"gb step check <repo-root> {step}"
+    )

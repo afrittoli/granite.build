@@ -31,6 +31,7 @@ from gbcommon.catalogue.steprelease import build_step_release_record
 from gbserver.catalogue import channel_cache, store
 from gbserver.catalogue.channel_cache import (
     ADMITTED,
+    HELD,
     PENDING,
     WITHDRAWN,
     ChannelCache,
@@ -161,7 +162,7 @@ def test_withdrawn_versions_never_come_back(tmp_path: Path) -> None:
     assert cache.admission(channel.name)[STEP]["1.0.0"] == WITHDRAWN
     assert cache.reasons(channel.name) == {f"{STEP}/1.0.0": "broken upstream"}
     with pytest.raises(ChannelCacheError, match="never comes back"):
-        cache.approve(channel.name, STEP, "1.0.0")
+        cache.approve(accepted, STEP, "1.0.0")
 
 
 def test_pending_then_approve(tmp_path: Path) -> None:
@@ -177,13 +178,13 @@ def test_pending_then_approve(tmp_path: Path) -> None:
     result = cache.refresh(accepted, [accepted])
     assert result.versions == {STEP: {"1.0.0": PENDING}}
 
-    state = cache.approve(channel.name, STEP, "1.0.0")
+    state = cache.approve(accepted, STEP, "1.0.0")
     assert state == ADMITTED
     assert cache.status(channel.name)["versions"] == {STEP: {"1.0.0": ADMITTED}}
 
     # Approving a version the channel does not offer is refused.
     with pytest.raises(ChannelCacheError, match="offers no"):
-        cache.approve(channel.name, STEP, "9.9.9")
+        cache.approve(accepted, STEP, "9.9.9")
 
 
 def test_hold_majors_keeps_a_new_major_pending(tmp_path: Path) -> None:
@@ -388,6 +389,92 @@ def test_a_step_moving_to_another_repository_is_reverified(tmp_path: Path) -> No
     assert cache.admission(channel.name) == {}
 
 
+def test_refresh_holds_a_version_whose_record_no_longer_verifies(
+    tmp_path: Path,
+) -> None:
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": ADMITTED}}
+
+    # The step repo's record is rewritten with a broken signature: the
+    # next refresh re-verifies every admitted version and holds the one
+    # that no longer verifies, with a reason, instead of leaving it
+    # admitted (or withdrawing it).
+    record = (step.work / STEP / "1.0.0.json").read_bytes()
+    (step.work / STEP / "1.0.0.sig").write_text("not a signature", encoding="utf-8")
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "break the record")
+
+    result = cache.refresh(accepted, [accepted])
+
+    assert result.versions == {STEP: {"1.0.0": HELD}}
+    (reason,) = result.held[STEP].values()
+    assert "does not verify" in reason
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": HELD}}
+    assert cache.held_reasons(channel.name) == result.held
+    assert cache.status(channel.name)["held"] == result.held
+
+    # An approval re-verifies first and refuses while the record still
+    # fails, with the reason it was held for.
+    with pytest.raises(ChannelCacheError, match="held and still does not verify"):
+        cache.approve(accepted, STEP, "1.0.0")
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": HELD}}
+
+    # A further refresh keeps the version held (only an approval brings
+    # one back) and keeps its reason.
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": HELD}}
+    assert cache.held_reasons(channel.name)[STEP]["1.0.0"] == reason
+
+    # The record is signed again with the repository's signer: the
+    # approval re-verifies it and brings the version back, clearing the
+    # held reason.
+    (step.work / STEP / "1.0.0.sig").write_text(
+        sign_blob(record, step.private_key.read_bytes()), encoding="utf-8"
+    )
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "fix the record")
+    assert cache.approve(accepted, STEP, "1.0.0") == ADMITTED
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": ADMITTED}}
+    assert cache.held_reasons(channel.name) == {}
+
+
+def test_refresh_holds_a_version_whose_signer_key_is_dropped(
+    tmp_path: Path,
+) -> None:
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+
+    # A new index that no longer carries the repository's signer key: the
+    # admitted version cannot be verified against a trusted key anymore,
+    # so it is held rather than silently kept admitted.
+    signer = public_key_fingerprint(step.public_key.read_bytes())
+    (channel.work / "keys" / f"{signer}.pem").unlink()
+    entry = step.repository_entry(steps={STEP: {"versions": ["1.0.0"]}})
+    channel.publish(channel.index([entry]), keys={})
+
+    result = cache.refresh(accepted, [accepted])
+
+    assert result.versions == {STEP: {"1.0.0": HELD}}
+    (reason,) = result.held[STEP].values()
+    assert "carries no key for the repository's signer" in reason
+    assert cache.held_reasons(channel.name) == result.held
+
+    # A withdrawal still works on a held version (it is terminal whatever
+    # the state) and drops the held reason with it.
+    cache.withdraw(channel.name, STEP, "1.0.0", "compromised signer")
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": WITHDRAWN}}
+    assert cache.held_reasons(channel.name) == {}
+
+
 def test_approve_and_withdraw_wait_for_the_channel_lock(tmp_path: Path) -> None:
     step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
     channel = release_channel(tmp_path)
@@ -404,7 +491,7 @@ def test_approve_and_withdraw_wait_for_the_channel_lock(tmp_path: Path) -> None:
     # so a concurrent admin call is never overwritten by a stale copy.
     with cache._channel_lock(channel.name):
         approver = threading.Thread(
-            target=cache.approve, args=(channel.name, STEP, "1.0.0")
+            target=cache.approve, args=(accepted, STEP, "1.0.0")
         )
         approver.start()
         approver.join(1.0)

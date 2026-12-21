@@ -13,9 +13,14 @@ sit next to the
 catalogue resolution the server does at build time, and are admin-only the
 same way the catalogue approval endpoints are: the channel endpoints need a
 super-admin, the space one an admin of the space (or a super-admin).  The
-recipe lock endpoint is read-only, so a member of the space may call it too.
+read-only endpoints relax that: the recipe lock endpoint may be called by a
+member of the space, and the withdrawn-versions and step-lineage-builds
+endpoints by any authenticated caller (both read only state derived from
+the public signed indexes, and the latter filters its results by the
+caller's space access like the build listing APIs).
 """
 
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -26,8 +31,18 @@ from fastapi import FastAPI, HTTPException, Request, status
 from pydantic import BaseModel
 
 from gbcommon.catalogue.lockfile import parse_ref
-from gbserver.api.utils import is_space_admin, is_super_admin
-from gbserver.catalogue.channel_cache import ChannelCache, ChannelCacheError, due
+from gbserver.api.utils import (
+    NO_ACCESSIBLE_SPACE,
+    is_space_admin,
+    is_super_admin,
+    scope_space_name_filter,
+)
+from gbserver.catalogue.channel_cache import (
+    WITHDRAWN,
+    ChannelCache,
+    ChannelCacheError,
+    due,
+)
 from gbserver.catalogue.channel_pool import ChannelPool
 from gbserver.catalogue.channels_config import (
     AcceptedChannel,
@@ -109,6 +124,43 @@ class RecipeLockResponse(BaseModel):
     space: str
     recipe: str
     steps: Dict[str, RecipeLockStep]
+
+
+class ChannelWithdrawnResponse(BaseModel):
+    """A channel's currently withdrawn step versions, with their reasons.
+
+    ``withdrawn`` maps each step to its withdrawn versions, each carrying the
+    recorded withdrawal reason ("" when none was).
+    """
+
+    channel: str
+    withdrawn: Dict[str, Dict[str, str]]
+
+
+class StepLineageBuild(BaseModel):
+    """One build whose step lineage matched a step-lineage query.
+
+    The build's identity fields come from its stored record; the channel,
+    step, version and content_hash fields are the lineage record that matched
+    (the first one found for the build), so the caller can see why the build
+    is in the answer.
+    """
+
+    build_id: str
+    name: str
+    space_name: str
+    status: str
+    created_time: datetime
+    channel: str
+    step: str
+    version: str
+    content_hash: str
+
+
+class StepLineageBuildsResponse(BaseModel):
+    """The builds whose step lineage matched a step-lineage query."""
+
+    builds: List[StepLineageBuild]
 
 
 def _require_super_admin(request: Request) -> None:
@@ -269,16 +321,23 @@ def refresh_channel(name: str, request: Request) -> dict:
         "versions": {
             step: dict(states) for step, states in result.versions.items()
         },
+        "held": {
+            step: dict(reasons) for step, reasons in result.held.items()
+        },
     }
 
 
 @channels_api.post("/{name}/approve")
 def approve_version(name: str, body: VersionRequest, request: Request) -> dict:
-    """Approve a pending version of a channel's step (admin only)."""
+    """Approve a pending (or held) version of a channel's step (admin only).
+
+    A held version is re-verified first; the approval refuses while its
+    release record still does not verify.
+    """
     _require_super_admin(request)
-    _accepted(name)
+    accepted = _accepted(name)
     try:
-        ChannelCache.from_settings().approve(name, body.step, body.version)
+        ChannelCache.from_settings().approve(accepted, body.step, body.version)
     except ChannelCacheError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -309,10 +368,197 @@ def withdraw_version(name: str, body: WithdrawRequest, request: Request) -> dict
 
 @channels_api.get("/{name}/status")
 def channel_status(name: str, request: Request) -> dict:
-    """The channel's cached index commit and admission state (admin only)."""
+    """The channel's cached index commit and admission state (admin only).
+
+    The response also says whether the deployment pinned a signer for the
+    channel: a channel accepted without one (a development server only)
+    reports ``signer_pinned: false``, which ``gb channel status`` shows as
+    "signer not pinned".
+    """
     _require_super_admin(request)
+    accepted = _accepted(name)
+    result = ChannelCache.from_settings().status(name)
+    result["signer_pinned"] = bool(accepted.keys)
+    return result
+
+
+@channels_api.get("/{name}/withdrawn")
+def channel_withdrawn(name: str, request: Request) -> ChannelWithdrawnResponse:
+    """The channel's currently withdrawn step versions (read-only).
+
+    The union of the versions the server's cache holds withdrawn (the
+    admission state an admin's withdrawal or the gate set) and the versions
+    the cached index itself lists as withdrawn — the same two places step
+    resolution refuses a version at.  Each carries the recorded withdrawal
+    reason, "" when none was.  Read-only and open to any authenticated
+    caller: a channel index is a public signed document, and a withdrawn
+    version is the one piece of its state a build's reader needs to judge a
+    past build (``gb build lineage --show-withdrawn`` reads this).  Only the
+    current cache state is reported; the stored lineage of past builds is
+    never rewritten to match it.
+    """
     _accepted(name)
-    return ChannelCache.from_settings().status(name)
+    cache = ChannelCache.from_settings()
+    reasons = cache.reasons(name)
+    withdrawn: Dict[str, Dict[str, str]] = {}
+
+    def _add(step: str, version: str) -> None:
+        withdrawn.setdefault(step, {}).setdefault(
+            version, reasons.get(f"{step}/{version}", "")
+        )
+
+    for step, states in cache.admission(name).items():
+        for version, state in states.items():
+            if state == WITHDRAWN:
+                _add(step, version)
+    index = cache.cached_index(name)
+    if index is not None:
+        for repository in index.repositories:
+            for step, entry in repository.steps.items():
+                for version in entry.withdrawn:
+                    _add(step, version)
+    return ChannelWithdrawnResponse(
+        channel=name,
+        withdrawn={
+            step: dict(versions) for step, versions in sorted(withdrawn.items())
+        },
+    )
+
+
+def _hash_key(value: str) -> str:
+    """A content hash without its ``sha256:`` prefix, so both spellings match."""
+    return value[len("sha256:") :] if value.startswith("sha256:") else value
+
+
+def _step_lineage_record(step_run: Any) -> Optional[Dict[str, Any]]:
+    """The channel lineage record a step run stored, None when it has none.
+
+    A step resolved from a channel records its origin (see
+    ``ChannelHit.lineage``) in ``StoredStepRun.metadata`` under the
+    ``catalogue`` key, as a JSON string.  Anything else — no metadata, no
+    ``catalogue`` key, a value that is not a JSON object — is not a channel
+    lineage record and contributes nothing.
+    """
+    metadata = getattr(step_run, "metadata", None)
+    if not isinstance(metadata, dict):
+        return None
+    raw = metadata.get("catalogue")
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _record_matches(
+    record: Dict[str, Any],
+    content_hash: str,
+    channel: str,
+    step: str,
+    version: str,
+) -> bool:
+    """Whether a lineage record matches every filter that was given.
+
+    The ``content_hash`` compares without its ``sha256:`` prefix, so both
+    spellings of the same hash match; the other filters compare exactly.
+    """
+    if content_hash and _hash_key(str(record.get("content_hash") or "")) != _hash_key(
+        content_hash
+    ):
+        return False
+    for field, wanted in (("channel", channel), ("step", step), ("version", version)):
+        if wanted and str(record.get(field) or "") != wanted:
+            return False
+    return True
+
+
+@channels_api.get("/step-lineage/builds")
+def find_builds_by_step_lineage(
+    request: Request,
+    content_hash: str = "",
+    channel: str = "",
+    step: str = "",
+    version: str = "",
+    space_name: str = "",
+) -> StepLineageBuildsResponse:
+    """Find builds whose step lineage matches the given filters.
+
+    A channel step's stored lineage record (channel, step name, version,
+    commit, content hash) is never modified after the build runs — a
+    withdrawal changes the channel's state, not the past.  This endpoint
+    answers the question a withdrawal raises: which builds used what is now
+    withdrawn.  A record matches when it agrees with every filter given:
+    ``content_hash`` anchors the query (the hash of the step tree a build
+    verified, with or without its ``sha256:`` prefix), and ``channel``,
+    ``step`` and ``version`` narrow it — or name the target outright, which
+    is how ``gb channel withdraw`` finds the builds that used the withdrawn
+    version.  At least one filter is required (422 otherwise).
+
+    Read-only.  Scoped by the caller's space access like the build listing
+    APIs (``scope_space_name_filter``): a caller sees a matching build only
+    in a space they may list builds of, and ``space_name`` narrows further.
+    A super admin sees every match.
+
+    The step runs are scanned page by page (the lineage record rides the
+    step run's JSON column, which no index serves), so this is a whole-store
+    read: bounded memory, not a cheap lookup.  Each build appears once, with
+    the first matching record found for it.
+    """
+    if not any((content_hash, channel, step, version)):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "One of content_hash, channel, step or version is required to "
+                "search builds by step lineage"
+            ),
+        )
+    scoped_space_name = scope_space_name_filter(request, space_name)
+    if scoped_space_name is NO_ACCESSIBLE_SPACE:
+        return StepLineageBuildsResponse(builds=[])
+    storage = get_admin_storage()
+    matched: Dict[str, Dict[str, Any]] = {}
+    for page in storage.step_storage.get_paged():
+        for step_run in page:
+            record = _step_lineage_record(step_run)
+            if record is None or not _record_matches(
+                record, content_hash, channel, step, version
+            ):
+                continue
+            # A build with several matching steps reports the first record
+            # found for it: once per build is the shape callers page over.
+            matched.setdefault(getattr(step_run, "build_id", ""), record)
+    if not matched:
+        return StepLineageBuildsResponse(builds=[])
+    builds = storage.build_storage.get_by_where({"uuid": sorted(matched)})
+    allowed: Optional[List[str]] = None
+    if isinstance(scoped_space_name, list):
+        allowed = scoped_space_name
+    elif scoped_space_name:
+        allowed = [scoped_space_name]
+    entries: List[StepLineageBuild] = []
+    for build in builds:
+        if allowed is not None and build.space_name not in allowed:
+            continue
+        record = matched[build.uuid]
+        entries.append(
+            StepLineageBuild(
+                build_id=build.uuid,
+                name=build.name,
+                space_name=build.space_name,
+                status=str(build.status.name),
+                created_time=build.created_time,
+                channel=str(record.get("channel") or ""),
+                step=str(record.get("step") or ""),
+                version=str(record.get("version") or ""),
+                content_hash=str(record.get("content_hash") or ""),
+            )
+        )
+    entries.sort(key=lambda entry: (entry.created_time, entry.build_id), reverse=True)
+    return StepLineageBuildsResponse(builds=entries)
 
 
 @channels_api.post("/space/{space_name}/update")

@@ -19,12 +19,24 @@ PyPI distribution),
 server's cache and admission state). Working demo indexes sit in
 [`demo/catalogue/channels/`](../../demo/catalogue/channels/).
 
+## Scope
+
+The MVP targets **sharing steps between teams inside one organisation**: a
+deployment accepts the channels its organisation maintains, pins their signing
+keys, and gates what its spaces take from them. The design is deliberately
+prepared for a public marketplace — signed indexes, pinned signer keys per
+repository, per-version release records with content hashes, and an admission
+gate with withdrawal — but the MVP runs no hosted registry of its own, and
+publishing to public registries is refused. A deployment that wants to share
+beyond its organisation is expected to host its own gbserver and accept
+channels explicitly, until a marketplace exists.
+
 ## Roles
 
 Four roles share the work.
 
 - **Step authors** name their steps, write the step's `definition.yaml`, and
-  cut releases with `gb step check` and `gb step release`.
+  cut releases with `gb step init`, `gb step check` and `gb step release`.
 - **Channel maintainers** maintain a channel's `channel.yaml`, sign it, and
   publish it in a git repository that carries the channel's public keys. A
   channel maintainer is independent of any deployed system.
@@ -63,6 +75,36 @@ change:
 The new version must be higher than the previous release, and its bump must
 not be lower than the contract requires. A higher bump than required is
 allowed.
+
+### `gb step init`
+
+```shell
+gb step init <category>/<name> [--dir DIR] [--with-workflow]
+```
+
+Scaffolds a new step at `DIR/<category>/<name>` (`DIR` defaults to the
+current directory), ready to be filled in and released. It writes:
+
+- `<category>/<name>/definition.yaml` — the step's contract at major 1,
+  version 1.0.0 (a definition's major must be 1 or greater, so a first
+  release cannot start at `0.x`), with one example config parameter to be
+  replaced or removed;
+- `<category>/<name>/bash/step.yaml` and
+  `<category>/<name>/bash/bash_scripts/<name>/run.sh` — a bash
+  implementation modelled on the
+  [demo catalogue steps](../../demo/catalogue/repos), launched through the
+  Bash environment with the shared `space://monitors/bash` monitor.
+
+With `--with-workflow` it also writes `.github/workflows/step-release.yml`
+under `DIR`, a GitHub Actions workflow that runs `gb step check` and
+`gb step release` when a tag is pushed or on manual dispatch, pushes the
+release tag the release creates and uploads the signed record as an
+artifact. The workflow holds no secret itself: it reads the PEM private
+key that signs the record from the repository's `GB_STEP_RELEASE_KEY`
+secret.
+
+The command refuses to overwrite anything that already exists, and runs
+without a gbserver.
 
 ### `gb step check`
 
@@ -356,6 +398,16 @@ or `pypi+<simple-index-base>` location (see
 [Distribution](#distribution)); the refresh verifies the index the same way
 whatever the location.
 
+The `keys` list is the deployment's **pinned signer** for the channel, and
+pinning one is required: accepting a channel without a pinned signer public
+key or fingerprint is refused on a production server. A development server
+(a standalone server, or one whose deployment name is a development one — the
+same rule the `step_sources` policy follows) accepts it instead, logging a
+warning, and verifies the channel's index against the keys its own repository
+carries: a trust-on-first-use arrangement for local experimentation, never
+for a shared deployment. `gb channel status` prints `signer not pinned` for
+such a channel, so the relaxation never reads as a configured pin.
+
 ### The gate
 
 The gate decides how a new step version of the channel is admitted on
@@ -398,6 +450,18 @@ copy of is left out and retried on the next refresh. A version already in the
 admission state keeps its state, so a pending version stays pending until
 approved.
 
+Every refresh also re-checks what it already admitted: each `admitted`
+version's release record is fetched and verified again, against the keys the
+freshly verified index trusts for its repository. Trust changes — a signer
+key rotated, a record rewritten, a key the channel repo no longer carries —
+and a version that no longer verifies moves to the `held` state, with the
+reason recorded beside the admission state. The refresh reports every held
+version (`gb channel refresh` prints each one with its reason), and
+`gb channel status` shows them. A held version is not admitted (no step
+resolution serves it) and not withdrawn (a withdrawal is terminal): it stays
+held until an approval re-verifies it, and a refresh never restores one on
+its own.
+
 Any failure before the index is recorded keeps the previous cached index,
 admission state and commit. The verified step trees land in the shared
 catalogue store, where step resolution finds them.
@@ -412,20 +476,81 @@ never contacts the step repository to list tags.
 
 ### Approve, withdraw, status
 
-A version ends in one of four states: `admitted`, `pending`, `rejected` or
-`withdrawn`.
+A version ends in one of five states: `admitted`, `pending`, `rejected`,
+`withdrawn` or `held`.
 
 - `gb channel approve NAME STEP VERSION` (admin) approves a pending or
-  rejected version, moving it to `admitted`.
+  rejected version, moving it to `admitted`. Approving a **held** version
+  re-verifies its release record first — against the channel's cached index
+  and the keys it carries — and refuses, with the reason, while the record
+  still does not verify; an approval is the only way back from `held`.
 - `gb channel withdraw NAME STEP VERSION --reason REASON` (admin) withdraws a
   version, recording the reason. The version must be one the channel offered,
   spelled canonically (`1.2.3`, not `01.2.3`): a withdrawal that would
   silently miss its version is refused. A withdrawn version never comes
-  back: approval of a withdrawn version is refused.
+  back: approval of a withdrawn version is refused. After withdrawing, the
+  command prints the builds on the server that used the withdrawn version
+  (see below).
 - `gb channel status NAME` (admin) prints the channel's cached index commit
-  and every step version with its state.
+  and every step version with its state, the reason a version is held for,
+  and `signer not pinned` when the deployment accepted the channel without a
+  pinned signer (a development server only).
 
 These commands call the server's admin REST API and need a super-admin token.
+
+### Withdrawal and past builds
+
+Stored lineage is never modified. A step resolved from a channel records its
+origin — channel, version, commit, content hash — in the build's step
+lineage when it runs, and a later withdrawal changes the channel's state,
+not that record: a past build keeps saying exactly what it ran, even once
+the channel refuses to hand that version out again. The question a
+withdrawal raises — which builds ran what is now withdrawn? — is answered by
+reading the stored records against the channel's current state, never by
+rewriting them.
+
+Two read-only server APIs answer it:
+
+- `GET /channels/step-lineage/builds` finds the builds whose step lineage
+  matches a `content_hash` (the hash of the step tree a build verified, with
+  or without its `sha256:` prefix), optionally narrowed by `channel`,
+  `step`, `version` and `space_name`; the three version fields may also name
+  the target outright. At least one filter is required. The results are
+  scoped by the caller's space access, like the build listing APIs: a
+  caller sees a matching build only in a space they may list builds of, and
+  a super admin sees every match. Each build appears once, with the lineage
+  record that matched it.
+- `GET /channels/{name}/withdrawn` returns the channel's currently withdrawn
+  step versions with their reasons, as any authenticated caller. The state
+  it reports is public by construction — a channel index is a signed public
+  document, and the withdrawn versions are the ones its own `withdrawn:`
+  lists or the server's cache refuse to distribute.
+
+On top of these:
+
+- `gb channel withdraw` prints, after the withdrawal, the builds that used
+  the withdrawn version (via the step-lineage API above). The listing is
+  informational: if it fails, the withdrawal has still happened and only a
+  warning is printed.
+- `gb build lineage --show-withdrawn` (off by default) decorates the channel
+  steps of a build whose version is now withdrawn — `withdrawn=True` and,
+  when recorded, the reason in the simple and full formats; `withdrawn:
+  true` (and `withdrawn_reason`) on the record in the json format. The
+  decoration reads the channel's current state; the stored record is
+  unchanged, and without the flag the output is exactly what it was.
+
+### Scan evidence on release records
+
+The gate's `checks` name required checks, but the evidence of a check is not
+part of any record yet. The plan is to attach scan evidence (a vulnerability
+or licence scan of the step tree) to the step release record as a signed
+referrer: the scan result, or a verifiable reference to it, is signed by the
+scanner and linked to the release the same way the channel index links its
+repositories, so the admission gate can one day admit a version only with
+passing evidence attached. In the MVP, scanning runs upstream of the
+release: the step author scans before cutting the release, and the gate's
+`checks` remain a stub registry recording that a check is required, not its
+outcome.
 ## Spaces
 
 A space subscribes to accepted channels with a `channels:` list in its
@@ -557,7 +682,9 @@ run, never one read from the archive again.
 
 `gb build lineage` prints a channel step's record — its channel, version,
 commit, content hash, that it verified, whether a lock entry pinned it, and
-which location served the verified copy:
+which location served the verified copy; `--show-withdrawn` decorates a
+record whose version the channel has since withdrawn (see
+[Withdrawal and past builds](#withdrawal-and-past-builds)):
 
 ```
 eval/score@2: resolution=channel channel=acme version=2.4.1 commit=<sha> content_hash=deadbeef verified=True locked=True location=git https://github.com/acme/eval-steps.git
