@@ -28,7 +28,7 @@ def _read_recipe(recipe_dir: Path) -> dict:
     """The parsed ``recipe.yaml`` of ``recipe_dir``, validated.
 
     Fails the command when the file is missing or malformed.  The CLI knows
-    no server, so a ``file://`` catalogue pin is not checked here.
+    no server, so the channel steps are not resolved here.
     """
     import yaml
 

@@ -180,8 +180,8 @@ def test_requirements_parse_and_default_to_empty():
         "acme:eval/score@2": ">=2.3,<3",
         "gb:train@1": "==1.0.0",
     }
-    # A recipe without steps: no requirements, catalogue pins unchanged.
-    plain = parse_recipe({"name": "plain", "catalogues": []})
+    # A recipe without steps: no requirements.
+    plain = parse_recipe({"name": "plain"})
     assert plain.requirements == {}
     assert parse_recipe({"name": "plain"}).requirements == {}
 
@@ -247,9 +247,7 @@ def test_the_lock_wins_over_a_contradictory_requirement(subscribed):
     ref = f"{channel.name}:{STEP}@2"
     # The requirement asks for 2.4.1, the lock pins 2.3.0: the lock is
     # checked against the candidates before the requirement filter.
-    SpaceURI.set_recipe_channels(
-        {ref: ">=2.4"}, {ref: _entry(pool, channel, "2.3.0")}
-    )
+    SpaceURI.set_recipe_channels({ref: ">=2.4"}, {ref: _entry(pool, channel, "2.3.0")})
 
     resolved = _resolve(f"space://steps/{ref}")
 
@@ -321,9 +319,7 @@ def _recipe_dir(tmp_path: Path, channel, lock: LockFile = None) -> Path:
     return build_dir
 
 
-def test_install_recipe_reads_the_requirements_and_the_lock_file(
-    subscribed, tmp_path
-):
+def test_install_recipe_reads_the_requirements_and_the_lock_file(subscribed, tmp_path):
     _step, channel, settings, pool = subscribed
     _base(subscribed)
     ref = f"{channel.name}:{STEP}@2"
@@ -516,14 +512,15 @@ def _request(channel, requirement: str = ">=2.4") -> channels_api.RecipeLockRequ
 def test_recipe_lock_endpoint_resolves_each_reference(subscribed, as_member):
     step, channel, settings, _pool = subscribed
     request = _fake_request()
-    with override_catalogue_settings(settings), patch.object(
-        channels_api,
-        "_space_subscriptions",
-        return_value=[SpaceChannel(name=channel.name)],
+    with (
+        override_catalogue_settings(settings),
+        patch.object(
+            channels_api,
+            "_space_subscriptions",
+            return_value=[SpaceChannel(name=channel.name)],
+        ),
     ):
-        result = channels_api.resolve_recipe_lock(
-            SPACE, _request(channel), request
-        )
+        result = channels_api.resolve_recipe_lock(SPACE, _request(channel), request)
 
     assert result.space == SPACE
     assert result.recipe == "chan-smoke"
@@ -536,10 +533,13 @@ def test_recipe_lock_endpoint_resolves_each_reference(subscribed, as_member):
 
 def test_recipe_lock_endpoint_honours_the_requirement(subscribed, as_member):
     _step, channel, settings, _pool = subscribed
-    with override_catalogue_settings(settings), patch.object(
-        channels_api,
-        "_space_subscriptions",
-        return_value=[SpaceChannel(name=channel.name)],
+    with (
+        override_catalogue_settings(settings),
+        patch.object(
+            channels_api,
+            "_space_subscriptions",
+            return_value=[SpaceChannel(name=channel.name)],
+        ),
     ):
         result = channels_api.resolve_recipe_lock(
             SPACE, _request(channel, requirement="==2.3.0"), _fake_request()
@@ -548,31 +548,31 @@ def test_recipe_lock_endpoint_honours_the_requirement(subscribed, as_member):
     assert result.steps[f"{channel.name}:{STEP}@2"].version == "2.3.0"
 
 
-def test_recipe_lock_endpoint_refuses_an_unsubscribed_channel(
-    subscribed, as_member
-):
+def test_recipe_lock_endpoint_refuses_an_unsubscribed_channel(subscribed, as_member):
     _step, channel, settings, _pool = subscribed
     request = channels_api.RecipeLockRequest(
         name="chan-smoke", steps={f"other:{STEP}@2": ">=2"}
     )
-    with override_catalogue_settings(settings), patch.object(
-        channels_api,
-        "_space_subscriptions",
-        return_value=[SpaceChannel(name=channel.name)],
+    with (
+        override_catalogue_settings(settings),
+        patch.object(
+            channels_api,
+            "_space_subscriptions",
+            return_value=[SpaceChannel(name=channel.name)],
+        ),
     ):
         with pytest.raises(HTTPException, match="subscribes to no channel"):
             channels_api.resolve_recipe_lock(SPACE, request, _fake_request())
 
 
-def test_recipe_lock_endpoint_refuses_a_malformed_reference(
-    subscribed, as_member
-):
+def test_recipe_lock_endpoint_refuses_a_malformed_reference(subscribed, as_member):
     _step, _channel, settings, _pool = subscribed
     request = channels_api.RecipeLockRequest(
         name="chan-smoke", steps={f"{STEP}@2": ">=2"}
     )
-    with override_catalogue_settings(settings), patch.object(
-        channels_api, "_space_subscriptions", return_value=[]
+    with (
+        override_catalogue_settings(settings),
+        patch.object(channels_api, "_space_subscriptions", return_value=[]),
     ):
         with pytest.raises(HTTPException, match="must be"):
             channels_api.resolve_recipe_lock(SPACE, request, _fake_request())
@@ -585,17 +585,15 @@ def test_recipe_lock_endpoint_needs_a_member(subscribed):
             get_by_name=lambda name: SimpleNamespace(name=name)
         )
     )
-    with override_catalogue_settings(settings), patch.object(
-        channels_api, "is_super_admin", return_value=False
-    ), patch.object(channels_api, "is_space_admin", return_value=False), patch.object(
-        channels_api, "space_access_check", return_value=False
-    ), patch.object(
-        channels_api, "get_admin_storage", return_value=storage
+    with (
+        override_catalogue_settings(settings),
+        patch.object(channels_api, "is_super_admin", return_value=False),
+        patch.object(channels_api, "is_space_admin", return_value=False),
+        patch.object(channels_api, "space_access_check", return_value=False),
+        patch.object(channels_api, "get_admin_storage", return_value=storage),
     ):
         with pytest.raises(HTTPException, match="Membership of space"):
-            channels_api.resolve_recipe_lock(
-                SPACE, _request(channel), _fake_request()
-            )
+            channels_api.resolve_recipe_lock(SPACE, _request(channel), _fake_request())
 
 
 def test_recipe_lock_endpoint_needs_an_existing_space(subscribed, as_member):
@@ -603,8 +601,9 @@ def test_recipe_lock_endpoint_needs_an_existing_space(subscribed, as_member):
     storage = SimpleNamespace(
         space_storage=SimpleNamespace(get_by_name=lambda name: None)
     )
-    with override_catalogue_settings(settings), patch.object(
-        channels_api, "get_admin_storage", return_value=storage
+    with (
+        override_catalogue_settings(settings),
+        patch.object(channels_api, "get_admin_storage", return_value=storage),
     ):
         with pytest.raises(HTTPException, match="not found"):
             channels_api.resolve_recipe_lock(
@@ -637,9 +636,11 @@ def test_recipe_lock_endpoint_caps_the_references(subscribed, as_member):
     cap = channels_api.MAX_RECIPE_LOCK_STEPS
     at_cap = {f"acme:step-{index}@1": ">=2" for index in range(cap)}
     over = {f"acme:step-{index}@1": ">=2" for index in range(cap + 1)}
-    with override_catalogue_settings(settings), patch.object(
-        channels_api, "_space_subscriptions", return_value=[]
-    ), patch.object(channels_api, "ChannelPool", _StubPool):
+    with (
+        override_catalogue_settings(settings),
+        patch.object(channels_api, "_space_subscriptions", return_value=[]),
+        patch.object(channels_api, "ChannelPool", _StubPool),
+    ):
         result = channels_api.resolve_recipe_lock(
             SPACE,
             channels_api.RecipeLockRequest(name="chan-smoke", steps=at_cap),

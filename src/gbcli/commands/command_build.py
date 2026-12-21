@@ -1231,13 +1231,11 @@ def lineage(ctx, build_id, format, skip_version_check, quiet):
     Access build lineage
 
     Provide build ID or URL. After the table (simple and full formats), each
-    step that carries a lineage record prints one line: a catalogue step's
-    recorded origin (catalogue, version, commit, content hash, signer,
-    verification, pinned_by, the recipe's name and sha256, config_sha256), a
-    channel step's recorded origin (channel, version, commit, content hash,
-    verified, whether a lock entry pinned it), or a space, file or builtin
-    step's resolution. The json format carries the same records under each
-    row's ``step_lineage``.
+    step that carries a lineage record prints one line: a channel step's
+    recorded origin (channel, version, commit, content hash, verified,
+    whether a lock entry pinned it, config_sha256), or a space, file or
+    builtin step's resolution. The json format carries the same records
+    under each row's ``step_lineage``.
     """
     enforce_version_check(ctx, skip_version_check)
 
@@ -1379,7 +1377,7 @@ def lineage(ctx, build_id, format, skip_version_check, quiet):
             console.print(table)
 
             # Step lineage: one line per step that carries a lineage record
-            # (a catalogue step's origin, or any other step's resolution),
+            # (a channel step's origin, or any other step's resolution),
             # printed after the table so the table itself is unchanged.
             step_lines = step_lineage_lines(lineage_dict)
             if step_lines:
