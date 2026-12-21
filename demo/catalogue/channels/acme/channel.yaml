@@ -10,6 +10,9 @@ repositories:
     records: http://127.0.0.1:3001/acme/eval-steps-releases.git
     steps:
       eval/toy-accuracy:
-        range: ">=1,<2"
+        # Every major: scenario 21 releases a breaking change as a new major,
+        # and the deployment's gate (not the channel) holds new majors for an
+        # approval.
+        range: ">=1"
       eval/toy-latency:
         versions: ["1.0.0"]

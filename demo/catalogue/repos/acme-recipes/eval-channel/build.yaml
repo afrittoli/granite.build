@@ -1,0 +1,12 @@
+granite.build:
+  name: eval-channel
+  targets:
+    accuracy:
+      environment_uri: space://environments/bash
+      outputs:
+        results:
+          uri: "env:///tmp/gb-demo-eval-channel"
+          type: fileset
+      steps:
+        - step_uri: space://steps/acme:eval/toy-accuracy@1
+          config: {limit: 20, threshold: 0.7}

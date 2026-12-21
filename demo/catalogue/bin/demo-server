@@ -79,6 +79,14 @@ DEPLOYMENT="$SERVER_DIR/deployment.yaml"
 # to read it), the development profile from the git+file bare mirror under
 # .state.
 #
+# Both profiles accept the acme channel: its index is the copy
+# bin/step-release-job signs into .state/channels/acme, which the scenarios
+# publish as the git repository at .state/git/channels/acme.git (carrying the
+# channel's public keys) before they refresh it.  The signing key is the acme
+# CI key, so the accepted fingerprint is computed from it here.  The gate
+# auto-admits the 1.x releases and holds every new major for an approval
+# (gb channel approve), the story scenario 22 shows.
+#
 # The production profile also accepts acme/eval-steps pinned by its public
 # source URI (git+http, loopback only), the form scenario 06 pins: the mirrors
 # match such a pin by source, but the signers' and approvers' catalogues and the
@@ -106,6 +114,18 @@ write_deployment() {
   local mirrors=""
   local prod_scopes=""
   local public_records=""
+  # The fingerprint of the acme CI public key: the key allowed to sign the
+  # acme channel index (bin/demo-up generates the pair per run).
+  local acme_fingerprint
+  acme_fingerprint=$(gb_python - "$STATE_DIR/keys/acme-ci.pub" <<'PY'
+import sys
+from pathlib import Path
+
+from gbcommon.catalogue.signing import public_key_fingerprint
+
+print(public_key_fingerprint(Path(sys.argv[1]).read_bytes()))
+PY
+  )
   if [[ "$SERVER_PROFILE" == "production" ]]; then
     allowed_hosts="[localhost, 127.0.0.1]"
     approvals="git+http://$internal/security/approvals.git"
@@ -219,17 +239,30 @@ $public_records
       - kind: git
         uri: $approvals
         path: approvals
+accepted_channels:
+  - name: acme
+    uri: git+file://$git/channels/acme.git
+    keys:
+      - $acme_fingerprint
+    gate:
+      auto_admit: ">=1,<2"
+      manual_approval: true
 $mirrors
 EOF
 }
 
-# ensure_space -- the space the scenarios pin catalogues in.  The scenarios
-# rewrite its catalogues: list with bin/demo-pin.
+# ensure_space -- the space the scenarios pin catalogues and subscribe to
+# channels in.  The scenarios rewrite its catalogues: list with bin/demo-pin.
+# The standalone server registers its space directory under the name "public"
+# (with the aliases "standalone" and "local"), and a build's channel pool keys
+# the space's subscription state by the name its space.yaml carries — so the
+# yaml must say "public" for gb space channels update and gb recipe lock (which
+# name the space by its registered name) and the builds to agree on one space.
 ensure_space() {
   mkdir -p "$SPACE_DIR"
-  [[ -s "$SPACE_DIR/space.yaml" ]] && return 0
-  cat >"$SPACE_DIR/space.yaml" <<EOF
-name: catalogue-demo
+  if [[ ! -s "$SPACE_DIR/space.yaml" ]]; then
+    cat >"$SPACE_DIR/space.yaml" <<EOF
+name: public
 secret_manager:
   type: local
   config: {}
@@ -238,6 +271,22 @@ base_uris:
   - file://$REPO_ROOT/configurations/assets
 catalogues: []
 EOF
+    return 0
+  fi
+  # A demo state from before the name was aligned still carries another name;
+  # move it onto the registered one.
+  gb_python - "$SPACE_DIR/space.yaml" <<'PY'
+import sys
+
+import yaml
+
+path = sys.argv[1]
+space = yaml.safe_load(open(path)) or {}
+if space.get("name") != "public":
+    space["name"] = "public"
+    with open(path, "w") as handle:
+        handle.write(yaml.safe_dump(space, sort_keys=False))
+PY
 }
 
 is_up() {

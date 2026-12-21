@@ -1,0 +1,8 @@
+# The channel steps this recipe uses, each with the version range its
+# resolution must satisfy. A build started from the recipe resolves the
+# reference through the channels the space subscribes to, narrowed by the
+# range; the lock file gb recipe lock writes pins the release exactly.
+name: eval-channel
+description: Accuracy check of one model through the acme channel.
+steps:
+  acme:eval/toy-accuracy@1: ">=1,<2"
