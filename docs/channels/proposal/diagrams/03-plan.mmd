@@ -1,23 +1,26 @@
 ---
-title: Six phases build channels on step releases; follow-up work comes after
+title: Eight parts; the MVP covers the core of parts 1 to 6 and 8
 ---
 flowchart LR
-  ch1["<b>CH-1 Releases</b><br/>version, bump check<br/>signed record<br/>path-prefixed tag"]
-  ch2["<b>CH-2 Accept, gate</b><br/>accepted channels<br/>refresh verifies<br/>space subscriptions"]
-  ch3["<b>CH-3 Resolution</b><br/>offered, admitted, narrowed<br/>lock file format"]
-  ch4["<b>CH-4 Recipes</b><br/>requirements<br/>gb recipe lock<br/>gb build lineage"]
-  ch5["<b>CH-5 Demo</b><br/>demo on channels;<br/>earlier demo code removed"]
-  ch6["<b>CH-6 Backends</b><br/>OCI and PyPI<br/>mirror rules<br/>every copy verified<br/><i>then prod: switch, verify</i>"]
-  fu["<b>Follow-up work</b><br/>recipe signing<br/>Sigstore, scans<br/>public marketplace"]
-  ch1 --> ch2
-  ch1 --> ch3
-  ch3 --> ch4
-  ch3 --> ch5
-  ch4 --> fu
-  ch4 --> ch6
-  ch5 --> ch6
-  note["Any phase: legacy steps (#736) move into the gb channel; the LSF template's steps stay until #741"]
-  classDef main fill:#e5edff,stroke:#0f62fe,stroke-width:2px
-  classDef ref fill:#f2f4f8,stroke:#6f6f6f
-  class ch1 main
-  class note ref
+  p1["<b>1. Step releases</b><br/>MVP: versions, bump rules, signed records<br/>later: image digests, release notes"]
+  p2["<b>2. Channels and trust</b><br/>MVP: signed channel.yaml, pinned keys, recheck<br/>later: Sigstore keyless"]
+  p3["<b>3. Admission gate and withdrawal</b><br/>MVP: auto-admit, approval, hold, withdraw<br/>later: checks that run, scan evidence"]
+  p4["<b>4. Distribution</b><br/>MVP: git, OCI, PyPI, mirrors"]
+  p5["<b>5. Spaces and resolution</b><br/>MVP: subscriptions, narrowing, step_sources<br/>later: scheduled updates, discovery"]
+  p6["<b>6. Recipes, locks and lineage</b><br/>MVP: requirements, lock, lineage<br/>later: recipe signing, --with-step"]
+  p7["<b>7. Framework steps and prod</b><br/>later: 35 steps released through gb,<br/>prod switched"]
+  p8["<b>8. Wider distribution</b><br/>MVP: gb step init (bash), gb channel init<br/>later: other environments, marketplace"]
+  demo["Demo built with the MVP:<br/>real-life scenarios across parts 1 to 6"]
+  p1 --> p2 --> p3 --> p5 --> p6
+  p2 --> p4
+  p4 --> p5
+  p1 --> p8
+  p6 --> p7
+  p3 --> p7
+  demo -.-> p6
+  classDef mvp fill:#e5edff,stroke:#0f62fe,stroke-width:2px
+  classDef later fill:#ffffff,stroke:#6f6f6f,stroke-dasharray:5 3
+  classDef note fill:#f2f4f8,stroke:#6f6f6f
+  class p1,p2,p3,p4,p5,p6,p8 mvp
+  class p7 later
+  class demo note

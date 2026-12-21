@@ -112,42 +112,47 @@ None of this slows down development. On a development server a build may name a 
 
 ```mermaid
 ---
-title: Six phases build channels on step releases; follow-up work comes after
+title: Eight parts; the MVP covers the core of parts 1 to 6 and 8
 ---
 flowchart LR
-  ch1["<b>CH-1 Releases</b><br/>version, bump check<br/>signed record<br/>path-prefixed tag"]
-  ch2["<b>CH-2 Accept, gate</b><br/>accepted channels<br/>refresh verifies<br/>space subscriptions"]
-  ch3["<b>CH-3 Resolution</b><br/>offered, admitted, narrowed<br/>lock file format"]
-  ch4["<b>CH-4 Recipes</b><br/>requirements<br/>gb recipe lock<br/>gb build lineage"]
-  ch5["<b>CH-5 Demo</b><br/>demo on channels;<br/>earlier demo code removed"]
-  ch6["<b>CH-6 Backends</b><br/>OCI and PyPI<br/>mirror rules<br/>every copy verified<br/><i>then prod: switch, verify</i>"]
-  fu["<b>Follow-up work</b><br/>recipe signing<br/>Sigstore, scans<br/>public marketplace"]
-  ch1 --> ch2
-  ch1 --> ch3
-  ch3 --> ch4
-  ch3 --> ch5
-  ch4 --> fu
-  ch4 --> ch6
-  ch5 --> ch6
-  note["Any phase: legacy steps (#736) move into the gb channel; the LSF template's steps stay until #741"]
-  classDef main fill:#e5edff,stroke:#0f62fe,stroke-width:2px
-  classDef ref fill:#f2f4f8,stroke:#6f6f6f
-  class ch1 main
-  class note ref
+  p1["<b>1. Step releases</b><br/>MVP: versions, bump rules, signed records<br/>later: image digests, release notes"]
+  p2["<b>2. Channels and trust</b><br/>MVP: signed channel.yaml, pinned keys, recheck<br/>later: Sigstore keyless"]
+  p3["<b>3. Admission gate and withdrawal</b><br/>MVP: auto-admit, approval, hold, withdraw<br/>later: checks that run, scan evidence"]
+  p4["<b>4. Distribution</b><br/>MVP: git, OCI, PyPI, mirrors"]
+  p5["<b>5. Spaces and resolution</b><br/>MVP: subscriptions, narrowing, step_sources<br/>later: scheduled updates, discovery"]
+  p6["<b>6. Recipes, locks and lineage</b><br/>MVP: requirements, lock, lineage<br/>later: recipe signing, --with-step"]
+  p7["<b>7. Framework steps and prod</b><br/>later: 35 steps released through gb,<br/>prod switched"]
+  p8["<b>8. Wider distribution</b><br/>MVP: gb step init (bash), gb channel init<br/>later: other environments, marketplace"]
+  demo["Demo built with the MVP:<br/>real-life scenarios across parts 1 to 6"]
+  p1 --> p2 --> p3 --> p5 --> p6
+  p2 --> p4
+  p4 --> p5
+  p1 --> p8
+  p6 --> p7
+  p3 --> p7
+  demo -.-> p6
+  classDef mvp fill:#e5edff,stroke:#0f62fe,stroke-width:2px
+  classDef later fill:#ffffff,stroke:#6f6f6f,stroke-dasharray:5 3
+  classDef note fill:#f2f4f8,stroke:#6f6f6f
+  class p1,p2,p3,p4,p5,p6,p8 mvp
+  class p7 later
+  class demo note
 ```
 
-<!-- SVG version: ![Six phases build channels on step releases; follow-up work comes after](diagrams/03-plan.svg) -->
+The plan has eight parts. The MVP implements the core of parts 1 to 6 and the scaffolding commands of part 8, enough to demonstrate the whole flow: a step is released and signed, a channel lists it, a system accepts the channel and admits the version, a space subscribes, and a recipe locks and runs it. The rest of each part, and all of part 7, come after the MVP.
 
-1. CH-1 · Step release and bump checks · version in the definition · contract diff · signed records · path-prefixed tags
-2. CH-2 · Accept, cache and gate · accepted channels · index and record verification · admission states · space subscriptions
-3. CH-3 · Resolution and lock file · reference form · offered ∩ admitted ∩ narrowed · lock format
-4. CH-4 · Recipes and lineage · requirements · `gb recipe lock` · `gb build lineage`
-5. CH-5 · Demo conversion and removal · the demo converts · the earlier demo code goes
-6. CH-6 · Backends · OCI and PyPI distributions · mirror rules
-7. CH-7 · Policy and follow-ups · `step_sources` · `gb step init`, `gb channel init` · withdrawal lists past builds · gate recheck
-8. Next · Framework steps and prod · definitions for the 35 framework steps · released through the `gb` channel · prod switched (not started)
+| Part | In the MVP | After the MVP |
+| --- | --- | --- |
+| 1. Step releases | Version in the definition, contract diff and bump rules, `gb step check` and `gb step release`, signed release records, path-prefixed tags, content hash | Image digests filled in the release record; release notes generated from contract diffs |
+| 2. Channels and trust | `channel.yaml` with signing and verification, accepted channels with pinned signer keys, refresh, recheck of admitted versions when keys change | Sigstore keyless signing for the `gb` channel |
+| 3. Admission gate and withdrawal | Auto-admit in range, manual approval, held majors, withdrawal that lists the builds that used a version | Checks that run a scanner or licence check; scan evidence as signed referrers; signed check results in the index; a security role |
+| 4. Distribution | Git, OCI and PyPI locations, mirror rules for air-gapped sites, every copy verified | (none planned) |
+| 5. Spaces and resolution | Subscriptions and narrowing, `step_sources`, resolution from the cache, the missing-version error | Scheduled updates run by the server; `requires_environment_variables`; channel steps in `gb step list` and `describe` |
+| 6. Recipes, locks and lineage | Recipe requirements, `gb recipe lock`, lock entries checked against the range, lineage with channel, version and content hash | Recipe signing; `--with-step` |
+| 7. Framework steps and prod | (none) | Definitions for the 35 framework steps with a drift test, selective CI by content hash, release through the `gb` channel, prod switched |
+| 8. Wider distribution | `gb step init` (bash) and `gb channel init` | `gb step init` for other environments; a public marketplace of channels and steps |
 
-CH-1 to CH-7 are done in the MVP. Follow-up work: `--with-step`, `requires_environment_variables`, release notes from contract diffs, recipe signing, Sigstore keyless signing, scan evidence as signed referrers, `gb step init` for other environments, a public marketplace.
+A demo was built as part of the MVP to show the proposal working on real-life scenarios: releasing a step, accepting and gating a channel, and locking and running a recipe (`demo/catalogue`, scenarios 21 to 23).
 
 Detail: [Implementation plan](#implementation-plan).
 
