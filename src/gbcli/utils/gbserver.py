@@ -512,6 +512,55 @@ def channel_status(token: str, name: str) -> Any:
     )
 
 
+def channel_withdrawn(token: str, name: str) -> Any:
+    """A channel's currently withdrawn step versions, with reasons (read-only)."""
+    url = f"{server_api('channels')}{name}/withdrawn"
+    return gb_server_request(
+        user_token=token,
+        url=url,
+        http_method="get",
+        body=None,
+        params=None,
+    )
+
+
+def channel_step_lineage_builds(
+    token: str,
+    content_hash: str = "",
+    channel: str = "",
+    step: str = "",
+    version: str = "",
+    space_name: str = "",
+) -> Any:
+    """Builds whose step lineage matches the given filters (read-only).
+
+    Each argument narrows the match; the server requires at least one.  A
+    ``content_hash`` anchors the query on the step tree a build verified,
+    while ``channel``/``step``/``version`` name a release outright — which is
+    how ``gb channel withdraw`` finds the builds that used the withdrawn
+    version.  Results are scoped by the caller's space access.
+    """
+    url = f"{server_api('channels')}step-lineage/builds"
+    params = {
+        key: value
+        for key, value in {
+            "content_hash": content_hash,
+            "channel": channel,
+            "step": step,
+            "version": version,
+            "space_name": space_name,
+        }.items()
+        if value
+    }
+    return gb_server_request(
+        user_token=token,
+        url=url,
+        http_method="get",
+        body=None,
+        params=params,
+    )
+
+
 def space_channels_update(
     token: str, space_name: str, name: Optional[str] = None
 ) -> Any:

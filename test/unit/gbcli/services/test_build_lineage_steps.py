@@ -17,6 +17,7 @@ table and json formats. Steps without a record must keep their output
 unchanged.
 """
 
+import contextlib
 import json
 from unittest import mock
 
@@ -24,9 +25,12 @@ import pytest
 from click.testing import CliRunner
 
 from gbcli.commands.command_build import cli as build_cli
+from gbcli.utils.gbserver_errors import GBServerHTTPError
 from gbcli.services.service_build import (
     build_lineage_gbserver,
     format_step_lineage,
+    mark_withdrawn_step_lineage,
+    step_lineage_channels,
     step_lineage_from_job_input_params,
     step_lineage_lines,
 )
@@ -279,9 +283,22 @@ def test_build_lineage_gbserver_attaches_step_lineage():
     ]
 
 
-def _invoke_lineage(payload, format_args):
-    with (
-        mock.patch("gbcli.commands.common_options.cli_config") as cli_config,
+def _invoke_lineage(payload, format_args, withdrawn=None, withdrawn_error=None):
+    """Invoke ``gb build lineage`` with the server seams patched.
+
+    ``withdrawn`` maps channel to the ``{step: {version: reason}}`` state the
+    server reports for it, so ``--show-withdrawn`` can be exercised without
+    a gbserver; ``withdrawn_error`` makes that read fail instead.  Neither
+    patches the channel state (safe only without ``--show-withdrawn``).
+    """
+
+    def _state(token, name):
+        if withdrawn_error is not None:
+            raise withdrawn_error
+        return {"channel": name, "withdrawn": (withdrawn or {}).get(name, {})}
+
+    patchers = [
+        mock.patch("gbcli.commands.common_options.cli_config"),
         mock.patch("gbcli.commands.command_build.get_user_token", return_value="token"),
         mock.patch(
             "gbcli.commands.command_build.get_build_lineage_url", return_value=""
@@ -299,8 +316,16 @@ def _invoke_lineage(payload, format_args):
         mock.patch(
             "gbcli.services.service_build.get_build_lineage", return_value=payload
         ),
-    ):
-        cli_config.return_value.is_standalone = False
+    ]
+    if withdrawn is not None or withdrawn_error is not None:
+        patchers.append(
+            mock.patch(
+                "gbcli.commands.command_build.channel_withdrawn", side_effect=_state
+            )
+        )
+    with contextlib.ExitStack() as stack:
+        entered = [stack.enter_context(patcher) for patcher in patchers]
+        entered[0].return_value.is_standalone = False
         return CliRunner().invoke(
             build_cli,
             ["lineage", _BUILD_ID, *format_args, "--skip-version-check"],
@@ -478,3 +503,173 @@ def test_step_lineage_skips_non_dict_steps_and_metadata():
     }
 
     assert step_lineage_from_job_input_params(facet) == []
+
+
+# ── --show-withdrawn: decorating records whose version is now withdrawn ──────
+
+# The channel's current state, as `GET /channels/{name}/withdrawn` reports
+# it: the record's acme eval/score 2.4.1 is withdrawn with a reason.
+_WITHDRAWN = {"acme": {"eval/score": {"2.4.1": "broken upstream"}}}
+
+
+def test_format_step_lineage_marks_withdrawn_versions():
+    # The withdrawn record gains withdrawn=True and its reason; the same
+    # record without the state, or with a version that is not withdrawn,
+    # prints exactly what it did before.
+    assert format_step_lineage(_CHANNEL_RECORD, _WITHDRAWN) == (
+        "eval/score@2: resolution=channel channel=acme version=2.4.1 "
+        f"commit={'a' * 40} content_hash=bbbbbbbb verified=True locked=True "
+        "withdrawn=True (broken upstream)"
+    )
+    assert format_step_lineage(_CHANNEL_RECORD) == format_step_lineage(
+        _CHANNEL_RECORD, None
+    )
+    other = {**_CHANNEL_RECORD, "version": "2.5.0"}
+    assert format_step_lineage(other, _WITHDRAWN) == format_step_lineage(other)
+    # A withdrawn version with no recorded reason decorates without one.
+    unreasoned = {"acme": {"eval/score": {"2.4.1": ""}}}
+    assert format_step_lineage(_CHANNEL_RECORD, unreasoned).endswith(
+        "withdrawn=True"
+    )
+
+
+def test_step_lineage_lines_decorate_withdrawn_steps():
+    rows = [
+        {"job_id": "job-1", "step_lineage": [_CHANNEL_RECORD]},
+        {"job_id": "job-2", "step_lineage": [_UNLOCKED_RECORD]},
+    ]
+
+    lines = step_lineage_lines(rows, _WITHDRAWN)
+
+    assert lines == [
+        format_step_lineage(_CHANNEL_RECORD, _WITHDRAWN),
+        format_step_lineage(_UNLOCKED_RECORD, _WITHDRAWN),
+    ]
+    # A resolution record names no channel, so no state can decorate it.
+    resolution = {"job_id": "job-3", "step_lineage": [{"resolution": "builtin"}]}
+    assert step_lineage_lines([resolution], _WITHDRAWN) == [
+        format_step_lineage({"resolution": "builtin"})
+    ]
+
+
+def test_step_lineage_channels_lists_the_channels():
+    rows = [
+        {"job_id": "job-1", "step_lineage": [_CHANNEL_RECORD]},
+        {"job_id": "job-2", "step_lineage": [{**_CHANNEL_RECORD, "channel": "gb"}]},
+        {"job_id": "job-3", "step_lineage": [{"resolution": "space"}]},
+        {"job_id": "job-4"},
+    ]
+    assert step_lineage_channels(rows) == ["acme", "gb"]
+    assert step_lineage_channels([]) == []
+    assert step_lineage_channels("not-a-list") == []
+
+
+def test_mark_withdrawn_step_lineage_copies_and_marks():
+    rows = [
+        {"job_id": "job-1", "step_lineage": [_CHANNEL_RECORD]},
+        {"job_id": "job-2", "step_lineage": [{"resolution": "builtin"}]},
+        {"job_id": "job-3"},
+    ]
+
+    marked = mark_withdrawn_step_lineage(rows, _WITHDRAWN)
+
+    # The withdrawn channel record gains withdrawn and its reason; the
+    # others pass through untouched.
+    assert marked[0]["step_lineage"] == [
+        {**_CHANNEL_RECORD, "withdrawn": True, "withdrawn_reason": "broken upstream"}
+    ]
+    assert marked[1] == rows[1]
+    assert marked[2] == rows[2]
+    # The input rows are never mutated: the stored record is unchanged.
+    assert rows[0]["step_lineage"] == [_CHANNEL_RECORD]
+    # Without state, or nothing withdrawn, the rows come back as they are.
+    assert mark_withdrawn_step_lineage(rows, None) is rows
+    assert mark_withdrawn_step_lineage(rows, {}) is rows
+
+
+def test_lineage_command_show_withdrawn_decorates_channel_steps():
+    payload = _lineage_payload(
+        _steps_facet(
+            ("catalogue", _CHANNEL_RECORD),
+            ("catalogue", {**_UNLOCKED_RECORD, "version": "2.5.0"}),
+        )
+    )
+
+    result = _invoke_lineage(
+        payload, ["--quiet", "--show-withdrawn"], withdrawn=_WITHDRAWN
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Step lineage:" in result.output
+    assert format_step_lineage(_CHANNEL_RECORD, _WITHDRAWN) in result.output
+    # The version that is not withdrawn prints undecorated.
+    assert format_step_lineage({**_UNLOCKED_RECORD, "version": "2.5.0"}) in (
+        result.output
+    )
+
+
+def test_lineage_command_show_withdrawn_json_marks_records():
+    payload = _lineage_payload(_steps_facet(("catalogue", _CHANNEL_RECORD)))
+
+    result = _invoke_lineage(
+        payload, ["--format", "json", "--show-withdrawn"], withdrawn=_WITHDRAWN
+    )
+
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.output)
+    assert rows[0]["step_lineage"] == [
+        {**_CHANNEL_RECORD, "withdrawn": True, "withdrawn_reason": "broken upstream"}
+    ]
+
+
+def test_lineage_command_show_withdrawn_warns_when_state_unreadable():
+    # The decoration is auxiliary: a channel state that cannot be read
+    # warns on stderr and the lineage prints undecorated, exit code 0.
+    payload = _lineage_payload(_steps_facet(("catalogue", _CHANNEL_RECORD)))
+    error = GBServerHTTPError(503, "The lineage index could not be read")
+
+    result = _invoke_lineage(
+        payload, ["--quiet", "--show-withdrawn"], withdrawn_error=error
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "warning: cannot read the withdrawn versions of channel acme" in (
+        result.output
+    )
+    assert format_step_lineage(_CHANNEL_RECORD) in result.output
+
+
+def test_lineage_command_without_show_withdrawn_never_reads_channel_state():
+    payload = _lineage_payload(_steps_facet(("catalogue", _CHANNEL_RECORD)))
+
+    with (
+        mock.patch("gbcli.commands.common_options.cli_config") as cli_config,
+        mock.patch(
+            "gbcli.commands.command_build.get_user_token", return_value="token"
+        ),
+        mock.patch(
+            "gbcli.commands.command_build.get_build_lineage_url", return_value=""
+        ),
+        mock.patch(
+            "gbcli.services.service_build.resolve_space", return_value="default"
+        ),
+        mock.patch(
+            "gbcli.services.service_build.server_api", return_value="http://api/"
+        ),
+        mock.patch(
+            "gbcli.services.service_build.get_build",
+            return_value={"build": {"status": "success"}},
+        ),
+        mock.patch(
+            "gbcli.services.service_build.get_build_lineage", return_value=payload
+        ),
+        mock.patch("gbcli.commands.command_build.channel_withdrawn") as state,
+    ):
+        cli_config.return_value.is_standalone = False
+        result = CliRunner().invoke(
+            build_cli, ["lineage", _BUILD_ID, "--quiet", "--skip-version-check"]
+        )
+
+    assert result.exit_code == 0, result.output
+    assert format_step_lineage(_CHANNEL_RECORD) in result.output
+    state.assert_not_called()
