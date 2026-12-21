@@ -101,6 +101,127 @@ def test_refresh_takes_an_exact_versions_list(tmp_path: Path) -> None:
     assert result.versions == {STEP: {"1.0.0": ADMITTED}}
 
 
+def test_a_range_entry_is_resolved_through_its_mirror(tmp_path: Path) -> None:
+    """A ``range:`` entry lists the step repo's tags through the mirrors.
+
+    Every other network read of the refresh applies ``channel_mirrors:``
+    rewrites; without the tag listing doing the same, a deployment whose
+    only route to a step repository is its mirror (the air-gap case the
+    setting exists for) could never refresh a channel that uses a
+    ``range:`` entry for it.
+    """
+    import shutil
+
+    from gbserver.catalogue.settings import override_catalogue_settings
+    from gbserver.types.deployment import GBServerDeploymentSettings
+
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    channel = release_channel(tmp_path)
+    commit = _publish(channel, step, {"range": ">=1,<2"})
+    # An internal mirror of the step repo, and the upstream repo gone:
+    # only the mirror's rewrite can serve the tags (and the releases).
+    mirror = tmp_path / "mirror-repo"
+    shutil.copytree(step.work, mirror)
+    shutil.rmtree(step.work)
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1,<2"})
+
+    settings = GBServerDeploymentSettings(
+        channel_mirrors=[{"from": step.uri, "to": f"git+file://{mirror}"}]
+    )
+    with override_catalogue_settings(settings):
+        result = cache.refresh(accepted, [accepted])
+
+    assert result.index_commit == commit
+    assert result.versions == {STEP: {"1.0.0": ADMITTED, "1.1.0": ADMITTED}}
+    assert cache.pinned_offered(channel.name, commit) == {STEP: ["1.0.0", "1.1.0"]}
+
+
+def test_an_unlistable_range_entry_does_not_abort_the_refresh(
+    tmp_path: Path, caplog
+) -> None:
+    """A step whose tags cannot be listed is left out, not fatal.
+
+    A release copy that cannot be fetched or verified is skipped and
+    retried on the next refresh; a ``range:`` entry whose repository
+    cannot be listed behaves the same way, instead of failing every other
+    repository's steps with it. A previously pinned list for an unchanged
+    commit is kept, so a repository that is unreachable only sometimes
+    never narrows what the channel offers.
+    """
+    import shutil
+
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    other = release_step(
+        tmp_path, step="eval/other", versions=("1.0.0",), key_stem="other"
+    )
+    channel = release_channel(tmp_path)
+    commit = channel.publish(
+        channel.index(
+            [
+                step.repository_entry(steps={STEP: {"range": ">=1,<2"}}),
+                other.repository_entry(steps={"eval/other": {"versions": ["1.0.0"]}}),
+            ]
+        ),
+        keys={
+            public_key_fingerprint(step.public_key.read_bytes()): step.public_key,
+            public_key_fingerprint(other.public_key.read_bytes()): other.public_key,
+        },
+    )
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1,<2"})
+
+    # The step repo is gone: its range cannot be resolved from anywhere.
+    # The refresh still succeeds, resolves the other repository's step and
+    # reports the unlistable one.
+    away = tmp_path / "away"
+    shutil.move(step.work, away)
+    with caplog.at_level("WARNING"):
+        result = cache.refresh(accepted, [accepted])
+
+    assert result.index_commit == commit
+    assert result.versions == {"eval/other": {"1.0.0": ADMITTED}}
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING"
+    ]
+    assert any(
+        f"cannot list the tags of {step.uri}" in message for message in warnings
+    ), warnings
+    # No pinned list was written for the unresolvable step; the resolution
+    # of an accepted index fails closed for it, never inventing versions.
+    assert cache.pinned_offered(channel.name, commit) == {"eval/other": ["1.0.0"]}
+
+    # The repository comes back (the same repo, moved away and back): the
+    # next refresh of the same commit resolves and pins its list, and the
+    # versions it offers are decided then — the earlier refresh decided
+    # nothing for the step.
+    shutil.move(away, step.work)
+    result = cache.refresh(accepted, [accepted])
+    assert result.versions == {
+        STEP: {"1.0.0": ADMITTED, "1.1.0": ADMITTED},
+        "eval/other": {"1.0.0": ADMITTED},
+    }
+    assert cache.pinned_offered(channel.name, commit) == {
+        STEP: ["1.0.0", "1.1.0"],
+        "eval/other": ["1.0.0"],
+    }
+
+    # The repository goes away again: the pinned list of the unchanged
+    # commit is kept — the refresh does not narrow what the index offers
+    # because a listing failed (the admitted versions are held instead,
+    # their records no longer being verifiable, which is the usual rule).
+    shutil.move(step.work, away)
+    result = cache.refresh(accepted, [accepted])
+    assert result.versions[STEP] == {"1.0.0": HELD, "1.1.0": HELD}
+    assert cache.pinned_offered(channel.name, commit) == {
+        STEP: ["1.0.0", "1.1.0"],
+        "eval/other": ["1.0.0"],
+    }
+    shutil.move(away, step.work)
+
+
 def test_bad_signature_keeps_the_old_index(tmp_path: Path) -> None:
     step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
     channel = release_channel(tmp_path)

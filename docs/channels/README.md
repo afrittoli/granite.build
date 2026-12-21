@@ -477,7 +477,11 @@ refresh of the index commit it belongs to: the list is pinned as server
 state keyed by that commit (`offered/<commit>.json` under the channel's
 cache directory, outside the fetched index tree) and a later refresh of the
 same commit keeps it, so a tag pushed after the channel published the index
-changes nothing until the channel publishes a new one. An `offered.json`
+changes nothing until the channel publishes a new one. The tags are listed
+through the `channel_mirrors:` rewrites like every other fetch; a repository
+no location can list leaves its step out of that refresh (reported, and
+retried on the next one) instead of failing the whole channel. An
+`offered.json`
 inside a fetched index tree — a git checkout, an OCI artifact or a wheel —
 is ignored (and excluded when a channel is packaged): the pinned list is
 the server's own record of what it resolved against the signed index, not

@@ -50,7 +50,10 @@ A ``range:`` index entry is resolved to a concrete version list once, at
 refresh time, and pinned as server state under
 ``channels/<name>/offered/<commit>.json`` — *outside* the fetched index
 tree, which no remote (a git mirror, an OCI registry, a package index)
-supplies: an ``offered.json`` inside a fetched tree is ignored.  A later
+supplies: an ``offered.json`` inside a fetched tree is ignored.  The
+tags are listed through the ``channel_mirrors:`` rewrites like every
+other fetch; a repository no location can list leaves its step out of
+that refresh and is reported, never aborting it.  A later
 refresh of the *same* commit keeps the pinned list (a new tag the
 channel's range would match changes nothing until the channel publishes a
 new index), and step resolution reads the list of the commit the space
@@ -104,10 +107,12 @@ from gbserver.catalogue.channel_fetch import (
 )
 from gbserver.catalogue.channels_config import (
     AcceptedChannel,
+    ChannelMirror,
     SpaceChannel,
     accepted_channels,
     admit_decision,
     channel_mirrors,
+    mirror_candidates,
 )
 from gbserver.catalogue.settings import catalogue_settings
 from gbserver.catalogue.step_sources import is_development_deployment
@@ -500,10 +505,15 @@ class ChannelCache:
         reports it (a held version stays held until an approval re-verifies
         it; refresh never restores one).  The
         offered versions of a ``range:`` entry are resolved against the step
-        repository's tags here, once, and pinned as server state keyed by
-        this index identity (``channels/<name>/offered/<commit>.json``, a
+        repository's tags here, once — through the ``channel_mirrors:``
+        rewrites, like every other fetch — and pinned as server state keyed
+        by this index identity (``channels/<name>/offered/<commit>.json``, a
         file a fetched tree cannot supply): a re-refresh of the same commit
-        keeps the pinned list.  A step the index moves to another repository or signer
+        keeps the pinned list.  A repository whose tags no location can
+        list leaves that step out of this refresh (a previously pinned
+        list for the unchanged commit is kept) and is reported, like a
+        release that cannot be fetched, rather than aborting the refresh.
+        A step the index moves to another repository or signer
         has its admission state reset, so every version is verified and
         decided against the new source (a withdrawn version stays
         withdrawn).  Any failure before that keeps the previous cached
@@ -525,12 +535,13 @@ class ChannelCache:
         """
         if all_accepted is None:
             all_accepted = accepted_channels()
+        mirrors = channel_mirrors()
         try:
             fetched = fetch_channel_index(
                 accepted.name,
                 accepted.uri,
                 self._channel_dir(accepted.name) / "index",
-                channel_mirrors(),
+                mirrors,
             )
         except ChannelIndexFetchError as exc:
             raise ChannelCacheError(
@@ -556,7 +567,7 @@ class ChannelCache:
         # ``range:`` entry lists the step repository's tags, a network read)
         # and pinned to this index identity as server state: a re-refresh of
         # the same commit keeps the list it was first resolved to.
-        offered = self._pinned_offered(accepted, index, commit)
+        offered = self._pinned_offered(accepted, index, commit, mirrors)
         # The fetches and checks are done; the state change runs under the
         # channel's lock, so it cannot interleave with an approval or a
         # withdrawal and overwrite it with a stale copy.
@@ -742,7 +753,11 @@ class ChannelCache:
                 }
 
     def _pinned_offered(
-        self, accepted: AcceptedChannel, index: ChannelIndex, commit: str
+        self,
+        accepted: AcceptedChannel,
+        index: ChannelIndex,
+        commit: str,
+        mirrors: List[ChannelMirror],
     ) -> Dict[str, List[str]]:
         """The offered versions of every step, pinned to the index ``commit``.
 
@@ -755,21 +770,23 @@ class ChannelCache:
         index.  An ``offered.json`` inside the fetched tree is ignored —
         the remote (a git mirror, an OCI registry, a package index) never
         supplies this state.  A step no pinned list covers (a step the
-        index added) is resolved live; an exact ``versions`` list never
-        touches the step repository.
+        index added) is resolved live, through the mirror rules like every
+        other fetch; an exact ``versions`` list never touches the step
+        repository.  A repository whose tags no location can list leaves
+        its step out of this refresh (a warning is logged, the step is
+        retried on the next one, and a previously pinned list for the
+        unchanged commit is kept) instead of failing the whole channel.
 
         Args:
             accepted: The accepted channel being refreshed.
             index: The freshly verified index.
             commit: The index identity the refresh fetched (a git commit,
                 or the artifact digest of an OCI or PyPI channel).
+            mirrors: The deployment's mirror rules.
 
         Returns:
             ``{step: [version, ...]}``, ascending, for every step the index
-            distributes.
-
-        Raises:
-            ChannelCacheError: If a ``range:`` entry's tags cannot be listed.
+            distributes whose offered versions could be resolved.
         """
         pinned = pinned_offered_versions(self._offered_path(accepted.name, commit))
         offered: Dict[str, List[str]] = {}
@@ -778,9 +795,11 @@ class ChannelCache:
                 if step_name in pinned:
                     offered[step_name] = pinned[step_name]
                 elif step_name not in offered:
-                    offered[step_name] = _offered_versions(
-                        repository.uri, step_name, step
+                    versions = _offered_versions(
+                        repository.uri, step_name, step, mirrors
                     )
+                    if versions is not None:
+                        offered[step_name] = versions
         return offered
 
     def _admit(
@@ -1192,23 +1211,54 @@ def pinned_offered_versions(state_path: Path) -> Dict[str, List[str]]:
     return pinned
 
 
-def _offered_versions(uri: str, step: str, entry: ChannelStep) -> List[str]:
+def _offered_versions(
+    uri: str,
+    step: str,
+    entry: ChannelStep,
+    mirrors: Optional[List[ChannelMirror]] = None,
+) -> Optional[List[str]]:
     """The versions the index offers for ``step``, ascending.
 
     An exact ``versions`` list is taken as written; a ``range`` is resolved
-    against the repository's ``<step>/v*`` tags.  Called at refresh time
-    only — a lookup reads the pinned list
+    against the repository's ``<step>/v*`` tags, listed through the mirror
+    rewrites of ``uri`` (then ``uri`` itself) like every other fetch.
+    Called at refresh time only — a lookup reads the pinned list
     (:func:`pinned_offered_versions`) instead.
+
+    Args:
+        uri: The repository the index distributes ``step`` from.
+        step: The step's name.
+        entry: The index entry distributing the step.
+        mirrors: The deployment's mirror rules; the setting's when None.
+
+    Returns:
+        The offered versions, or None when no candidate location's tags
+        could be listed — the caller leaves the step out of this refresh
+        and retries on the next one, rather than failing the channel.
     """
     if entry.versions:
         return sorted(entry.versions)
+    if mirrors is None:
+        mirrors = channel_mirrors()
+    tags: Optional[List[str]] = None
+    errors: List[str] = []
+    for candidate in mirror_candidates(uri, mirrors):
+        try:
+            tags = list_git_tags(fetch_uri(candidate))
+            break
+        except Exception as exc:  # noqa: BLE001 - reported, retried next refresh
+            errors.append(f"{candidate}: {exc}")
+    if tags is None:
+        logger.warning(
+            "cannot list the tags of %s to resolve the range of %s "
+            "(tried: %s); the step is left out of this refresh and "
+            "retried on the next one",
+            uri,
+            step,
+            "; ".join(errors),
+        )
+        return None
     offered: List[str] = []
-    try:
-        tags = list_git_tags(fetch_uri(uri))
-    except Exception as exc:  # noqa: BLE001 - the refresh reports it
-        raise ChannelCacheError(
-            f"cannot list the tags of {uri} to resolve the range of {step}: {exc}"
-        ) from exc
     for tag in tags:
         parsed = parse_tag(tag)
         if parsed is None or parsed[0] != step:
