@@ -283,7 +283,7 @@ def build_log(
 
 
 @tool(
-    description="Start a build from file content. The with_step parameter (repeatable 'STEP=URI') works only on development servers."
+    description="Start a build from file content."
 )
 @actionable_gbserver_errors
 def build_start(
@@ -292,9 +292,6 @@ def build_start(
     params: list[str] | None = None,
     tags: list[str] | None = None,
     description: str | None = None,
-    with_step: list[str] | None = None,
-    catalogue: list[str] | None = None,
-    disambiguate_by_commit: bool = False,
 ) -> str:
     """Return gbcli build start output as JSON.
 
@@ -304,16 +301,6 @@ def build_start(
         params: List of parameter overrides in 'key=value' format.
         tags: List of tags to attach to the build.
         description: Description for the build.
-        with_step: List of step overrides in 'STEP=URI' format (e.g.
-            'eval/toy-accuracy=file:///work/acme' or
-            'eval/toy-accuracy=git+https://github.com/org/repo.git@main').
-            Only accepted by a development server.
-        catalogue: List of catalogue namespace mappings in 'NS=TARGET' format
-            (e.g. 'acme-eval=acme2'), where TARGET is a local catalogue key or
-            a source URI of one of the space's catalogues.
-        disambiguate_by_commit: When several of the space's catalogues share a
-            namespace, let a recipe's pinned commit pick the one to resolve
-            from.
 
     Returns:
         JSON with the newly created build ID.
@@ -331,9 +318,6 @@ def build_start(
             params=params or [],
             tags=tags or [],
             description=description or "",
-            with_steps=with_step or [],
-            catalogues=catalogue or [],
-            disambiguate_by_commit=disambiguate_by_commit,
         )
         logger.debug(f"build_start result: {result}")
         return json.dumps(result, indent=4, default=str)

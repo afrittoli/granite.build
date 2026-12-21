@@ -2,44 +2,29 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Space steps are legacy resolution, not a catalogue (NS-5).
+"""Space steps are legacy resolution, not a channel (NS-5).
 
 An unqualified ``space://steps/<step>`` resolves the space's own steps (the
-space's ``steps/``, its ``base_uris`` and the builtins); the reserved name
-``gb`` names no catalogue, the ``catalogue_space_steps`` setting can turn the
-path off, and every step records how it resolved in its lineage.
+space's ``steps/``, its ``base_uris`` and the builtins); the
+``catalogue_space_steps`` setting can turn the path off, and every step
+records how it resolved in its lineage.
 """
 
 import json
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List
 
 import pytest
 import yaml
 
-from gbcommon.catalogue.mappings import (
-    RESERVED_CATALOGUE_NAME,
-    CatalogueMappingError,
-    dump_catalogue_mappings,
-    load_catalogue_mappings,
-)
 from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI, UndefinedSpaceVariable
 from gbserver.build.build import Build
 from gbserver.build.space import Space
 from gbserver.build.targetstep import _step_resolution
 from gbserver.build.targetsteprun import TargetStepRun
-from gbserver.catalogue import (
-    CatalogueEntry,
-    CatalogueError,
-    CataloguePool,
-    CatalogueResolver,
-    override_catalogue_settings,
-    parse_catalogue_entries,
-)
-from gbserver.catalogue.config import check_record_identity
+from gbserver.catalogue import override_catalogue_settings
 from gbserver.types.buildconfig import reject_host_file_uri, space_steps_refusal
 from gbserver.types.constants import CODE_GBSERVER_BUILTINS_DIR
 from gbserver.types.deployment import GBServerDeploymentSettings
@@ -53,44 +38,6 @@ def _reset_space_uri():
     SpaceURI.set_baseuris(["file:"], {})
 
 
-# -- the reserved name --------------------------------------------------------
-
-
-def test_gb_is_refused_as_an_entry_key():
-    """A space entry keyed 'gb' is refused at parse time."""
-    with pytest.raises(CatalogueError, match="reserved for the Granite.build project"):
-        parse_catalogue_entries(
-            [
-                {
-                    "name": RESERVED_CATALOGUE_NAME,
-                    "uri": "git+https://example.com/gb",
-                    "version": "1.0.0",
-                    "commit": "a" * 40,
-                }
-            ]
-        )
-
-
-def test_gb_is_refused_as_a_record_catalogue():
-    """A release record naming catalogue 'gb' is refused."""
-    entry = CatalogueEntry(
-        name="acme",
-        uri="git+https://example.com/acme",
-        version="1.0.0",
-        commit="a" * 40,
-    )
-    record = SimpleNamespace(catalogue=RESERVED_CATALOGUE_NAME, source="")
-    with pytest.raises(CatalogueError, match="reserved for the Granite.build project"):
-        check_record_identity(entry, record)
-
-
-def test_gb_is_refused_as_a_mapping_namespace():
-    """A mappings file mapping the 'gb' namespace is refused."""
-    text = dump_catalogue_mappings({RESERVED_CATALOGUE_NAME: "acme"})
-    with pytest.raises(CatalogueMappingError, match="reserved for the Granite.build"):
-        load_catalogue_mappings(text)
-
-
 # -- catalogue_space_steps: the refusal helper --------------------------------
 
 
@@ -99,15 +46,15 @@ def _file_uri(path: Path):
 
 
 def test_refuse_rejects_an_unqualified_space_step(tmp_path):
-    """Under refuse, an unqualified non-builtin step gets the pin-a-catalogue error."""
+    """Under refuse, an unqualified non-builtin step gets the pin-a-channel error."""
     resolved = _file_uri(tmp_path)  # a base_uris step, not a builtin
     settings = GBServerDeploymentSettings(catalogue_space_steps="refuse")
     with override_catalogue_settings(settings):
         refusal = space_steps_refusal("space://steps/eval/toy-accuracy@1", resolved)
     assert refusal == (
         "step eval/toy-accuracy@1: space steps are turned off on this server "
-        "(catalogue_space_steps: refuse); pin a catalogue that provides it and "
-        "write space://steps/<catalogue>:<step>@<major>"
+        "(catalogue_space_steps: refuse); pin a channel that provides it and "
+        "write space://steps/<channel>:<step>@<major>"
     )
 
 
@@ -140,7 +87,7 @@ def test_refuse_allows_a_builtin_step():
         assert space_steps_refusal("space://steps/command", resolved) is None
 
 
-def test_refuse_allows_a_qualified_catalogue_step(tmp_path):
+def test_refuse_allows_a_qualified_channel_step(tmp_path):
     """A qualified reference is not a space step, so refuse does not touch it."""
     resolved = _file_uri(tmp_path)
     settings = GBServerDeploymentSettings(catalogue_space_steps="refuse")
@@ -223,9 +170,7 @@ def test_refuse_wraps_an_undefined_space_variable_error(monkeypatch):
             "does not define"
         )
 
-    monkeypatch.setattr(
-        "gbserver.types.buildconfig.fill_template", _raise
-    )
+    monkeypatch.setattr("gbserver.types.buildconfig.fill_template", _raise)
     settings = GBServerDeploymentSettings(catalogue_space_steps="refuse")
     with override_catalogue_settings(settings):
         with pytest.raises(ValueError, match="monitor ref .*undefined_step"):
@@ -246,14 +191,12 @@ def _base(tmp_path: Path) -> Path:
     """A base_uris directory holding the demo toy step as a space step."""
     base = tmp_path / "base"
     (base / "steps").mkdir(parents=True)
-    shutil.copytree(
-        _DEMO_STEPS / _TOY_ACCURACY, base / "steps" / _TOY_ACCURACY
-    )
+    shutil.copytree(_DEMO_STEPS / _TOY_ACCURACY, base / "steps" / _TOY_ACCURACY)
     return base
 
 
-def _space_dir(tmp_path: Path, base: Path, catalogues: List[Dict] = None) -> Path:
-    """A space whose base_uris hold ``base`` and whose catalogues are ``catalogues``."""
+def _space_dir(tmp_path: Path, base: Path) -> Path:
+    """A space whose base_uris hold ``base``."""
     space_dir = tmp_path / "space"
     space_dir.mkdir()
     space = {
@@ -261,13 +204,11 @@ def _space_dir(tmp_path: Path, base: Path, catalogues: List[Dict] = None) -> Pat
         "secret_manager": {"type": "local", "config": {}},
         "base_uris": [base.resolve().as_uri()],
     }
-    if catalogues is not None:
-        space["catalogues"] = catalogues
     (space_dir / "space.yaml").write_text(yaml.safe_dump(space))
     return space_dir
 
 
-def _build_dir(tmp_path: Path, step_uri: str, config: Dict = None) -> Path:
+def _build_dir(tmp_path: Path, step_uri: str, config: dict = None) -> Path:
     """A one-target build whose only step is ``step_uri``."""
     build_dir = tmp_path / "build"
     build_dir.mkdir()
@@ -291,39 +232,6 @@ def _build_dir(tmp_path: Path, step_uri: str, config: Dict = None) -> Path:
         )
     )
     return build_dir
-
-
-def _make_catalogue(root: Path, name: str) -> Path:
-    """A file:// catalogue holding one step ``s`` for the Bash env class."""
-    root.mkdir(parents=True)
-    (root / "catalogue.yaml").write_text(f"name: {name}\nversion: 1.0.0\n")
-    step_dir = root / "s"
-    step_dir.mkdir()
-    (step_dir / "definition.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "name": "s",
-                "major": 1,
-                "description": "A test step.",
-                "config": {"type": "object"},
-                "inputs": {},
-                "outputs": {},
-            }
-        )
-    )
-    (step_dir / "bash").mkdir()
-    (step_dir / "bash" / "step.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "name": "s",
-                "version": "v1",
-                "type": "custom",
-                "implements": "s@1",
-                "environment_configs": {"Bash": {}},
-            }
-        )
-    )
-    return root
 
 
 def _validate(tmp_path: Path, build_dir: Path, space_dir: Path, **settings):
@@ -398,30 +306,6 @@ def test_validation_allows_a_builtin_step_under_refuse(tmp_path, monkeypatch):
     assert not errors
 
 
-def test_validation_allows_a_qualified_catalogue_step_under_refuse(
-    tmp_path, monkeypatch
-):
-    """A qualified catalogue reference is allowed under refuse."""
-    monkeypatch.setenv("GBSERVER_MODE", "standalone")
-    base = tmp_path / "base"
-    base.mkdir()
-    space_dir = _space_dir(
-        tmp_path, base, catalogues=[{"name": "acme-eval", "uri": _DEMO_STEPS.resolve().as_uri()}]
-    )
-    build_dir = _build_dir(tmp_path, f"space://steps/acme-eval:{_TOY_ACCURACY}@1")
-
-    errors = _validate(
-        tmp_path,
-        build_dir,
-        space_dir,
-        catalogues_enabled=True,
-        development_server=True,
-        catalogue_store_dir=str(tmp_path / "store"),
-    )
-
-    assert not any("space steps are turned off" in error for error in errors)
-
-
 def test_validation_keeps_an_unqualified_space_step_under_allow(tmp_path, monkeypatch):
     """The default setting keeps the space-steps path."""
     monkeypatch.setenv("GBSERVER_MODE", "standalone")
@@ -437,7 +321,7 @@ def test_validation_keeps_an_unqualified_space_step_under_allow(tmp_path, monkey
 # -- lineage: the resolution field --------------------------------------------
 
 
-def _recorded_metadata(targetstep) -> Dict[str, dict]:
+def _recorded_metadata(targetstep) -> dict:
     """The step metadata _record_catalogue_lineage dispatches for ``targetstep``."""
     events = []
     run = SimpleNamespace(
@@ -449,30 +333,6 @@ def _recorded_metadata(targetstep) -> Dict[str, dict]:
         event.payload.metadata_key: json.loads(event.payload.metadata_value)
         for event in events
     }
-
-
-def test_a_catalogue_step_records_resolution_catalogue(tmp_path):
-    """A catalogue step's lineage record carries resolution: catalogue."""
-    cat = _make_catalogue(tmp_path / "cat", "acme-eval")
-    settings = GBServerDeploymentSettings(
-        catalogues_enabled=True,
-        development_server=True,
-        catalogue_store_dir=str(tmp_path / "store"),
-    )
-    pool = CataloguePool(
-        parse_catalogue_entries([{"name": "acme", "uri": cat.resolve().as_uri()}]),
-        CatalogueResolver(settings),
-    )
-    hit = pool.lookup("s")
-    assert hit is not None
-    lineage = hit.lineage()
-    assert lineage["resolution"] == "catalogue"
-    # the record rides the catalogue metadata key, and only that key
-    metadata = _recorded_metadata(
-        SimpleNamespace(catalogue_lineage=lineage, step_resolution=None)
-    )
-    assert set(metadata) == {"catalogue"}
-    assert metadata["catalogue"]["resolution"] == "catalogue"
 
 
 def test_a_space_step_records_resolution_space():

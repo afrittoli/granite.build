@@ -82,6 +82,7 @@ def is_loopback_host(host: str) -> bool:
     """
     return (host or "").strip().lower() in _LOOPBACK_HOSTS
 
+
 #: The store scope of a public catalogue's trees: shared by every space.
 SHARED_SCOPE = "shared"
 
@@ -211,12 +212,12 @@ def _fetch_urls(
 ) -> List[Tuple]:
     """``(label, url, env)`` attempts, in order, to fetch from ``uri``.
 
-    A public catalogue (``credential`` None) is fetched with the service
+    A public repo (``credential`` None) is fetched with the service
     token for its host, else anonymously; a space's secrets are never used
-    for it.  A private catalogue passes the token of its ``credential``
+    for it.  A private repo passes the token of its ``credential``
     secret: only that token is tried, never the service token, a host-wide
-    secret or anonymous.  With ``anonymous`` (a ``--with-step`` override),
-    only one anonymous https attempt is made: no service token, no secret,
+    secret or anonymous.  With ``anonymous``, only one anonymous https
+    attempt is made: no service token, no secret,
     no ssh key and no credential helper.
 
     Args:
@@ -609,9 +610,9 @@ class CatalogueStore:
         """The stored tree-phase result of ``version`` under ``scope``, or None."""
         try:
             data = json.loads(
-                (
-                    self.meta_dir(uri, commit, scope) / f"{version}.tree.json"
-                ).read_text(encoding="utf-8")
+                (self.meta_dir(uri, commit, scope) / f"{version}.tree.json").read_text(
+                    encoding="utf-8"
+                )
             )
         except (OSError, ValueError):
             return None

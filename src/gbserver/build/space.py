@@ -15,22 +15,12 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Self, Union
 from urllib.parse import urlparse
 
-from gbcommon.catalogue.mappings import (
-    RESERVED_CATALOGUE_NAME,
-    CatalogueMappingError,
-    parse_catalogue_flag,
-)
+from gbcommon.catalogue.mappings import RESERVED_CATALOGUE_NAME
 from gbcommon.types.constants import get_gb_home_dir
 from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
 from gbserver.asset.assetstore import Assetstore
-from gbserver.catalogue import (
-    CatalogueError,
-    CataloguePool,
-    CatalogueResolver,
-    catalogue_settings,
-    parse_catalogue_entries,
-)
+from gbserver.catalogue import CatalogueError
 from gbserver.catalogue.channel_cache import ChannelCache
 from gbserver.catalogue.channel_pool import ChannelPool
 from gbserver.catalogue.channels_config import (
@@ -311,7 +301,6 @@ class Space:
             self.secrets = self._fetch_secrets(username=username)
 
             SpaceURI.set_baseuris(base_uris=base_uris, space_secrets=self.secrets)
-            self._set_catalogues()
             self._set_channels()
             Assetstore.load_assetstores_from_dir(tmppath, secrets=self.secrets)
         finally:
@@ -329,74 +318,6 @@ class Space:
             if not is_debug_mode():
                 shutil.rmtree(tmppath, ignore_errors=True)
             self.db_row = None
-
-    def _set_catalogues(self: Self) -> None:
-        """Pin the space's ``catalogues:`` for step resolution, if the server allows.
-
-        With ``catalogues_enabled`` off, the list is ignored with a warning.
-        Every pin's release record is read and verified here, so a space with
-        an untrusted signature, a missing approval or a record naming another
-        commit fails to load.  Trees are not fetched: a missing or damaged
-        tree fails only a build that resolves a step from it (``gb build
-        validate`` opens the trees too).  The space's ``catalogue_mappings:``
-        (saved by ``gb catalogue map``) become the pool's default namespace
-        mappings, which a build's ``--catalogue`` flags layer over.
-        """
-        listed = self.space_config.catalogues
-        mappings = self.space_config.catalogue_mappings
-        if not listed and not mappings:
-            return
-        settings = catalogue_settings()
-        if not settings.catalogues_enabled:
-            if listed:
-                logger.warning(
-                    "space %s lists catalogues but catalogues_enabled is off: ignoring them",
-                    self.space_config.name,
-                )
-            if mappings:
-                logger.warning(
-                    "space %s maps catalogue namespaces but catalogues_enabled "
-                    "is off: ignoring them",
-                    self.space_config.name,
-                )
-            return
-        # A branch pin is refused here, at space load, unless this is a
-        # development server.
-        entries = (
-            parse_catalogue_entries(
-                listed,
-                development_server=settings.development_server,
-                space_name=self.space_config.name,
-            )
-            if listed
-            else []
-        )
-        # A saved mapping is checked like a --catalogue flag: the namespace
-        # must be mappable and its target a local key or a source uri.
-        space_mappings = dict(mappings or {})
-        for namespace, target in space_mappings.items():
-            try:
-                parse_catalogue_flag(f"{namespace}={target}")
-            except CatalogueMappingError as exc:
-                raise CatalogueError(
-                    "catalogue-mappings",
-                    f"space {self.space_config.name}: {exc}",
-                ) from exc
-        # Only the space's own secrets: a user's must never fetch a catalogue.
-        # The space's name scopes the store of the trees its private
-        # catalogues fetch, so no other space reads them.
-        pool = CataloguePool(
-            entries,
-            CatalogueResolver(
-                settings,
-                secrets=self.space_only_secrets,
-                space_name=self.space_config.name,
-            ),
-            mappings=space_mappings,
-            mappings_locked=bool(self.space_config.catalogue_mappings_locked),
-        )
-        pool.load_records()
-        SpaceURI.set_catalogues(pool)
 
     def _set_channels(self: Self) -> None:
         """Subscribe the space to its ``channels:`` for step resolution.

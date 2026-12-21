@@ -95,18 +95,6 @@ from gbcli.utils.utils import (
     get_current_epoch,
     remove_suffix,
 )
-from gbcommon.catalogue.mappings import (
-    CATALOGUE_MAPPINGS_FILE,
-    CatalogueMappingError,
-    dump_catalogue_mappings,
-    parse_catalogue_flags,
-)
-from gbcommon.catalogue.overrides import (
-    STEP_OVERRIDES_FILE,
-    StepOverrideError,
-    dump_step_overrides,
-    parse_with_step,
-)
 from gbcommon.types.buildconfig import BuildConfig
 from gbcommon.types.constants import BUILD_YAML_BASE_KEYS
 
@@ -300,34 +288,7 @@ def build_start(
     validation_type: str = "static",
     dry_run: bool = False,
     save_build_file: Optional[str] = None,
-    with_steps: Optional[Sequence[str]] = (),
-    catalogues: Optional[Sequence[str]] = (),
-    disambiguate_by_commit: bool = False,
 ) -> str:
-
-    # --with-step <step>=<catalogue-uri>: parsed before anything else so a
-    # malformed value fails without contacting the server.
-    try:
-        step_overrides = [parse_with_step(value) for value in with_steps or ()]
-        overrides_text = dump_step_overrides(step_overrides) if step_overrides else None
-    except StepOverrideError as e:
-        if callback is not None:
-            callback(callback_event="error", callback_args={"reason": str(e)})
-        return None
-
-    # --catalogue <namespace>=<key-or-source-uri>: parsed just as strictly, and
-    # for the same reason.
-    try:
-        catalogue_mappings = parse_catalogue_flags(catalogues)
-        mappings_text = (
-            dump_catalogue_mappings(catalogue_mappings, disambiguate_by_commit)
-            if catalogue_mappings or disambiguate_by_commit
-            else None
-        )
-    except CatalogueMappingError as e:
-        if callback is not None:
-            callback(callback_event="error", callback_args={"reason": str(e)})
-        return None
 
     gbserver_build_update = bool(cli_config().capabilities.build_update)
     if gbserver_build_update == False:
@@ -449,18 +410,6 @@ def build_start(
     # server pins the recipe's steps for this build and resolves its
     # channel steps through the lock.
     copy_recipe_files(build_file_path, experiment_folder)
-    if overrides_text is not None:
-        # The overrides travel in the build archive, so they are stored with
-        # the build and a restart uses them again.
-        Path(experiment_folder, STEP_OVERRIDES_FILE).write_text(
-            overrides_text, encoding="utf-8"
-        )
-    if mappings_text is not None:
-        # The namespace mappings travel in the build archive the same way, so
-        # a restart of the build resolves the same namespaces again.
-        Path(experiment_folder, CATALOGUE_MAPPINGS_FILE).write_text(
-            mappings_text, encoding="utf-8"
-        )
 
     if callback and not quiet:
         callback(callback_event="prepared_contents", callback_args={"steps": 100})
@@ -632,23 +581,7 @@ def build_validate(
     targets: Optional[tuple[str, ...]] = (),
     callback=None,
     validation_type: str = "static",
-    catalogues: Optional[Sequence[str]] = (),
-    disambiguate_by_commit: bool = False,
 ) -> Optional[Tuple]:
-    # --catalogue <namespace>=<key-or-source-uri>: parsed before anything else
-    # so a malformed value fails without contacting the server.
-    try:
-        catalogue_mappings = parse_catalogue_flags(catalogues)
-        mappings_text = (
-            dump_catalogue_mappings(catalogue_mappings, disambiguate_by_commit)
-            if catalogue_mappings or disambiguate_by_commit
-            else None
-        )
-    except CatalogueMappingError as e:
-        if callback is not None:
-            callback(callback_event="error", callback_args={"reason": str(e)})
-        return None
-
     try:
         ignore_git_global_config()
 
@@ -678,12 +611,6 @@ def build_validate(
         # The recipe and its lock file travel in the validation archive, so
         # the server validates the build the way `gb build start` would.
         copy_recipe_files(build_file_path, experiment_folder)
-        if mappings_text is not None:
-            # The mappings travel in the validation archive, so the server
-            # resolves the build's namespaces the way `gb build start` would.
-            Path(experiment_folder, CATALOGUE_MAPPINGS_FILE).write_text(
-                mappings_text, encoding="utf-8"
-            )
         return validate_helper(
             github_token,
             quiet,
@@ -813,10 +740,10 @@ def _parsed_metadata_record(raw: Any) -> Optional[Dict]:
 def step_lineage_from_job_input_params(job_input_params: Any) -> List[Dict]:
     """The lineage records a target's steps carry, parsed.
 
-    A step resolved from a catalogue records its origin (see
-    ``CatalogueHit.lineage`` in ``src/gbserver/catalogue/pool.py``) in its
-    ``StoredStepRun.metadata`` under the ``catalogue`` key, as a JSON string.
-    Any other step records how it resolved under ``resolution`` —
+    A step resolved from a channel records its origin (see
+    ``ChannelHit.lineage`` in ``src/gbserver/catalogue/channel_pool.py``) in
+    its ``StoredStepRun.metadata`` under the ``catalogue`` key, as a JSON
+    string.  Any other step records how it resolved under ``resolution`` —
     ``{"resolution": "space" | "file" | "builtin"}`` (see
     ``TargetStepRun._record_catalogue_lineage`` in
     ``src/gbserver/build/targetsteprun.py``). The lineage endpoint forwards
@@ -834,7 +761,9 @@ def step_lineage_from_job_input_params(job_input_params: Any) -> List[Dict]:
         resolution record gains the step's uri under ``step``.
     """
     records: List[Dict] = []
-    steps = job_input_params.get("steps") if isinstance(job_input_params, dict) else None
+    steps = (
+        job_input_params.get("steps") if isinstance(job_input_params, dict) else None
+    )
     for step in steps or []:
         if not isinstance(step, dict):
             continue
@@ -855,27 +784,20 @@ def step_lineage_from_job_input_params(job_input_params: Any) -> List[Dict]:
 def format_step_lineage(record: Dict) -> str:
     """One line describing a step's recorded lineage, for ``gb build lineage``.
 
-    A catalogue step prints its ``step@major`` label and the catalogue, uri,
-    version, commit, short content hash, signer, verification outcome,
-    ``pinned_by``, the recipe's name and sha256, the effective config's
-    ``config_sha256`` and its ``resolution``, plus ``branch``, ``override``,
-    ``approval``/``approver`` and ``verification_errors`` when the record
-    carries them (a live or development-pin catalogue records no approval
-    fields). A channel step prints its label and the channel, version,
+    A channel step prints its ``step@major`` label and the channel, version,
     commit, short content hash, whether it verified and whether a lock
-    entry pinned it. A space, file or builtin step prints only its label
-    (the step's uri) and its ``resolution`` (and ``verified``).
+    entry pinned it, plus the effective config's ``config_sha256``. A space,
+    file or builtin step prints only its label (the step's uri) and its
+    ``resolution`` (and ``verified``).
 
     Args:
         record: a parsed step lineage record (see
             :func:`step_lineage_from_job_input_params`).
 
     Returns:
-        The formatted line, e.g. ``train@2: resolution=catalogue
-        catalogue=acme uri=... version=1.2.0 commit=... content_hash=deadbeef
-        signer=...``, or ``eval/score@2: resolution=channel channel=acme
-        version=2.4.1 commit=... content_hash=deadbeef verified=True
-        locked=True``.
+        The formatted line, e.g. ``eval/score@2: resolution=channel
+        channel=acme version=2.4.1 commit=... content_hash=deadbeef
+        verified=True locked=True``.
     """
     step = str(record.get("step") or "")
     major = record.get("major")
@@ -883,21 +805,10 @@ def format_step_lineage(record: Dict) -> str:
     parts: List[str] = []
     if record.get("resolution"):
         parts.append(f"resolution={record['resolution']}")
-    if "catalogue" in record:
-        # A catalogue record: the full field set, even when a field is empty
-        # (e.g. no version for a development pin).
-        parts += [
-            f"catalogue={record.get('catalogue') or ''}",
-            f"uri={record.get('uri') or ''}",
-            f"version={record.get('version') or ''}",
-            f"commit={record.get('commit') or ''}",
-            f"content_hash={str(record.get('content_hash') or '')[:8]}",
-            f"signer={record.get('signer') or ''}",
-        ]
     if "channel" in record:
         # A channel record: the channel, version, commit and short content
         # hash (the hash carries its ``sha256:`` prefix, dropped so the
-        # short form shows hex, like a catalogue record's).
+        # short form shows hex).
         hash_text = str(record.get("content_hash") or "")
         if hash_text.startswith("sha256:"):
             hash_text = hash_text[len("sha256:") :]
@@ -907,35 +818,12 @@ def format_step_lineage(record: Dict) -> str:
             f"commit={record.get('commit') or ''}",
             f"content_hash={hash_text[:8]}",
         ]
-    if record.get("verification"):
-        parts.append(f"verification={record['verification']}")
     if "verified" in record:
         parts.append(f"verified={record['verified']}")
     if "locked" in record:
         parts.append(f"locked={record['locked']}")
-    if record.get("pinned_by"):
-        parts.append(f"pinned_by={record['pinned_by']}")
-    recipe = record.get("recipe")
-    if isinstance(recipe, dict):
-        if recipe.get("name"):
-            parts.append(f"recipe={recipe['name']}")
-        if recipe.get("sha256"):
-            parts.append(f"recipe_sha256={recipe['sha256']}")
     if record.get("config_sha256"):
         parts.append(f"config_sha256={record['config_sha256']}")
-    if record.get("branch"):
-        parts.append(f"branch={record['branch']}")
-    if record.get("override"):
-        parts.append("override=true")
-    if record.get("approval"):
-        parts.append(f"approval={record['approval']}")
-    if record.get("approver"):
-        parts.append(f"approver={record['approver']}")
-    errors = record.get("verification_errors") or []
-    if errors:
-        parts.append(
-            "verification_errors=" + "; ".join(str(error) for error in errors)
-        )
     return f"{label}: " + " ".join(parts)
 
 
@@ -1063,7 +951,7 @@ def build_lineage_gbserver(
                     job_details = run_facets.get("job_details", {})
                     tags = run_facets.get("tags", {})
                     # Parsed lineage records of the target's steps (a
-                    # catalogue step's origin, or any other step's
+                    # channel step's origin, or any other step's
                     # resolution); attached to the row only when present, so
                     # rows of targets with no recorded step lineage keep
                     # their exact shape.
@@ -1088,9 +976,7 @@ def build_lineage_gbserver(
                                 "job_name": record.get("job", {}).get("name", ""),
                                 "job_id": job_details.get("job_id", ""),
                                 "job_type": job_details.get("job_type", ""),
-                                "job_started_at": job_details.get(
-                                    "job_started_at", ""
-                                ),
+                                "job_started_at": job_details.get("job_started_at", ""),
                                 "job_completed_at": job_details.get(
                                     "job_completed_at", ""
                                 ),
@@ -3141,19 +3027,13 @@ def validate_helper(
     logger.debug("Calling gbserver validate endpoint..")
     # allocate memory to store build archive
     zip_buffer = io.BytesIO()
-    overrides_path = Path(experiment_folder, STEP_OVERRIDES_FILE)
-    mappings_path = Path(experiment_folder, CATALOGUE_MAPPINGS_FILE)
     # The recipe and its lock file travel in the validation archive too:
     # the submission archive zips the whole build folder, and without them
     # here the server would validate with no recipe at all — a locked step
     # resolving freely and a withdrawn version reported as a plain "no
     # candidate" instead of naming the withdrawal.
     recipe_paths = recipe_archive_files(experiment_folder)
-    extra_files = [
-        path
-        for path in (overrides_path, mappings_path, *recipe_paths)
-        if path.is_file()
-    ]
+    extra_files = [path for path in recipe_paths if path.is_file()]
     build_archive = create_build_archive(
         build_yaml_path,
         zip_buffer,

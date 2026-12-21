@@ -17,10 +17,6 @@ from git import List, Optional
 from gbserver.build.build import Build
 from gbserver.build.buildrun import BuildRun
 from gbserver.build.space import Space
-from gbserver.catalogue import (
-    drop_client_resolved_commits,
-    drop_client_resolved_mappings,
-)
 from gbserver.metrics.metrics_client import push_metrics
 from gbserver.spaces.db_space import create_space
 from gbserver.spaces.repo_identity import same_repo
@@ -69,10 +65,6 @@ class BuildValidation:
         build_id = get_uuid()
         build_dir = Path(tempfile.mkdtemp()) / build_id
         extract_archive(build_archive_bytes, build_dir)
-        # The resolved-mappings and resolved-commits records are the
-        # server's own: never keep one the client put in the archive.
-        drop_client_resolved_mappings(build_dir)
-        drop_client_resolved_commits(build_dir)
         event_q: asyncio.Queue[asyncio.Event] = asyncio.Queue()
         build = Build(
             build_dir=build_dir,

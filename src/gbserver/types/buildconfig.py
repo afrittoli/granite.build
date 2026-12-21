@@ -98,8 +98,8 @@ def space_steps_refusal(
     ``catalogue_space_steps: refuse`` turns the space-steps path off: an
     unqualified ``space://steps/<step>`` is legacy resolution (the space's
     own steps, its ``base_uris`` and the builtins, unverified), kept for
-    migration.  A builtin step, and a step a build overlay (a ``--with-step``
-    override or a recipe pin) served from a catalogue, are still allowed;
+    migration.  A builtin step, and a step a recipe pin served from a
+    channel, are still allowed;
     every other unqualified reference is refused.  The check runs where the
     server resolves the step, so a client cannot skip it.
 
@@ -110,7 +110,7 @@ def space_steps_refusal(
     (``space://{{ 'steps' }}/x``), dissolve into a comment
     (``space://steps/x{# : #}`) or supply the scheme after the check
     (``{{ 'space' }}://steps/x``).  The rendered string is also the key the
-    resolver's catalogue-lineage records use, so the overlay exemption sees
+    resolver's channel-lineage records use, so the overlay exemption sees
     the same reference the resolver did.
 
     Args:
@@ -137,7 +137,7 @@ def space_steps_refusal(
     if not after or ":" in after.split("/")[0]:
         return None  # not an unqualified space step reference
     if SpaceURI.catalogue_lineage(rendered) is not None:
-        return None  # a build overlay served it from a catalogue
+        return None  # a build overlay served it from a channel
     if resolved is not None:
         try:
             path = Path(urlparse(str(resolved)).path).resolve()
@@ -147,8 +147,8 @@ def space_steps_refusal(
             pass
     return (
         f"step {after}: space steps are turned off on this server "
-        "(catalogue_space_steps: refuse); pin a catalogue that provides it "
-        "and write space://steps/<catalogue>:<step>@<major>"
+        "(catalogue_space_steps: refuse); pin a channel that provides it "
+        "and write space://steps/<channel>:<step>@<major>"
     )
 
 
