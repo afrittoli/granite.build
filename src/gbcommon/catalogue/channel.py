@@ -56,11 +56,14 @@ _RANGE_CLAUSE_RE = re.compile(
     r"(>=|<=|==|>|<)\s*((0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*)){0,2})"
 )
 
-# The schemes a repository's ``records`` URI may use: the schemes a
-# catalogue source may use.  The URI is signed by the channel key, but it
-# is the one URL-shaped field a signer can point anywhere, so it is
-# validated like any other URI the server fetches.
-_RECORDS_SCHEMES = frozenset({"https", "http", "ssh", "git", "file"})
+# The schemes a repository's ``records`` URI may use: the human-facing forms
+# of the transports the server's fetch layer policy knows (it prefixes them
+# with ``git+`` and applies its own rules, plain-HTTP git staying
+# loopback-only).  The native ``git://`` protocol has no transport the policy
+# allows, so it is refused here rather than at every fetch.  The URI is
+# signed by the channel key, but it is the one URL-shaped field a signer can
+# point anywhere, so it is validated like any other URI the server fetches.
+_RECORDS_SCHEMES = frozenset({"https", "http", "ssh", "file"})
 
 _INDEX_KEYS = frozenset({"schema", "channel", "repositories"})
 _REPO_KEYS = frozenset({"uri", "signer", "records", "steps"})
@@ -211,7 +214,8 @@ class ChannelRepository:
         signer: The fingerprint of the public key that signs this repo's
             step releases.
         records: The URI of the step release records location (an https,
-            http, ssh, git or file URI, without whitespace or backslashes);
+            http, ssh or file URI, without whitespace or backslashes; the
+            server fetches it through the matching ``git+`` transport);
             empty means the repository itself.
         steps: The steps distributed from this repository, by name.
     """

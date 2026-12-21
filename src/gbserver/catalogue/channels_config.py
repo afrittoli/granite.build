@@ -13,7 +13,7 @@ are admitted on refresh.  A space subscribes to accepted channels with a
 
     accepted_channels:
       - name: acme                      # channel namespace
-        uri: https://github.com/acme/channel.git
+        uri: git+https://github.com/acme/channel.git
         keys: [<public key fingerprint>, ...]
         gate:
           auto_admit: ">=2,<3"          # versions in range admitted on refresh

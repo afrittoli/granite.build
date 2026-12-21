@@ -67,6 +67,12 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 #: A release record's file name: ``<MAJOR.MINOR.PATCH>.json`` at the repo root.
 _RECORD_NAME_RE = re.compile(r"([0-9]+\.[0-9]+\.[0-9]+)\.json")
 
+#: A git commit id: 40 hex characters.  Every commit the store fetches or
+#: names a path after is validated against this first, so no ``ls-remote``
+#: output reaches git argv or a path unvalidated (a 40-character string that
+#: is not hex could otherwise be a git option or a ``../`` path escape).
+_COMMIT_RE = re.compile(r"[0-9a-fA-F]{40}")
+
 
 def is_loopback_host(host: str) -> bool:
     """Whether ``host`` is loopback (``git+http`` is allowed only there).
@@ -101,6 +107,30 @@ def catalogue_host(uri: str) -> str:
 def uri_digest(uri: str) -> str:
     """The sha256 of a catalogue uri, hex."""
     return hashlib.sha256(uri.encode("utf-8")).hexdigest()
+
+
+def fetch_uri(uri: str) -> str:
+    """Normalise a channel URI to the ``git+`` form the fetch layer accepts.
+
+    A channel index or an ``accepted_channels`` entry may name a repository
+    the human-facing way (``https``, ``http``, ``ssh`` or ``file``); the
+    fetch layer's transport policy speaks the pip-style ``git+`` forms, so
+    the plain schemes are prefixed here and then checked against the same
+    rules (plain-HTTP git stays loopback-only).  Anything else — a ``git+``
+    form already, or a scheme the policy refuses — is returned as written,
+    for the fetch layer to refuse.
+
+    Args:
+        uri: The URI as written in the index or the server config.
+
+    Returns:
+        The URI to fetch and key the store by, so every caller of one repo
+        agrees on its spelling.
+    """
+    scheme, separator, rest = uri.partition("://")
+    if separator and scheme.lower() in ("https", "http", "ssh", "file"):
+        return f"git+{scheme.lower()}://{rest}"
+    return uri
 
 
 def space_scope(space_name: str) -> str:
@@ -414,8 +444,17 @@ def resolve_head(
                 continue
             for line in out.decode("utf-8", "replace").splitlines():
                 commit, _, name = line.partition("\t")
-                if name.strip() == "HEAD" and len(commit) == 40:
-                    return commit.lower()
+                if name.strip() != "HEAD":
+                    continue
+                # The repo is fetched before any signature is verified, so
+                # its ls-remote output is untrusted: a head that is not a
+                # commit id (a git option or a path escape, 40 characters
+                # long) is refused, never returned.
+                if not _COMMIT_RE.fullmatch(commit):
+                    raise FetchError(
+                        f"the head of {uri} is not a commit id: {commit!r}"
+                    )
+                return commit.lower()
             raise FetchError(f"no HEAD at {uri}")
         raise FetchError("; ".join(errors) or f"cannot reach {uri}")
     finally:
@@ -792,15 +831,27 @@ class CatalogueStore:
                 continue
             for line in out.decode("utf-8", "replace").splitlines():
                 commit, _, name = line.partition("\t")
-                if name.strip() == ref and len(commit) == 40:
-                    return commit.lower()
+                if name.strip() != ref:
+                    continue
+                if not _COMMIT_RE.fullmatch(commit):
+                    raise FetchError(
+                        f"the head of {branch!r} at {uri} is not a commit "
+                        f"id: {commit!r}"
+                    )
+                return commit.lower()
             raise FetchError(f"no branch {branch!r} at {uri}")
         raise FetchError("; ".join(errors) or "no way to reach the catalogue")
 
     @staticmethod
     def _fetch_from(url: str, env: Mapping[str, str], work: Path, commit: str) -> None:
         _run_git(["init", "-q", "."], work, {})
-        _run_git(["fetch", "-q", "--depth", "1", "--no-tags", url, commit], work, env)
+        # The ``--`` keeps a commit that is not a ref from being read as a
+        # fetch option (defense in depth on top of the hex validation).
+        _run_git(
+            ["fetch", "-q", "--depth", "1", "--no-tags", url, "--", commit],
+            work,
+            env,
+        )
         _run_git(["checkout", "-q", "--detach", "FETCH_HEAD"], work, {})
         head = _run_git(["rev-parse", "HEAD"], work, {}).decode().strip()
         if head != commit:

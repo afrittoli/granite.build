@@ -16,7 +16,10 @@ from typing import NoReturn
 
 import click
 
-_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+# A canonical MAJOR.MINOR.PATCH version: no leading zeros, so a typo'd
+# spelling ("01.2.3") is refused here instead of tombstoning (or approving)
+# a version key the channel never offered.
+_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
 
 def _fail(message: str) -> NoReturn:

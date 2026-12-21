@@ -130,7 +130,10 @@ Fields:
   - `signer`: the fingerprint (64 lowercase hex characters) of the public key
     that signs this repository's step release records.
   - `records`: an optional URI where the step release records live, one of the
-    `https`, `http`, `ssh`, `git` or `file` schemes. When it is absent, the
+    `https`, `http`, `ssh` or `file` schemes. The server fetches it through
+    the matching `git+` transport, with the same transport policy as a
+    catalogue pin (plain-HTTP git is loopback-only); the native `git://`
+    protocol has no transport the server allows. When it is absent, the
     records are read from the repository itself. The server reads each
     version's record as `<step>/<version>.json` with its `.sig` next to it.
   - `steps`: the steps distributed from this repository. Each step entry holds
@@ -177,7 +180,7 @@ setting (part of the deployment settings, see
 ```yaml
 accepted_channels:
   - name: acme                      # channel namespace
-    uri: https://github.com/acme/channel.git
+    uri: git+https://github.com/acme/channel.git
     keys: [<public key fingerprint>, ...]
     gate:
       auto_admit: ">=2,<3"          # versions in range admitted on refresh
@@ -243,8 +246,10 @@ A version ends in one of four states: `admitted`, `pending`, `rejected` or
 - `gb channel approve NAME STEP VERSION` (admin) approves a pending or
   rejected version, moving it to `admitted`.
 - `gb channel withdraw NAME STEP VERSION --reason REASON` (admin) withdraws a
-  version, recording the reason. A withdrawn version never comes back:
-  approval of a withdrawn version is refused.
+  version, recording the reason. The version must be one the channel offered,
+  spelled canonically (`1.2.3`, not `01.2.3`): a withdrawal that would
+  silently miss its version is refused. A withdrawn version never comes
+  back: approval of a withdrawn version is refused.
 - `gb channel status NAME` (admin) prints the channel's cached index commit
   and every step version with its state.
 
@@ -285,10 +290,11 @@ gb space channels update SPACE_NAME [NAME]
 
 Moves the space's subscriptions to freshly cached indexes. Each subscribed
 channel is refreshed on the server first; a space only moves to an index the
-refresh verified. With `NAME`, only that channel is updated; without it,
-every subscription whose schedule is due. The command needs an admin of the
-space or a super-admin. The space records the accepted index commit and the
-time of the update for each channel.
+refresh verified. With `NAME`, only that channel is updated — and only when
+the space's `space.yaml` subscribes to it; without it, every subscription
+whose schedule is due. The command needs an admin of the space or a
+super-admin. The space records the accepted index commit and the time of the
+update for each channel.
 ## Lock files
 
 A recipe refers to steps by reference, `<namespace>:<step>@<major>`, where the

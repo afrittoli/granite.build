@@ -41,7 +41,12 @@ from gbserver.catalogue.channels_config import SpaceChannel
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.semver_range import Range, parse_version
 from gbserver.catalogue.semver_range import parse as parse_range
-from gbserver.catalogue.store import CatalogueStore, FetchError, fetch_git_record
+from gbserver.catalogue.store import (
+    CatalogueStore,
+    FetchError,
+    fetch_git_record,
+    fetch_uri,
+)
 
 
 @dataclass(frozen=True)
@@ -392,7 +397,7 @@ class ChannelPool:
                 f"the channel repo carries no key for the signer of "
                 f"{repository.uri!r} ({repository.signer!r})",
             )
-        records_uri = repository.records or repository.uri
+        records_uri = fetch_uri(repository.records or repository.uri)
         try:
             record_json, signature = fetch_git_record(records_uri, step, version)
         except FetchError as exc:
@@ -412,12 +417,12 @@ class ChannelPool:
                     f"the record names source {record.source!r}, not the "
                     f"repository {repository.uri!r}"
                 )
-            self._store.fetch(repository.uri, record.commit)
+            self._store.fetch(fetch_uri(repository.uri), record.commit)
             record = verify_step_release(
                 record_json,
                 signature,
                 pem,
-                self._store.tree_dir(repository.uri, record.commit),
+                self._store.tree_dir(fetch_uri(repository.uri), record.commit),
             )
         except (SignatureError, ReleaseError, FetchError) as exc:
             raise CatalogueError(
@@ -429,7 +434,7 @@ class ChannelPool:
     def _hit(self, channel: str, index: Any, record: StepReleaseRecord) -> ChannelHit:
         """The hit of a verified release record."""
         repository, _entry = index.step(record.step)
-        tree = self._store.tree_dir(repository.uri, record.commit)
+        tree = self._store.tree_dir(fetch_uri(repository.uri), record.commit)
         return ChannelHit(
             channel=channel,
             step=record.step,
