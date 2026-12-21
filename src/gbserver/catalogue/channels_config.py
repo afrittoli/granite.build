@@ -369,8 +369,25 @@ def _prefix_matches(value: str, source: str) -> bool:
     return remainder[0] == "/"
 
 
+def _git_prefix(value: str) -> str:
+    """The ``git+`` transport prefix of a location, ``""`` when it has none.
+
+    A git location may be written either way — the pip-style ``git+``
+    form the fetch layer speaks, or the plain human-facing form — and the
+    two spellings name the same repository, so mirror rules match them
+    the same (see :func:`mirror_candidates`).
+    """
+    return value[:4] if value[:4].lower() == "git+" else ""
+
+
 def mirror_candidates(value: str, mirrors: List[ChannelMirror]) -> List[str]:
     """The locations to try for ``value``: every mirror rewrite, then itself.
+
+    A git location matches a rule in its ``git+`` transport form exactly
+    as in its plain form: the prefix is normalised away on both sides
+    before matching, and a rewrite keeps the value's own ``git+`` prefix
+    (a ``to`` target that already carries one is used as written).  An
+    OCI or PyPI base never carries the prefix and matches as written.
 
     Args:
         value: A git URI, a distribution base or a channel index location.
@@ -382,10 +399,16 @@ def mirror_candidates(value: str, mirrors: List[ChannelMirror]) -> List[str]:
         itself; duplicates are dropped.  A ``value`` no rule matches is
         returned as the only candidate.
     """
+    prefix = _git_prefix(value)
+    location = value[len(prefix) :]
     candidates: List[str] = []
     for mirror in mirrors:
-        if _prefix_matches(value, mirror.source):
-            rewritten = mirror.target + value[len(mirror.source) :]
+        source = mirror.source[len(_git_prefix(mirror.source)) :]
+        if _prefix_matches(location, source):
+            target = mirror.target
+            if prefix and not _git_prefix(target):
+                target = prefix + target
+            rewritten = target + location[len(source) :]
             if rewritten not in candidates:
                 candidates.append(rewritten)
     if value not in candidates:

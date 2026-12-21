@@ -644,6 +644,53 @@ def test_mirror_prefixes_match_only_at_a_boundary():
     ]
 
 
+def test_mirror_rules_match_a_git_prefixed_uri():
+    """A ``git+`` location matches a rule written without the prefix.
+
+    The channels README shows an accepted channel URI in the ``git+``
+    form next to a mirrors example whose ``from`` is the plain prefix, so
+    a rule must rewrite both spellings of the same repository: only the
+    transport prefix differs, and a rewrite keeps the value's own.
+    """
+    mirrors = _mirrors(
+        [{"from": "https://github.com/acme", "to": "https://git.internal/acme"}]
+    )
+    # The documented pair: a git+ channel URI, an unprefixed from:.
+    assert mirror_candidates("git+https://github.com/acme/channel.git", mirrors) == [
+        "git+https://git.internal/acme/channel.git",
+        "git+https://github.com/acme/channel.git",
+    ]
+    # The unprefixed spelling matches the same rule the same way.
+    assert mirror_candidates("https://github.com/acme/channel.git", mirrors) == [
+        "https://git.internal/acme/channel.git",
+        "https://github.com/acme/channel.git",
+    ]
+    # A from: written in the git+ form matches the plain spelling too.
+    prefixed = _mirrors(
+        [{"from": "git+https://github.com/acme", "to": "https://git.internal/acme"}]
+    )
+    assert mirror_candidates("https://github.com/acme/channel.git", prefixed) == [
+        "https://git.internal/acme/channel.git",
+        "https://github.com/acme/channel.git",
+    ]
+    # A to: target that already carries the git+ prefix is used as written.
+    local = _mirrors(
+        [{"from": "git+file:///repos/acme", "to": "git+file:///mirror/acme"}]
+    )
+    assert mirror_candidates("git+file:///repos/acme/steps", local) == [
+        "git+file:///mirror/acme/steps",
+        "git+file:///repos/acme/steps",
+    ]
+    # An OCI or PyPI base never carries the prefix and matches as written.
+    oci = _mirrors(
+        [{"from": "https://registry.example", "to": "https://reg.internal"}]
+    )
+    assert mirror_candidates("https://registry.example/acme", oci) == [
+        "https://reg.internal/acme",
+        "https://registry.example/acme",
+    ]
+
+
 def test_mirror_rules_are_read_from_the_settings():
     settings = GBServerDeploymentSettings(
         channel_mirrors=[{"from": "https://a", "to": "https://b"}]

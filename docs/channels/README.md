@@ -365,7 +365,9 @@ channel_mirrors:
 
 Each rule maps a `from` prefix — the start of a git URI, an OCI registry
 base, a PyPI index base or a channel's `oci+`/`pypi+` location — to a `to`
-prefix it is rewritten to. Every location the server fetches (a channel
+prefix it is rewritten to. A git URI matches in either spelling, `git+`
+transport form or plain: the prefix is normalised away before matching.
+Every location the server fetches (a channel
 index, a records location, a repository tree, a distribution) is tried
 through its matching mirror rewrites first, the listed location last; the
 rewrites change only where the bytes come from, never what verifies them.
