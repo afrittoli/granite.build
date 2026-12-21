@@ -18,10 +18,6 @@ from git import GitCommandError, Repo
 
 from gbcommon.uri.git import GitURI, get_uri_parts
 from gbserver.build.space import Space
-from gbserver.catalogue import (
-    drop_client_resolved_commits,
-    drop_client_resolved_mappings,
-)
 from gbserver.buildrunner.buildlogger import get_message_logger
 from gbserver.buildrunner.validation import BuildValidation
 from gbserver.github.myghapi import MyGHApi
@@ -142,10 +138,6 @@ class BuildSetup:
                 raise ValueError(
                     f"failed to extract archive for the build: {stored_build}"
                 )
-            # The resolved-mappings and resolved-commits records are the
-            # server's own: never keep one the client put in the archive.
-            drop_client_resolved_mappings(build_dir)
-            drop_client_resolved_commits(build_dir)
             branch_name = f"run/build-{build_id}"
             if try_count > 0:
                 branch_name += f"-try-{try_count}"

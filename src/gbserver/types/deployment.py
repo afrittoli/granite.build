@@ -27,7 +27,6 @@ from urllib.parse import urlparse
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from gbcommon.catalogue.source import canonical_source, is_relative_local_source
 from gbcommon.utils.env import parse_boolean
 
 logger = logging.getLogger(__name__)
@@ -41,260 +40,9 @@ MODE_SHARED = "shared"
 _MODES = (MODE_STANDALONE, MODE_SHARED)
 
 ServerMode = Literal["standalone", "shared"]
-CataloguePolicy = Literal["fail", "warn", "off"]
 CatalogueSpaceSteps = Literal["allow", "refuse"]
 CatalogueLocalRecipes = Literal["allow", "refuse"]
 CatalogueConfigCoercion = Literal["literal", "off"]
-
-#: Hosts a ``git+http`` mirror location may use: plain-HTTP git carries no
-#: transport security, so it is allowed only where the network is the machine
-#: itself (the same rule a ``git+http`` catalogue pin follows).
-_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
-
-
-class CatalogueSignerConfig(BaseModel):
-    """A signer whose release signatures this server trusts."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    name: str
-    public_key_file: str
-    """Path to the signer's PEM public key."""
-
-    catalogues: List[str] = []
-    """Catalogue identity URIs this signer may sign (a pin's ``uri`` without a
-    PyPI ``==version`` or an OCI ``@digest``); empty means any catalogue."""
-
-    sources: List[str] = []
-    """Git URIs of the repos this signer may sign releases of, compared with a
-    release record's signed ``source`` after canonicalising both (so
-    ``git+https://host/o/r.git`` and ``https://host/o/r`` match); empty means
-    any source."""
-
-    @field_validator("sources")
-    @classmethod
-    def _validate_sources(cls, values: List[str]) -> List[str]:
-        """Every scope must be a usable source URI.
-
-        A scope that cannot be canonicalised would silently match nothing, and
-        a relative local path would resolve against the server's working
-        directory, so both are refused at configuration time.
-        """
-        for value in values:
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError("source must be a non-empty git URI")
-            canonical_source(value)
-            if is_relative_local_source(value):
-                raise ValueError(
-                    f"source {value!r} is a relative local path; "
-                    "a file source must be absolute"
-                )
-        return values
-
-    @property
-    def unscoped(self) -> bool:
-        """Whether the signer may sign any catalogue from any source."""
-        return not self.sources and not self.catalogues
-
-
-class OciRecordSource(BaseModel):
-    """Release records published as OCI artifacts, tagged with the version."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    kind: Literal["oci"]
-    registry: str
-    """The registry base URL, e.g. ``https://registry.example.com``."""
-    repository: str
-    """The repository path, e.g. ``acme/catalogue``."""
-
-
-class PypiRecordSource(BaseModel):
-    """Release records published in the wheel of the released version."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    kind: Literal["pypi"]
-    index: str
-    """The PEP 503 simple index URL."""
-    package: str
-    """The distribution name, e.g. ``gb-catalogue-acme-eval``."""
-
-
-class GitRecordSource(BaseModel):
-    """Release records in a git repo that holds only records."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    kind: Literal["git"]
-    uri: str
-    """The records repo, with the same schemes as a catalogue uri."""
-    path: str = ""
-    """Directory holding the records inside the repo ("" for the root)."""
-
-
-RecordSource = Annotated[
-    Union[OciRecordSource, PypiRecordSource, GitRecordSource],
-    Field(discriminator="kind"),
-]
-"""Where a catalogue's release records are published (discriminated on ``kind``)."""
-
-
-class GitApprovalSource(BaseModel):
-    """Approvals in a git repo, ``<path>/<catalogue>/<version>.json`` and ``.sig``
-    at the tip of its default branch (``<catalogue>`` is the release record's)."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    kind: Literal["git"]
-    uri: str
-    """The approvals repo, with the same schemes as a catalogue uri."""
-    path: str = ""
-    """Directory holding the approvals inside the repo ("" for the root)."""
-
-
-class OciApprovalSource(BaseModel):
-    """Approvals published as OCI 1.1 referrers of the manifest tagged with
-    the released version in ``registry``/``repository``."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    kind: Literal["oci"]
-    registry: str
-    """The registry base URL, e.g. ``https://registry.example.com``."""
-    repository: str
-    """The repository path, e.g. ``acme/catalogue``."""
-
-
-ApprovalSource = Annotated[
-    Union[GitApprovalSource, OciApprovalSource],
-    Field(discriminator="kind"),
-]
-"""Where approvals of a catalogue's releases are published (discriminated on ``kind``)."""
-
-
-class CatalogueRecordSourcesConfig(BaseModel):
-    """The record sources of one catalogue uri.
-
-    ``uri`` is matched exactly against the identity URI of a space.yaml
-    ``catalogues:`` pin (its ``uri`` without a PyPI ``==version`` or an OCI
-    ``@digest``); the pin's release record is fetched from these sources, in
-    order, and verified.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    uri: str
-    sources: List[RecordSource] = []
-    approval_sources: List[ApprovalSource] = []
-    """Where approvals of the catalogue's releases are read from, in order."""
-
-    @model_validator(mode="after")
-    def _reject_own_repo(self) -> "CatalogueRecordSourcesConfig":
-        for source in self.sources:
-            if isinstance(source, GitRecordSource) and source.uri == self.uri:
-                raise ValueError(
-                    f"a record source must not be the catalogue's own repo "
-                    f"({self.uri})"
-                )
-        return self
-
-
-class CatalogueMirrorConfig(BaseModel):
-    """A mirror of a catalogue repo: where to fetch it instead.
-
-    ``source`` names the repo mirrored; a pin whose uri names the same source
-    (compared with
-    :func:`gbcommon.catalogue.source.same_source`) is fetched only from the
-    mirror's ``locations``, in order, never from its own uri.  The tree is
-    still stored under the pin's uri, and its signers, record sources,
-    approvals and store key are unchanged.  A private pin (one with a
-    ``credential``) is never mirrored.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    source: str
-    """The repo mirrored, in any git uri form (canonicalised at load)."""
-
-    locations: List[str] = Field(min_length=1)
-    """Where to fetch it from, in order: catalogue uris of any scheme, none
-    of them local and none of them pinned (no version, commit or digest);
-    a ``git+http`` location must be on a loopback host.  A location of the
-    pin's own scheme is fetched by the pinned commit or digest; one of
-    another scheme (PyPI, OCI) is fetched by the pinned version and must
-    carry the signed release record naming the commit."""
-
-    @field_validator("source")
-    @classmethod
-    def _validate_source(cls, value: str) -> str:
-        """The source must be a usable git repo uri.
-
-        A source that cannot be canonicalised would silently match nothing,
-        and a relative local path would resolve against the server's working
-        directory, so both are refused at configuration time.
-        """
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError("source must be a non-empty git URI")
-        canonical_source(value)
-        if is_relative_local_source(value):
-            raise ValueError(
-                f"source {value!r} is a relative local path; "
-                "a file source must be absolute"
-            )
-        return value
-
-    @field_validator("locations")
-    @classmethod
-    def _validate_locations(cls, values: List[str]) -> List[str]:
-        """Every location must be a remote, unpinned catalogue uri.
-
-        A ``file:`` location would bypass the host allowlist (and an
-        air-gap), and a pinned one would be fetched by something other than
-        the pinned commit or digest; both are refused at configuration time.
-        A ``git+http`` location is refused unless its host is loopback, where
-        plain-HTTP git is harmless.  User information, a query and a fragment
-        are refused too: a location is echoed in errors and lineage, so it
-        must carry no credential.
-        """
-        for value in values:
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError("location must be a non-empty catalogue URI")
-            text = value.strip()
-            if "://" not in text:
-                raise ValueError(
-                    f"location {value!r} must be an absolute URI with a scheme"
-                )
-            parsed = urlparse(text)
-            if parsed.scheme.rsplit("+", 1)[-1].lower() == "file":
-                raise ValueError(f"location {value!r} must not be a file URI")
-            if (
-                parsed.scheme.lower() == "git+http"
-                and (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS
-            ):
-                raise ValueError(
-                    f"location {value!r}: git+http is allowed only for "
-                    "loopback hosts"
-                )
-            if (
-                parsed.username is not None
-                or parsed.password is not None
-                or "@" in parsed.netloc
-            ):
-                raise ValueError(
-                    f"location {value!r} must not hold user information"
-                )
-            if parsed.query or parsed.fragment:
-                raise ValueError(
-                    f"location {value!r} must not have a query or fragment"
-                )
-            if "==" in parsed.path:
-                raise ValueError(f"location {value!r} must not carry a version")
-            if "@" in parsed.path:
-                raise ValueError(
-                    f"location {value!r} must not carry a commit or digest"
-                )
-        return values
 
 
 class GBServerDeploymentSettings(BaseModel):
@@ -357,56 +105,24 @@ class GBServerDeploymentSettings(BaseModel):
     require_prod_safe_artifacts: bool = False
     """Reject artifact registrations whose URI is not production-safe."""
 
-    catalogues_enabled: bool = False
-    """Resolve ``catalogues:`` of a space.yaml; when false they are ignored."""
-
     catalogue_store_dir: str = ""
-    """Where fetched catalogue commits are kept; empty: ``<data dir>/catalogues``,
-    the data dir being ``GBSERVER_DATA_DIR`` or ``~/.gbserver``."""
-
-    catalogue_allowed_hosts: List[str] = []
-    """Hosts catalogues, their record and approval sources, and every HTTP
-    redirect, wheel-link and token-realm host may be on; empty refuses every
-    released catalogue."""
-
-    catalogue_trusted_signers: List[CatalogueSignerConfig] = []
-    """Signers whose release signatures verify (YAML only).  A signer with a
-    non-empty ``catalogues`` list is used only for pins whose identity URI is in
-    it; one with a non-empty ``sources`` list only for release records whose
-    signed ``source`` is in it.  A record without a source (schema v1) is
-    refused under ``fail``."""
-
-    catalogue_record_sources: List[CatalogueRecordSourcesConfig] = []
-    """Where each catalogue's release records are published (YAML only),
-    keyed by the identity URI of a pin."""
-
-    catalogue_mirrors: List[CatalogueMirrorConfig] = []
-    """Mirrors of catalogue repos (YAML only): a pin whose repo a mirror's
-    ``source`` names is fetched only from that mirror's ``locations``, in
-    order; a location of the pin's scheme by its pinned commit or digest,
-    one of another scheme by its version (the signed record it carries must
-    name the pinned commit).  Its signers, record sources, approvals and
-    store key stay the pin's.  A private pin is never mirrored."""
+    """Where fetched channel and step trees are kept; empty: ``<data
+    dir>/catalogues``, the data dir being ``GBSERVER_DATA_DIR`` or
+    ``~/.gbserver``."""
 
     accepted_channels: List[Dict[str, Any]] = []
-    """Channels this server accepts catalogues from (YAML only): each entry
+    """Channels this server accepts steps from (YAML only): each entry
     holds a channel's ``name`` (its namespace), ``uri`` (its repository),
     ``keys`` (the public key fingerprints allowed to sign its
     ``channel.yaml``) and ``gate`` (how its new versions are admitted).
     Parsed and checked by
     :func:`gbserver.catalogue.channels_config.parse_accepted_channels`."""
 
-    catalogue_policy: CataloguePolicy = "fail"
-    """``fail``: a catalogue that does not verify fails the build; ``warn``: the
-    failure is logged and recorded in lineage, and the build continues; ``off``:
-    no release record is fetched and nothing is verified, the pinned commit's
-    tree is served as released by nobody."""
-
     catalogue_space_steps: CatalogueSpaceSteps = "allow"
     """``allow``: an unqualified ``space://steps/<step>`` resolves the space's
     own steps (legacy resolution, unverified); ``refuse``: a build that uses
     an unqualified reference to a step that is not a builtin is refused, so
-    every step comes from a pinned catalogue or the builtins."""
+    every step comes from a channel or the builtins."""
 
     catalogue_local_recipes: CatalogueLocalRecipes = "allow"
     """``allow``: a build may carry a local recipe (a ``recipe.yaml``
@@ -415,43 +131,12 @@ class GBServerDeploymentSettings(BaseModel):
     pinned from a repository."""
 
     catalogue_config_coercion: CatalogueConfigCoercion = "literal"
-    """``literal``: before a catalogue step's config is checked against its
+    """``literal``: before a channel step's config is checked against its
     definition schema, a string is converted when the field's declared type
     is integer, number or boolean and the string is exactly a literal of
     that type (``"20"`` -> 20, ``"0.7"`` -> 0.7, ``"true"`` -> true); a
     migration aid, to be turned off by default and removed.  ``off``: no
     conversion happens."""
-
-    catalogue_mappings_locked: bool = False
-    """Refuse a build's ``--catalogue`` mapping that differs from the space's
-    ``catalogue_mappings:`` default for the same namespace."""
-
-    catalogue_require_approval: bool = False
-    """Serve a released catalogue only with an approval of its release, signed
-    by one of ``catalogue_approvers`` with a key other than the release's."""
-
-    catalogue_approvers: List[CatalogueSignerConfig] = []
-    """Approvers whose approval signatures verify (YAML only), the shape of
-    ``catalogue_trusted_signers``; ``catalogues`` limits one to those URIs,
-    ``sources`` to releases whose signed ``source`` is one of those repos."""
-
-    development_server: bool = False
-    """A development server accepts ``file://`` catalogues (unsigned, read live),
-    ``branch:`` pins and ``gb build start --with-step`` overrides (unsigned)."""
-
-    @model_validator(mode="after")
-    def _check_approvals(self) -> "GBServerDeploymentSettings":
-        if self.catalogue_require_approval:
-            if self.catalogue_policy == "off":
-                raise ValueError(
-                    "approvals cannot be required when catalogue_policy is off"
-                )
-            if not self.catalogue_approvers:
-                raise ValueError(
-                    "approvals cannot be required when no catalogue_approvers "
-                    "are configured"
-                )
-        return self
 
     # Capabilities advertised to clients (they gate which APIs the CLI uses).
     build_update: bool = True
@@ -479,34 +164,20 @@ ENV_VARS: Dict[str, str] = {
     "image_repository": "GBSERVER_IMAGE_REPOSITORY",
     "user_secret_group": "GBSERVER_USER_SECRET_GROUP",
     "require_prod_safe_artifacts": "GBSERVER_REQUIRE_PROD_SAFE_ARTIFACTS",
-    "catalogues_enabled": "GBSERVER_CATALOGUES_ENABLED",
     "catalogue_store_dir": "GBSERVER_CATALOGUE_STORE_DIR",
-    "catalogue_allowed_hosts": "GBSERVER_CATALOGUE_ALLOWED_HOSTS",
-    "catalogue_policy": "GBSERVER_CATALOGUE_POLICY",
     "catalogue_space_steps": "GBSERVER_CATALOGUE_SPACE_STEPS",
     "catalogue_local_recipes": "GBSERVER_CATALOGUE_LOCAL_RECIPES",
     "catalogue_config_coercion": "GBSERVER_CATALOGUE_CONFIG_COERCION",
-    "catalogue_require_approval": "GBSERVER_CATALOGUE_REQUIRE_APPROVAL",
-    "catalogue_mappings_locked": "GBSERVER_CATALOGUE_MAPPINGS_LOCKED",
-    "development_server": "GBSERVER_DEVELOPMENT_SERVER",
     "build_update": "GBSERVER_BUILD_UPDATE",
     "build_events": "GBSERVER_BUILD_EVENTS",
 }
 YAML_ONLY_FIELDS = {
     "public_space_lh_subnamespace",
-    "catalogue_trusted_signers",
-    "catalogue_record_sources",
-    "catalogue_approvers",
-    "catalogue_mirrors",
     "accepted_channels",
 }
 
 _BOOL_FIELDS = {
     "require_prod_safe_artifacts",
-    "catalogues_enabled",
-    "catalogue_require_approval",
-    "catalogue_mappings_locked",
-    "development_server",
     "build_update",
     "build_events",
 }
@@ -633,7 +304,7 @@ def _env_values(environ) -> Dict[str, Any]:
             values[field] = _parse_mode(raw, name)
         elif field in _BOOL_FIELDS:
             values[field] = parse_boolean(raw)
-        elif field in ("hf_enterprise_organizations", "catalogue_allowed_hosts"):
+        elif field == "hf_enterprise_organizations":
             raw = raw.strip()
             # A JSON list, or comma-separated names.
             values[field] = (
@@ -702,22 +373,6 @@ def defaulted_shared_settings(settings: GBServerDeploymentSettings) -> Dict[str,
         for f in EXPECTED_WHEN_SHARED
         if f not in settings.model_fields_set
     }
-
-
-def unscoped_signers(settings: GBServerDeploymentSettings) -> List[str]:
-    """Names of signers and approvers with neither ``sources`` nor ``catalogues``.
-
-    Such a signer's key is trusted for any catalogue from any source.
-    """
-    return [
-        f"{role} {cfg.name}"
-        for role, configs in (
-            ("signer", settings.catalogue_trusted_signers),
-            ("approver", settings.catalogue_approvers),
-        )
-        for cfg in configs
-        if cfg.unscoped
-    ]
 
 
 def missing_shared_settings(settings: GBServerDeploymentSettings) -> List[str]:

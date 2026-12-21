@@ -21,15 +21,7 @@ from gbcommon.uri.uri import URI
 from gbserver.build.buildentity import BuildEntity
 from gbserver.build.space import Space
 from gbserver.build.target import Target
-from gbserver.catalogue import (
-    CatalogueError,
-    install_build_mappings,
-    install_recipe,
-    install_recorded_commits,
-    install_recorded_mappings,
-    install_step_overrides,
-    local_recipe_refusal,
-)
+from gbserver.catalogue import install_recipe
 from gbserver.types.buildconfig import (
     BUILD_FILENAME,
     BuildConfig,
@@ -302,8 +294,6 @@ class Build(BuildEntity):
         target_already_run_fn: Optional[
             Callable[[str], Optional[dict[str, list[str]]]]
         ] = None,
-        recorded_mappings: Optional[Dict[str, Dict[str, str]]] = None,
-        recorded_commits: Optional[Dict[str, Dict[str, Dict[str, str]]]] = None,
         recorded_lock: Optional[Dict[str, Dict[str, str]]] = None,
         **kwargs,
     ) -> None:
@@ -353,32 +343,12 @@ class Build(BuildEntity):
                     raise BuildFailure(
                         f"failed to copy build directory from {build_dir} to {new_build_dir}"
                     )
-            # The build's --with-step overrides (development server only) must
-            # be in force before any target resolves its steps.
-            install_step_overrides(new_build_dir)
-            # A restart serves the branch commits its first run recorded.
-            # The record comes from server-side storage, which the runner
-            # passes explicitly; the gb-resolved-commits.yaml in the build
-            # directory is a display copy only, never read back.
-            install_recorded_commits(recorded_commits or {})
             # The recipe's pins (recipe.yaml in the archive) apply to this
             # build only; a build without one clears a previous build's.
             # Its channel requirements and lock entries apply with it: the
             # lock a restart serves comes from server-side storage, never
             # from the archive the client controls.
             install_recipe(new_build_dir, recorded_lock=recorded_lock)
-            # The build's --catalogue namespace mappings layer over the
-            # space's own catalogue_mappings, for this build only; a build
-            # without them clears a previous build's.
-            install_build_mappings(new_build_dir)
-            # A restart serves the namespace mappings its first run
-            # recorded, so it resolves the same way even when the space's
-            # defaults changed in between.  The record comes from
-            # server-side storage, which the runner passes explicitly; the
-            # gb-resolved-mappings.yaml in the build directory is a display
-            # copy only, never read back.  It is applied after
-            # install_build_mappings, which would otherwise reset it.
-            install_recorded_mappings(recorded_mappings or {})
             build_yaml_path = new_build_dir / BUILD_FILENAME
             logger.info("loading %s from path %s", BUILD_FILENAME, build_yaml_path)
             config = BuildConfig.from_yaml(
@@ -552,28 +522,6 @@ class Build(BuildEntity):
                             f"{err_prefix} the step URI {step.step_uri} is invalid: {e}"
                         )
                         errors.add(err=err)
-        return errors
-
-    def __validate_recipe(self: Self) -> GBValidationErrors:
-        """Open every release the build's recipe pins; warn of unused pins.
-
-        Runs after the step URIs resolved, so a pinned step no target used
-        is known.  A local recipe is refused here first under
-        ``catalogue_local_recipes: refuse``.
-        """
-        errors = GBValidationErrors()
-        pool = SpaceURI.current_catalogues()
-        if pool is None or pool.recipe is None:
-            return errors
-        refusal = local_recipe_refusal(pool.recipe)
-        if refusal is not None:
-            errors.add(err=refusal)
-            return errors
-        try:
-            for warning in pool.validate_recipe():
-                errors.add_warning(warning)
-        except CatalogueError as e:
-            errors.add(err=str(e))
         return errors
 
     def __validate_step_monitors(self: Self) -> GBValidationErrors:
@@ -877,7 +825,6 @@ class Build(BuildEntity):
         # In case build_config was changed after __init__
         errors.add(build_config.my_validate())
         errors.add(self.__validate_step_uris())
-        errors.add(self.__validate_recipe())
         errors.add(self.__validate_step_monitors())
         errors.add(self.__validate_target_inputs())
         errors.add(self.__validate_step_inputs_and_outputs())
