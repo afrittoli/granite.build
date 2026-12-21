@@ -238,6 +238,14 @@ Any failure before the index is recorded keeps the previous cached index,
 admission state and commit. The verified step trees land in the shared
 catalogue store, where step resolution finds them.
 
+A `range:` step entry is resolved to a concrete version list once, at the
+refresh of the index commit it belongs to: the list is pinned beside that
+commit's cached index tree (`offered.json`) and a later refresh of the same
+commit keeps it, so a tag pushed after the channel published the index
+changes nothing until the channel publishes a new one. A space's step
+resolution reads the pinned list of the index commit the space accepted and
+never contacts the step repository to list tags.
+
 ### Approve, withdraw, status
 
 A version ends in one of four states: `admitted`, `pending`, `rejected` or
@@ -288,9 +296,11 @@ Each subscription names an accepted channel and may hold:
 gb space channels update SPACE_NAME [NAME]
 ```
 
-Moves the space's subscriptions to freshly cached indexes. Each subscribed
-channel is refreshed on the server first; a space only moves to an index the
-refresh verified. With `NAME`, only that channel is updated — and only when
+Moves the space's subscriptions to the server's cached indexes. No channel
+is refreshed by the update: a space only moves to an index a server refresh
+(an admin's `gb channel refresh`, or the schedule's) already verified, so a
+space admin cannot trigger the deployment-wide gate. With `NAME`, only that
+channel is updated — and only when
 the space's `space.yaml` subscribes to it; without it, every subscription
 whose schedule is due. The command needs an admin of the space or a
 super-admin. The space records the accepted index commit and the time of the

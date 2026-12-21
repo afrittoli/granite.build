@@ -297,11 +297,12 @@ def channels():
 @click.argument("space_name", required=True)
 @click.argument("name", required=False)
 def channels_update(space_name, name):
-    """Move SPACE_NAME's channel subscriptions to freshly cached indexes.
+    """Move SPACE_NAME's channel subscriptions to the server's cached indexes.
 
-    Each subscribed channel is refreshed on the server first; a space only
-    moves to an index the refresh verified.  NAME updates only that channel;
-    without it, every subscription whose schedule is due.
+    No channel is refreshed by the update: a space only moves to an index a
+    server refresh (an admin's, or the schedule's) already verified.  NAME
+    updates only that channel; without it, every subscription whose
+    schedule is due.
     """
     from gbcli.utils.gbcredentials import get_user_token
     from gbcli.utils.gbserver import gbserver_error_reason, space_channels_update

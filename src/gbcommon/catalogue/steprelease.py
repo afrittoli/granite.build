@@ -578,7 +578,9 @@ def verify_step_release(
     """Verify a signed step release record against a tree.
 
     Checks the signature first, so unauthenticated input never reaches the
-    JSON parser, then the tree's content against the record's content hash.
+    JSON parser, then that the signed bytes are the record's canonical form
+    (a valid signature always implies exactly one byte encoding of the
+    record), then the tree's content against the record's content hash.
 
     Args:
         record_json: The canonical JSON bytes that were signed.
@@ -592,10 +594,15 @@ def verify_step_release(
     Raises:
         SignatureError: If the signature does not verify under the key.
         ReleaseError: If the signature verifies but the record is malformed,
-            or the tree does not match it.
+            not in its canonical byte form, or the tree does not match it.
     """
     verify_blob(record_json, signature_b64, public_key_pem)
     record = StepReleaseRecord.from_json(record_json)
+    if bytes(record_json) != record.to_canonical_json():
+        raise ReleaseError(
+            "the step release record is not in its canonical form; a valid "
+            "signature must be over the record's canonical JSON"
+        )
     verify_step_tree(repo_root, record)
     return record
 

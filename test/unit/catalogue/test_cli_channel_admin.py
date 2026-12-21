@@ -37,7 +37,7 @@ from gbserver.catalogue.channel_cache import (
     PENDING,
     ChannelCache,
 )
-from gbserver.catalogue.channels_config import SpaceChannel
+from gbserver.catalogue.channels_config import SpaceChannel, parse_accepted_channels
 from gbserver.catalogue.settings import override_catalogue_settings
 from gbserver.types.deployment import GBServerDeploymentSettings
 
@@ -103,6 +103,28 @@ def _as_admin():
     )
     patchers = [
         patch.object(channels_api, "is_super_admin", return_value=True),
+        patch.object(channels_api, "is_space_admin", return_value=True),
+        patch.object(channels_api, "get_admin_storage", return_value=storage),
+    ]
+    for patcher in patchers:
+        patcher.start()
+    yield
+    for patcher in patchers:
+        patcher.stop()
+
+
+@pytest.fixture(name="as_space_admin")
+def _as_space_admin():
+    """Patch the endpoint module's access checks to admit a space admin only."""
+    storage = SimpleNamespace(
+        space_storage=SimpleNamespace(
+            get_by_name=lambda name: SimpleNamespace(
+                name=name, git_repo_uri="git+file:///nowhere"
+            )
+        )
+    )
+    patchers = [
+        patch.object(channels_api, "is_super_admin", return_value=False),
         patch.object(channels_api, "is_space_admin", return_value=True),
         patch.object(channels_api, "get_admin_storage", return_value=storage),
     ]
@@ -308,7 +330,7 @@ def test_approve_and_withdraw_endpoints(tmp_path: Path, as_admin) -> None:
     assert status["versions"] == {STEP: {"1.0.0": "withdrawn"}}
 
 
-def test_space_update_endpoint_moves_only_after_a_successful_refresh(
+def test_space_update_endpoint_moves_to_the_cached_index_without_refreshing(
     published, as_admin
 ) -> None:
     step, channel, commit, settings = published
@@ -317,30 +339,52 @@ def test_space_update_endpoint_moves_only_after_a_successful_refresh(
     with override_catalogue_settings(settings), patch.object(
         channels_api, "_space_subscriptions", return_value=subscriptions
     ):
-        # A first update moves the space to the cached index.
+        # The channel was never refreshed: the update refuses to move the
+        # space, and refreshes nothing itself.
+        with pytest.raises(HTTPException, match="never refreshed"):
+            channels_api.update_space_channels(
+                "demo", channels_api.SpaceUpdateRequest(), request
+            )
+
+        # A super-admin refresh caches the index; the update moves the
+        # space to the commit the refresh verified.
+        channels_api.refresh_channel(channel.name, request)
         updated = channels_api.update_space_channels(
             "demo", channels_api.SpaceUpdateRequest(), request
         )
         assert updated.channels[0].name == channel.name
         assert updated.channels[0].accepted_index_commit == commit
 
-        # A tampered index: the refresh fails, so the space keeps the
-        # commit it accepted before.
+        # A newer index the server never refreshed: the update keeps the
+        # space on the cached commit, whatever the channel repo now says.
+        step.release("1.1.0")
+        _publish(channel, step, {"versions": ["1.0.0", "1.1.0"]})
+        updated = channels_api.update_space_channels(
+            "demo", channels_api.SpaceUpdateRequest(), request
+        )
+        assert updated.channels[0].accepted_index_commit == commit
+
+        # A tampered index fails the super-admin refresh, never the update;
+        # the space keeps the commit it accepted before.
         mallory_private, _mallory_public = new_keypair(
             channel.work.parent, "mallory"
         )
         wrong = sign_channel_index(
             load_channel_index(channel.work), mallory_private.read_bytes()
         )
-        step.release("1.1.0")
-        _publish(channel, step, {"versions": ["1.0.0", "1.1.0"]}, signature=wrong)
+        _publish(
+            channel, step, {"versions": ["1.0.0", "1.1.0"]}, signature=wrong
+        )
         with pytest.raises(HTTPException, match="no accepted key verified"):
-            channels_api.update_space_channels(
-                "demo", channels_api.SpaceUpdateRequest(), request
-            )
+            channels_api.refresh_channel(channel.name, request)
+        updated = channels_api.update_space_channels(
+            "demo", channels_api.SpaceUpdateRequest(), request
+        )
+        assert updated.channels[0].accepted_index_commit == commit
     cache = ChannelCache(Path(settings.catalogue_store_dir))
     assert cache.space_commit("demo", channel.name) == commit
     assert cache.index_commit(channel.name) == commit
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": ADMITTED}}
 
 
 def test_space_update_endpoint_updates_a_named_channel(published, as_admin) -> None:
@@ -350,6 +394,9 @@ def test_space_update_endpoint_updates_a_named_channel(published, as_admin) -> N
         "_space_subscriptions",
         return_value=[SpaceChannel(name=channel.name)],
     ):
+        # The update records an already-refreshed index commit; it never
+        # refreshes the channel itself.
+        channels_api.refresh_channel(channel.name, _fake_request())
         updated = channels_api.update_space_channels(
             "demo",
             channels_api.SpaceUpdateRequest(name=channel.name),
@@ -379,3 +426,65 @@ def test_space_update_endpoint_refuses_a_channel_the_space_does_not_subscribe_to
             )
     cache = ChannelCache(Path(settings.catalogue_store_dir))
     assert cache.space_commit("demo", channel.name) == ""
+
+
+def test_space_update_endpoint_never_runs_the_gate_for_a_space_admin(
+    tmp_path: Path, as_space_admin
+) -> None:
+    """A space admin's update records the cached commit; the gate never runs.
+
+    The refresh (which admits versions deployment-wide) needs a super-admin;
+    a space admin's update only moves the space's subscriptions to index
+    commits a refresh already verified.
+    """
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    commit = _publish(channel, step, {"range": ">=1"})
+    settings = _settings(tmp_path, channel, gate={"auto_admit": ">=1"})
+    accepted = parse_accepted_channels(
+        [
+            {
+                "name": channel.name,
+                "uri": channel.uri,
+                "keys": [channel.fingerprint],
+                "gate": {"auto_admit": ">=1"},
+            }
+        ]
+    )[0]
+    cache = ChannelCache(Path(settings.catalogue_store_dir))
+    cache.refresh(accepted, [accepted])
+
+    # The step repository offers a new in-range tag and the channel
+    # republishes its index: a space admin's update must neither admit the
+    # new version nor move the space to the unverified index.
+    step.release("1.1.0")
+    second = _publish(channel, step, {"range": ">=1"})
+    with override_catalogue_settings(settings), patch.object(
+        channels_api,
+        "_space_subscriptions",
+        return_value=[SpaceChannel(name=channel.name)],
+    ):
+        updated = channels_api.update_space_channels(
+            "demo", channels_api.SpaceUpdateRequest(), _fake_request()
+        )
+    assert updated.channels[0].accepted_index_commit == commit
+    assert cache.space_commit("demo", channel.name) == commit
+    assert cache.index_commit(channel.name) == commit
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": ADMITTED}}
+
+    # A super-admin's refresh admits the new version and caches the new
+    # index; only then does a space update move the space to it.
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {
+        STEP: {"1.0.0": ADMITTED, "1.1.0": ADMITTED}
+    }
+    with override_catalogue_settings(settings), patch.object(
+        channels_api,
+        "_space_subscriptions",
+        return_value=[SpaceChannel(name=channel.name)],
+    ):
+        updated = channels_api.update_space_channels(
+            "demo", channels_api.SpaceUpdateRequest(), _fake_request()
+        )
+    assert updated.channels[0].accepted_index_commit == second
+    assert cache.space_commit("demo", channel.name) == second

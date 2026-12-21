@@ -11,6 +11,7 @@ as in ``test_channel_cache.py``; nothing here touches the network.
 
 from pathlib import Path
 from urllib.parse import urlparse
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -20,6 +21,7 @@ from gbcommon.catalogue.lockfile import LockEntry
 from gbcommon.catalogue.signing import public_key_fingerprint
 from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
+from gbserver.catalogue import channel_cache
 from gbserver.catalogue.channel_cache import ADMITTED, PENDING, ChannelCache
 from gbserver.catalogue.channel_pool import ChannelPool
 from gbserver.catalogue.channels_config import (
@@ -204,6 +206,62 @@ def test_lookup_reads_the_index_the_space_accepted(tmp_path: Path) -> None:
     # Once the space accepts the new index, the lookup moves with it.
     cache.update_space(SPACE, channel.name)
     assert pool.lookup(channel.name, STEP, 1).version == "1.1.0"
+
+
+def test_a_range_entry_is_pinned_to_the_accepted_index(tmp_path: Path) -> None:
+    """A ``range:`` entry's versions are pinned at refresh, not re-resolved.
+
+    The step repository pushing a new in-range tag changes nothing for a
+    space whose accepted index commit predates it — not even after the
+    server refreshes — and a lookup never lists the repository's live tags.
+    """
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    pool, channel, accepted, cache = _pool(
+        tmp_path, step, {"range": ">=1,<2"}, gate={"auto_admit": ">=1,<2"}
+    )
+    assert pool.lookup(channel.name, STEP, 1).version == "1.0.0"
+
+    # A new in-range tag, but no new channel index: a re-refresh of the
+    # same commit keeps the pinned version list, so the tag is not even
+    # admitted, and the lookup resolves without listing live tags.
+    step.release("1.9.0")
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": ADMITTED}}
+    with patch.object(
+        channel_cache, "list_git_tags", side_effect=AssertionError("live tags")
+    ):
+        assert pool.lookup(channel.name, STEP, 1).version == "1.0.0"
+
+    # The channel publishes a new index and the server refreshes: the new
+    # tag is admitted and offered — but only to a space that accepts the
+    # new commit.
+    _publish(channel, step, {"range": ">=1,<2"})
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name)[STEP]["1.9.0"] == ADMITTED
+    assert pool.lookup(channel.name, STEP, 1).version == "1.0.0"
+    cache.update_space(SPACE, channel.name)
+    assert pool.lookup(channel.name, STEP, 1).version == "1.9.0"
+
+
+def test_a_range_entry_without_a_pinned_list_fails_closed(tmp_path: Path) -> None:
+    """A ``range:`` entry no pinned list backs is refused, never re-resolved.
+
+    An index tree cached without ``offered.json`` (a refresh by an older
+    server) must not fall back to resolving the range against the step
+    repository's live tags at lookup time.
+    """
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    pool, channel, _accepted_channel, cache = _pool(
+        tmp_path, step, {"range": ">=1,<2"}, gate={"auto_admit": ">=1,<2"}
+    )
+    commit = cache.space_commit(SPACE, channel.name)
+    (cache.index_tree(channel.name, commit) / "offered.json").unlink()
+
+    with patch.object(
+        channel_cache, "list_git_tags", side_effect=AssertionError("live tags")
+    ):
+        with pytest.raises(CatalogueError, match="pins no offered versions"):
+            pool.lookup(channel.name, STEP, 1)
 
 
 def test_no_candidate_error_names_offered_and_admitted(tmp_path: Path) -> None:
