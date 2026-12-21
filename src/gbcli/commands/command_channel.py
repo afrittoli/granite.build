@@ -357,6 +357,46 @@ def withdraw(name, step, version, reason):
         _token(),
     )
     click.echo(f"withdrawn {name} {step} {version} ({reason})")
+    _print_builds_that_used(name, step, version)
+
+
+def _print_builds_that_used(name: str, step: str, version: str) -> None:
+    """Print the builds whose step lineage used a just-withdrawn version.
+
+    Stored lineage is never modified by a withdrawal, so the builds that ran
+    the version are found by asking the server whose step lineage records it
+    (read-only, scoped by the caller's space access — an admin sees every
+    build).  The listing is informational: the withdrawal already succeeded,
+    so a listing that fails prints a warning and never fails the command.
+    """
+    from gbcli.utils.gbserver import (
+        channel_step_lineage_builds,
+        gbserver_error_reason,
+    )
+    from gbcli.utils.gbserver_errors import GBServerHTTPError
+
+    try:
+        result = channel_step_lineage_builds(
+            _token(), channel=name, step=step, version=version
+        )
+    except GBServerHTTPError as exc:
+        click.echo(
+            "warning: cannot list the builds that used "
+            f"{name} {step} {version}: "
+            f"{gbserver_error_reason(exc.status_code, exc.detail)}",
+            err=True,
+        )
+        return
+    builds = result.get("builds") or []
+    if not builds:
+        click.echo(f"no build on this server used {name} {step} {version}")
+        return
+    click.echo(f"builds that used {name} {step} {version}:")
+    for build in builds:
+        click.echo(
+            f"  {build['build_id']} {build['name']} "
+            f"{build['space_name']} {build['status']}"
+        )
 
 
 @cli.command()

@@ -310,11 +310,67 @@ A version ends in one of four states: `admitted`, `pending`, `rejected` or
   version, recording the reason. The version must be one the channel offered,
   spelled canonically (`1.2.3`, not `01.2.3`): a withdrawal that would
   silently miss its version is refused. A withdrawn version never comes
-  back: approval of a withdrawn version is refused.
+  back: approval of a withdrawn version is refused. After withdrawing, the
+  command prints the builds on the server that used the withdrawn version
+  (see below).
 - `gb channel status NAME` (admin) prints the channel's cached index commit
   and every step version with its state.
 
 These commands call the server's admin REST API and need a super-admin token.
+
+### Withdrawal and past builds
+
+Stored lineage is never modified. A step resolved from a channel records its
+origin — channel, version, commit, content hash — in the build's step
+lineage when it runs, and a later withdrawal changes the channel's state,
+not that record: a past build keeps saying exactly what it ran, even once
+the channel refuses to hand that version out again. The question a
+withdrawal raises — which builds ran what is now withdrawn? — is answered by
+reading the stored records against the channel's current state, never by
+rewriting them.
+
+Two read-only server APIs answer it:
+
+- `GET /channels/step-lineage/builds` finds the builds whose step lineage
+  matches a `content_hash` (the hash of the step tree a build verified, with
+  or without its `sha256:` prefix), optionally narrowed by `channel`,
+  `step`, `version` and `space_name`; the three version fields may also name
+  the target outright. At least one filter is required. The results are
+  scoped by the caller's space access, like the build listing APIs: a
+  caller sees a matching build only in a space they may list builds of, and
+  a super admin sees every match. Each build appears once, with the lineage
+  record that matched it.
+- `GET /channels/{name}/withdrawn` returns the channel's currently withdrawn
+  step versions with their reasons, as any authenticated caller. The state
+  it reports is public by construction — a channel index is a signed public
+  document, and the withdrawn versions are the ones its own `withdrawn:`
+  lists or the server's cache refuse to distribute.
+
+On top of these:
+
+- `gb channel withdraw` prints, after the withdrawal, the builds that used
+  the withdrawn version (via the step-lineage API above). The listing is
+  informational: if it fails, the withdrawal has still happened and only a
+  warning is printed.
+- `gb build lineage --show-withdrawn` (off by default) decorates the channel
+  steps of a build whose version is now withdrawn — `withdrawn=True` and,
+  when recorded, the reason in the simple and full formats; `withdrawn:
+  true` (and `withdrawn_reason`) on the record in the json format. The
+  decoration reads the channel's current state; the stored record is
+  unchanged, and without the flag the output is exactly what it was.
+
+### Scan evidence on release records
+
+The gate's `checks` name required checks, but the evidence of a check is not
+part of any record yet. The plan is to attach scan evidence (a vulnerability
+or licence scan of the step tree) to the step release record as a signed
+referrer: the scan result, or a verifiable reference to it, is signed by the
+scanner and linked to the release the same way the channel index links its
+repositories, so the admission gate can one day admit a version only with
+passing evidence attached. In the MVP, scanning runs upstream of the
+release: the step author scans before cutting the release, and the gate's
+`checks` remain a stub registry recording that a check is required, not its
+outcome.
 ## Spaces
 
 A space subscribes to accepted channels with a `channels:` list in its
@@ -445,7 +501,9 @@ restart of the build serves the lock copy the server stored on the first
 run, never one read from the archive again.
 
 `gb build lineage` prints a channel step's record — its channel, version,
-commit, content hash, that it verified, and whether a lock entry pinned it:
+commit, content hash, that it verified, and whether a lock entry pinned it;
+`--show-withdrawn` decorates a record whose version the channel has since
+withdrawn (see [Withdrawal and past builds](#withdrawal-and-past-builds)):
 
 ```
 eval/score@2: resolution=channel channel=acme version=2.4.1 commit=<sha> content_hash=deadbeef verified=True locked=True

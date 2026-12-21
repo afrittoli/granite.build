@@ -172,9 +172,14 @@ def test_channel_approve_and_withdraw(published, token) -> None:
     assert f"approved acme {STEP} 1.0.0" in result.stdout
     approve.assert_called_once_with(token, "acme", STEP, "1.0.0")
 
-    with patch.object(
-        gbserver_client, "channel_withdraw", return_value={}
-    ) as withdraw:
+    with (
+        patch.object(gbserver_client, "channel_withdraw", return_value={}) as withdraw,
+        patch.object(
+            gbserver_client,
+            "channel_step_lineage_builds",
+            return_value={"builds": []},
+        ),
+    ):
         result = _invoke(
             channel_cli,
             ["withdraw", "acme", STEP, "1.0.0", "--reason", "broken upstream"],
@@ -182,6 +187,77 @@ def test_channel_approve_and_withdraw(published, token) -> None:
     assert result.exit_code == 0, result.stderr
     assert f"withdrawn acme {STEP} 1.0.0 (broken upstream)" in result.stdout
     withdraw.assert_called_once_with(token, "acme", STEP, "1.0.0", "broken upstream")
+
+
+def test_channel_withdraw_prints_the_builds_that_used_the_version(
+    published, token
+) -> None:
+    builds = {
+        "builds": [
+            {
+                "build_id": "b" * 36,
+                "name": "nightly-eval",
+                "space_name": "demo",
+                "status": "SUCCESS",
+                "created_time": "2026-01-02T00:00:00Z",
+                "channel": "acme",
+                "step": STEP,
+                "version": "1.0.0",
+                "content_hash": "sha256:" + "a" * 64,
+            }
+        ]
+    }
+    with (
+        patch.object(gbserver_client, "channel_withdraw", return_value={}),
+        patch.object(
+            gbserver_client, "channel_step_lineage_builds", return_value=builds
+        ) as lineage,
+    ):
+        result = _invoke(
+            channel_cli,
+            ["withdraw", "acme", STEP, "1.0.0", "--reason", "broken upstream"],
+        )
+    assert result.exit_code == 0, result.stderr
+    assert f"builds that used acme {STEP} 1.0.0:" in result.stdout
+    assert f"{'b' * 36} nightly-eval demo SUCCESS" in result.stdout
+    # The listing queries by the withdrawn release, read-only.
+    lineage.assert_called_once_with(token, channel="acme", step=STEP, version="1.0.0")
+
+
+def test_channel_withdraw_prints_no_builds_when_none_used_the_version(
+    published, token
+) -> None:
+    with (
+        patch.object(gbserver_client, "channel_withdraw", return_value={}),
+        patch.object(
+            gbserver_client,
+            "channel_step_lineage_builds",
+            return_value={"builds": []},
+        ),
+    ):
+        result = _invoke(
+            channel_cli,
+            ["withdraw", "acme", STEP, "1.0.0", "--reason", "broken upstream"],
+        )
+    assert result.exit_code == 0, result.stderr
+    assert f"no build on this server used acme {STEP} 1.0.0" in result.stdout
+
+
+def test_channel_withdraw_warns_when_the_build_listing_fails(published, token) -> None:
+    # The withdrawal itself succeeded, so a listing that fails is a warning,
+    # never a failed command.
+    error = GBServerHTTPError(503, "The lineage index could not be read")
+    with (
+        patch.object(gbserver_client, "channel_withdraw", return_value={}),
+        patch.object(gbserver_client, "channel_step_lineage_builds", side_effect=error),
+    ):
+        result = _invoke(
+            channel_cli,
+            ["withdraw", "acme", STEP, "1.0.0", "--reason", "broken upstream"],
+        )
+    assert result.exit_code == 0, result.stderr
+    assert f"withdrawn acme {STEP} 1.0.0 (broken upstream)" in result.stdout
+    assert "cannot list the builds that used" in result.stderr
 
 
 def test_channel_commands_refuse_a_malformed_version(published) -> None:
