@@ -1,7 +1,7 @@
 # Local catalogue demo infrastructure
 
 This directory runs local stand-ins for the external services a Granite.build
-catalogue demo talks to. It uses `podman compose` when available, otherwise
+channels demo talks to. It uses `podman compose` when available, otherwise
 `docker compose`, and publishes every port on `127.0.0.1` only.
 
 ## Hard rule: everything stays local
@@ -51,11 +51,11 @@ responses are ignored.
 
 Generated state lives in `.state/` (git-ignored):
 
-- `forgejo-admin-password` — the `demo-admin` password, shared by both hosts.
-- `public-git.token`, `internal-git.token` — API tokens for `demo-admin`.
-- `public-pypi/`, `internal-pypi/` — bind-mounted `/data` for each index,
+- `forgejo-admin-password`: the `demo-admin` password, shared by both hosts.
+- `public-git.token`, `internal-git.token`: API tokens for `demo-admin`.
+- `public-pypi/`, `internal-pypi/`: bind-mounted `/data` for each index,
   including its `.htpasswd` and `packages/` directory.
-- `keys/` — EC P-256 signing keys (`acme-ci`, `granite-ci`, `org-security`,
+- `keys/`: EC P-256 signing keys (`acme-ci`, `granite-ci`, `org-security`,
   `mallory`), each `<name>.key` (PKCS#8 PEM, mode 0600) and `<name>.pub`
   (SPKI PEM).
 
@@ -64,9 +64,9 @@ Organisations created by `demo-up`:
 - `public-git`: `acme`, `granite`, `community`
 - `internal-git`: `mirrors`, `security`, `platform`
 
-## Release and promotion
+## Step release and channels
 
-After `bash bin/demo-up`, seed the toy catalogues into the public git host:
+After `bash bin/demo-up`, seed the toy repositories into the public git host:
 
 ```shell
 bash bin/seed-repos
@@ -75,39 +75,28 @@ bash bin/seed-repos
 These scripts run `bin/gb`, which runs this checkout's `gb` CLI, and only ever
 talk to the local services listed above.
 
-- `bin/seed-repos` — create the `acme/eval-steps` and `granite/core`
-  repositories on `public-git` (an existing repository is left alone), keep a
-  working clone of each under `.state/work/<org>/<repo>`, and push `main`.
-  It is idempotent.
-- `bin/release-job <org>/<repo>` — the stand-in for a protected release
-  workflow. It refuses unless the working clone is a clean `main` that matches
-  the public origin, signs a release record with the organisation's CI key,
-  and commits the record and its signature to the catalogue's separate records
-  repository, `<org>/<repo>-releases` (created on first use), as
-  `<version>.json` and `<version>.sig` at its root. The commit message is
-  `release: <name> <version> (<short commit>)`; nothing is committed to the
-  catalogue repository. It refuses a version whose record already exists in
-  the records repository, packages the release, publishes the wheel to
-  `public-pypi` and pushes the OCI artifact to `public-oci`. It prints the
-  released commit, the records repository URL and its new commit, the wheel
-  and the OCI reference with its digest.
-- `bin/promote <org>/<repo> <version> [--no-approve]` — the security team's
-  intake. It fetches and verifies the release through `public-pypi`,
-  re-publishes the same wheel to `internal-pypi`, mirrors the OCI artifact to
-  `internal-oci`, and mirrors the git history of both the catalogue and its
-  records repository to `internal-git` (`mirrors/<org>-<repo>` and
-  `mirrors/<org>-<repo>-releases`). It then commits a signed approval under
-  `approvals/<catalogue>/<version>.json` to the `security/approvals`
-  repository; the approved commit is the `commit` named by the verified
-  release record, not a commit read from git history. `--no-approve` leaves
-  the release unapproved.
+- `bin/seed-repos`: create the `acme/eval-steps`, `granite/core` and
+  `acme/recipes` repositories on `public-git` (an existing repository is left
+  alone), keep a working clone of each under `.state/work/<org>/<repo>`, and
+  push `main`. It is idempotent.
+- `bin/step-release-job <org>/<repo>`: the stand-in for a protected per-step
+  release workflow. It refuses unless the working clone is a clean `main` that
+  matches the public origin. Every step in the repository is released on its
+  own version (`gb step release`): the signed step release record is committed
+  to the catalogue's records repository, `<org>/<repo>-releases`, as
+  `<step>/<version>.json` and `.sig`, and the annotated tag
+  `<step>/v<version>` is pushed to the catalogue repository itself. Afterwards
+  the channel index of the channel the repository belongs to
+  (`channels/<channel>/channel.yaml` in this checkout) is checked and signed
+  (`gb channel sign`) with the organisation's CI key; the signed copy and its
+  signature live in `.state/channels/<channel>/`, so nothing in this checkout
+  is written to.
 
 A typical run:
 
 ```shell
 bash bin/seed-repos
-bash bin/release-job acme/eval-steps
-bash bin/promote acme/eval-steps 1.0.0
+bash bin/step-release-job acme/eval-steps
 ```
 
 ## Scenarios

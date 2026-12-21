@@ -1,16 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# Seed the toy catalogues into the public git host, and mirror the catalogue
-# repos on the internal git host.
+# Seed the toy catalogues and the recipe repo into the public git host.
 #
-# For each toy catalogue this creates the organisation repository on
+# For each toy repository this creates the organisation repository on
 # public-git (ignoring an existing one), keeps a working clone under
-# .state/work/<org>/<repo>, and pushes its main branch.  The catalogue repos
-# are also pushed to internal-git as mirrors/<org>-<repo>, the layout
-# bin/promote mirrors released history into: the production demo server
-# fetches catalogues only from those internal mirrors (over git+http, which
-# the server accepts on the loopback host 127.0.0.1).  It is idempotent:
+# .state/work/<org>/<repo>, and pushes its main branch.  It is idempotent:
 # re-running it reuses the working clone and a push with nothing new is a
 # no-op.
 set -euo pipefail
@@ -24,18 +19,13 @@ DEMO_MAINTAINER_EMAIL='maintainer@demo.localhost'
 
 main() {
   require_file "$STATE_DIR/public-git.token"
-  require_file "$STATE_DIR/internal-git.token"
   mkdir -p "$STATE_DIR/work"
 
   seed_one acme eval-steps "$DEMO_DIR/repos/acme-eval-steps"
   seed_one granite core "$DEMO_DIR/repos/granite-core"
   seed_one acme recipes "$DEMO_DIR/repos/acme-recipes"
 
-  mirror_one acme eval-steps
-  mirror_one granite core
-
   log "toy catalogues and the recipe repo are seeded on the public git host"
-  log "the catalogue repos are mirrored on the internal git host"
 }
 
 # seed_one ORG REPO TOY_DIR -- create, keep a clone of and push one catalogue.
@@ -69,30 +59,6 @@ seed_one() {
     die "failed to push $org/$repo main to the public git host"
   fi
   log "pushed $org/$repo main to the public git host"
-}
-
-# mirror_one ORG REPO -- push the working clone's main branch to the internal
-# git host as mirrors/<org>-<repo>, the same layout bin/promote mirrors
-# released history into, so the production demo server's catalogue_mirrors
-# locations exist from the start.
-mirror_one() {
-  local org=${1:?organisation required}
-  local repo=${2:?repository required}
-  local work="$STATE_DIR/work/$org/$repo"
-  local token url
-
-  [[ -d "$work/.git" ]] || die "missing working clone for $org/$repo (seed it first)"
-  token=$(<"$STATE_DIR/internal-git.token")
-
-  ensure_forgejo_repo internal-git mirrors "$org-$repo"
-
-  url=$(git_auth_url "$INTERNAL_GIT_URL" "$token" "mirrors/$org-$repo.git")
-  set_git_remote "$work" internal "$url"
-
-  if ! git_with_token "$work" "$token" push -q internal main; then
-    die "failed to push $org/$repo main to the internal git host"
-  fi
-  log "pushed $org/$repo main to the internal git host as mirrors/$org-$repo"
 }
 
 main "$@"

@@ -12,7 +12,7 @@
 #
 # Each run releases a new major: the previous release's major plus one, with
 # the limit minimum raised onto it (always a breaking change). Needs the demo
-# services and bin/seed-repos; scenario 3 may run before or after.
+# services and bin/seed-repos.
 set -euo pipefail
 # shellcheck source=lib.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
