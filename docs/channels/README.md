@@ -502,9 +502,12 @@ A version ends in one of five states: `admitted`, `pending`, `rejected`,
 - `gb channel withdraw NAME STEP VERSION --reason REASON` (admin) withdraws a
   version, recording the reason. The version must be one the channel offered,
   spelled canonically (`1.2.3`, not `01.2.3`): a withdrawal that would
-  silently miss its version is refused. A withdrawn version never comes
-  back: approval of a withdrawn version is refused. After withdrawing, the
-  command prints the builds on the server that used the withdrawn version
+  silently miss its version is refused. A version the index offers but that
+  was never processed (its release could not be fetched or verified, so it
+  never resolved) can be withdrawn all the same, so an operator can tombstone
+  a known-bad version they can see in the index. A withdrawn version never
+  comes back: approval of a withdrawn version is refused. After withdrawing,
+  the command prints the builds on the server that used the withdrawn version
   (see below).
 - `gb channel status NAME` (admin) prints the channel's cached index commit
   and every step version with its state, the reason a version is held for,

@@ -1078,7 +1078,11 @@ class ChannelCache:
         A version the channel never offered is refused: withdrawal is the
         security action of this API, so a typo'd or non-canonical spelling
         (``01.2.3``, say) must fail loudly rather than tombstone a version
-        that keeps resolving.
+        that keeps resolving.  A version the channel *does* offer may be
+        withdrawn even when no admission entry exists for it — its release
+        could not be fetched or verified, so it was never processed — so
+        an operator can tombstone a known-bad version they can see in the
+        index; the withdrawal is recorded exactly as for a processed one.
 
         Args:
             channel: The channel's name.
@@ -1096,8 +1100,22 @@ class ChannelCache:
         """
         _check_version(version)
         with self._channel_lock(channel):
-            admission, states = self._step_states(channel, step)
-            if version not in states:
+            if not self.index_commit(channel):
+                raise ChannelCacheError(f"channel {channel!r} was never refreshed")
+            admission = self.admission(channel)
+            states = admission.get(step)
+            if states is None:
+                # A step whose every offered version was unverifiable so
+                # far leaves no admission entry at all; it may still be
+                # one the channel offers, so check before refusing.
+                if not self._is_offered(channel, step, version):
+                    raise ChannelCacheError(
+                        f"channel {channel!r} offers no step {step!r}"
+                    )
+                states = admission[step] = {}
+            if version not in states and not self._is_offered(
+                channel, step, version
+            ):
                 raise ChannelCacheError(
                     f"channel {channel!r} offers no {step} {version}: a "
                     "withdrawal refuses a version the channel never offered"
@@ -1134,6 +1152,28 @@ class ChannelCache:
                 f"channel {channel!r} offers no step {step!r}"
             )
         return admission, admission[step]
+
+    def _is_offered(self, channel: str, step: str, version: str) -> bool:
+        """Whether the channel's cached index offers ``step`` at ``version``.
+
+        The offered versions are the withdrawal's source of truth (the
+        admission state only records versions that were processed): the
+        pinned offered list of the cached index identity first, then the
+        cached index entry's exact ``versions`` list — a cache written by
+        an older server may pin nothing.  A ``range:`` entry with no
+        pinned list offers nothing this check can confirm.
+        """
+        commit = self.index_commit(channel)
+        if commit and version in self.pinned_offered(channel, commit).get(step, ()):
+            return True
+        index = self.cached_index(channel)
+        if index is None:
+            return False
+        try:
+            _repository, entry = index.step(step)
+        except KeyError:
+            return False
+        return version in entry.versions
 
     def _write_admission(
         self, channel: str, admission: Mapping[str, Mapping[str, str]]

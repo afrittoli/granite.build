@@ -655,6 +655,69 @@ def test_withdraw_refuses_a_version_the_channel_never_offered(
     assert cache.reasons(channel.name) == {}
 
 
+def test_withdraw_accepts_a_version_the_channel_offers_but_never_processed(
+    tmp_path: Path,
+) -> None:
+    """An offered version with no admission entry can be withdrawn.
+
+    A version whose release copy could not be fetched or verified is left
+    out of the admission state entirely, and a step whose only offered
+    version is such leaves no entry at all — but the channel *does* offer
+    them, and an operator must be able to tombstone a known-bad version
+    they can see in the index. The withdrawal records the state and the
+    reason exactly as for a processed version.
+    """
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    other = release_step(
+        tmp_path, step="eval/other", versions=("2.0.0",), key_stem="other"
+    )
+    channel = release_channel(tmp_path)
+    # 1.1.0's record is broken, so it is never admitted; eval/other's only
+    # version is broken too, so the step leaves no admission entry at all.
+    (step.work / STEP / "1.1.0.sig").write_text("not a signature", encoding="utf-8")
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "break the 1.1.0 record")
+    (other.work / "eval" / "other" / "2.0.0.sig").write_text(
+        "not a signature", encoding="utf-8"
+    )
+    git(other.work, "add", "-A")
+    git(other.work, "commit", "-q", "-m", "break the 2.0.0 record")
+    commit = channel.publish(
+        channel.index(
+            [
+                step.repository_entry(steps={STEP: {"versions": ["1.0.0", "1.1.0"]}}),
+                other.repository_entry(steps={"eval/other": {"versions": ["2.0.0"]}}),
+            ]
+        ),
+        keys={
+            public_key_fingerprint(step.public_key.read_bytes()): step.public_key,
+            public_key_fingerprint(other.public_key.read_bytes()): other.public_key,
+        },
+    )
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": ADMITTED}}
+
+    # A version with no admission entry: withdrawn through the pinned
+    # offered list, and the reason recorded.
+    cache.withdraw(channel.name, STEP, "1.1.0", "known bad")
+    assert cache.admission(channel.name)[STEP]["1.1.0"] == WITHDRAWN
+    assert cache.reasons(channel.name) == {f"{STEP}/1.1.0": "known bad"}
+
+    # A step with no admission entry at all, and no pinned list either
+    # (a cache written by an older server): withdrawn through the cached
+    # index entry's own versions list.
+    cache._offered_path(channel.name, commit).unlink()
+    cache.withdraw(channel.name, "eval/other", "2.0.0", "known bad too")
+    assert cache.admission(channel.name)["eval/other"] == {"2.0.0": WITHDRAWN}
+    assert cache.reasons(channel.name)[f"eval/other/2.0.0"] == "known bad too"
+
+    # A version the channel does not offer is still refused.
+    with pytest.raises(ChannelCacheError, match="never offered"):
+        cache.withdraw(channel.name, STEP, "9.9.9", "never distributed")
+
+
 def test_a_records_uri_is_fetched_through_its_git_transport(
     tmp_path: Path,
 ) -> None:
