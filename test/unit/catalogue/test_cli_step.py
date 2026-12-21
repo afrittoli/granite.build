@@ -423,3 +423,229 @@ class TestStepRelease:
         )
         assert result.exit_code == 1
         assert "no --source" in result.stderr
+
+
+class TestStepPackage:
+    """``gb step package``: wheel and OCI layout of a released step."""
+
+    def _release(self, tmp_path: Path, repo: Path) -> Path:
+        """Release the step at 1.0.0; return the records directory."""
+        private, _public = new_keypair(tmp_path, "sign")
+        out = tmp_path / "records"
+        result = _invoke(
+            [
+                "release",
+                str(repo),
+                "eval/unitxt",
+                "--key",
+                str(private),
+                "--out",
+                str(out),
+                "--source",
+                _SOURCE,
+            ]
+        )
+        assert result.exit_code == 0, result.output
+        return out
+
+    def _package(self, tmp_path: Path, repo: Path, *extra: str):
+        out = self._release(tmp_path, repo)
+        return _invoke(
+            [
+                "package",
+                str(repo),
+                "eval/unitxt",
+                "--record",
+                str(out / "eval/unitxt/1.0.0.json"),
+                "--signature",
+                str(out / "eval/unitxt/1.0.0.sig"),
+                "--channel",
+                "acme",
+                "--out",
+                str(tmp_path / "dist"),
+                *extra,
+            ]
+        )
+
+    def test_package_builds_wheel_and_layout(self, tmp_path: Path) -> None:
+        repo = _repo(tmp_path)
+        result = self._package(tmp_path, repo)
+        assert result.exit_code == 0, result.output
+        wheel = tmp_path / "dist/acme_eval_unitxt-1.0.0-py3-none-any.whl"
+        layout = tmp_path / "dist"
+        assert wheel.is_file()
+        assert (layout / "index.json").is_file()
+        assert (layout / "oci-layout").is_file()
+        assert str(wheel) in result.output
+
+        # The artifacts carry a tree the signed record verifies against.
+        from gbcommon.catalogue.distribution import (
+            build_step_oci_layout,
+            unpack_step_wheel,
+        )
+        from gbcommon.catalogue.steprelease import StepReleaseRecord
+
+        record_json = (
+            tmp_path / "records/eval/unitxt/1.0.0.json"
+        ).read_bytes()
+        record = StepReleaseRecord.from_json(record_json)
+        bundle = unpack_step_wheel(wheel, tmp_path / "unpacked")
+        assert bundle.record_json == record_json
+        assert (bundle.tree / "eval/unitxt/main.py").read_text() == "print('hello')\n"
+        # The layout matches a direct library build of the same release.
+        built = build_step_oci_layout(
+            repo,
+            record_json,
+            (tmp_path / "records/eval/unitxt/1.0.0.sig").read_text().strip(),
+            "acme",
+            tmp_path / "direct",
+        )
+        assert (built / "index.json").read_bytes() == (
+            layout / "index.json"
+        ).read_bytes()
+
+    def test_package_refuses_a_tree_the_record_does_not_match(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _repo(tmp_path)
+        out = self._release(tmp_path, repo)
+        # Dirty the step tree after the release: the content hash no longer
+        # verifies, so nothing is packaged.
+        (repo / "eval/unitxt/main.py").write_text("print('tampered')\n")
+        result = _invoke(
+            [
+                "package",
+                str(repo),
+                "eval/unitxt",
+                "--record",
+                str(out / "eval/unitxt/1.0.0.json"),
+                "--signature",
+                str(out / "eval/unitxt/1.0.0.sig"),
+                "--channel",
+                "acme",
+                "--out",
+                str(tmp_path / "dist"),
+            ]
+        )
+        assert result.exit_code == 1
+        assert "content hash mismatch" in result.stderr
+        assert not (tmp_path / "dist").exists()
+
+    def test_package_refuses_nothing_to_build(self, tmp_path: Path) -> None:
+        repo = _repo(tmp_path)
+        result = self._package(tmp_path, repo, "--no-wheel", "--no-oci")
+        assert result.exit_code == 1
+        assert "nothing to build" in result.stderr
+
+    def test_push_oci_round_trip(self, tmp_path: Path, monkeypatch) -> None:
+        from libgbtest.oci import FakeRegistry, serve
+
+        repo = _repo(tmp_path)
+        result = self._package(tmp_path, repo, "--no-wheel")
+        assert result.exit_code == 0, result.output
+        registry = FakeRegistry()
+        serve(monkeypatch, registry)
+
+        pushed = _invoke(
+            [
+                "push-oci",
+                str(tmp_path / "dist"),
+                "--registry",
+                "https://registry.example",
+                "--repository",
+                "acme/eval-unitxt",
+                "--tag",
+                "1.0.0",
+            ]
+        )
+        assert pushed.exit_code == 0, pushed.output
+        assert "pushed https://registry.example/acme/eval-unitxt:1.0.0" in pushed.output
+
+        from gbcommon.catalogue.distribution import pull_step_oci
+
+        bundle = pull_step_oci(
+            "https://registry.example",
+            "acme/eval-unitxt",
+            "1.0.0",
+            tmp_path / "pull",
+        )
+        assert bundle.record_json == (
+            tmp_path / "records/eval/unitxt/1.0.0.json"
+        ).read_bytes()
+
+    def test_push_oci_refuses_a_public_registry(self, tmp_path: Path) -> None:
+        repo = _repo(tmp_path)
+        result = self._package(tmp_path, repo, "--no-wheel")
+        assert result.exit_code == 0, result.output
+        pushed = _invoke(
+            [
+                "push-oci",
+                str(tmp_path / "dist"),
+                "--registry",
+                "https://ghcr.io",
+                "--repository",
+                "acme/eval-unitxt",
+                "--tag",
+                "1.0.0",
+            ]
+        )
+        assert pushed.exit_code == 1
+        assert "public service" in pushed.stderr
+
+    def test_publish_pypi_uploads_the_wheel(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        import gbcommon.catalogue.distribution as distribution
+        from libgbtest.oci import FakeResponse
+
+        repo = _repo(tmp_path)
+        result = self._package(tmp_path, repo, "--no-oci")
+        assert result.exit_code == 0, result.output
+        captured: dict[str, object] = {}
+
+        def fake_request(method: str, url: str, **kwargs: object) -> FakeResponse:
+            captured["method"] = method
+            captured["url"] = url
+            captured.update(kwargs)
+            return FakeResponse(200)
+
+        monkeypatch.setattr(distribution, "_request", fake_request)
+        monkeypatch.setenv("GB_TEST_PASSWORD", "secret")
+        published = _invoke(
+            [
+                "publish-pypi",
+                str(tmp_path / "dist/acme_eval_unitxt-1.0.0-py3-none-any.whl"),
+                "--upload-url",
+                "http://127.0.0.1:8081/",
+                "--username",
+                "demo",
+                "--password-env",
+                "GB_TEST_PASSWORD",
+            ]
+        )
+        assert published.exit_code == 0, published.output
+        assert "published" in published.output
+        assert captured["method"] == "POST"
+        fields = captured["data"]
+        assert isinstance(fields, dict)
+        assert fields["name"] == "acme-eval-unitxt"
+        assert fields["version"] == "1.0.0"
+
+    def test_publish_pypi_refuses_an_unset_password(self, tmp_path: Path) -> None:
+        repo = _repo(tmp_path)
+        result = self._package(tmp_path, repo, "--no-oci")
+        assert result.exit_code == 0, result.output
+        published = _invoke(
+            [
+                "publish-pypi",
+                str(tmp_path / "dist/acme_eval_unitxt-1.0.0-py3-none-any.whl"),
+                "--upload-url",
+                "http://127.0.0.1:8081/",
+                "--username",
+                "demo",
+                "--password-env",
+                "GB_TEST_UNSET",
+            ]
+        )
+        assert published.exit_code == 1
+        assert "GB_TEST_UNSET" in published.stderr

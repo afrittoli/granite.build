@@ -25,13 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from gbcommon.catalogue.channel import ChannelError, load_channel_index
 from gbcommon.catalogue.lockfile import LockEntry
-from gbcommon.catalogue.signing import SignatureError
-from gbcommon.catalogue.source import same_source
-from gbcommon.catalogue.steprelease import (
-    ReleaseError,
-    StepReleaseRecord,
-    verify_step_release,
-)
+from gbcommon.catalogue.steprelease import StepReleaseRecord
 from gbserver.catalogue.channel_cache import (
     ADMITTED,
     WITHDRAWN,
@@ -39,16 +33,15 @@ from gbserver.catalogue.channel_cache import (
     _carried_keys,
     pinned_offered_versions,
 )
+from gbserver.catalogue.channel_fetch import (
+    StepReleaseFetchError,
+    fetch_step_release,
+)
 from gbserver.catalogue.channels_config import SpaceChannel
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.semver_range import Range, parse_version
 from gbserver.catalogue.semver_range import parse as parse_range
-from gbserver.catalogue.store import (
-    CatalogueStore,
-    FetchError,
-    fetch_git_record,
-    fetch_uri,
-)
+from gbserver.catalogue.store import CatalogueStore, fetch_uri
 
 
 def _requirement_range(channel: str, requirement: str) -> Range:
@@ -85,6 +78,10 @@ class ChannelHit:
         locked: Whether a lock entry pinned the release (lineage records
             it, so ``gb build lineage`` can tell a locked resolution from a
             fresh one).
+        location: The location that served the verified copy — the git
+            records location, or the OCI or PyPI distribution the channel
+            index lists (``git <uri>``, ``oci <base>``, ``pypi <base>``);
+            lineage records it.
     """
 
     channel: str
@@ -98,6 +95,7 @@ class ChannelHit:
     tree: Path
     images: Tuple[str, ...] = ()
     locked: bool = False
+    location: str = ""
 
     @property
     def major(self) -> int:
@@ -109,10 +107,10 @@ class ChannelHit:
 
         Returns:
             The channel, step name, major, version, commit, content hash,
-            repository and step directory of the release, with
-            ``resolution``: ``"channel"``, ``verified``: ``True`` (the hit
-            is only returned once the release record verified against the
-            step tree) and ``locked``: whether a lock entry pinned the
+            repository, step directory and serving location of the release,
+            with ``resolution``: ``"channel"``, ``verified``: ``True`` (the
+            hit is only returned once the release record verified against
+            the step tree) and ``locked``: whether a lock entry pinned the
             release.
         """
         return {
@@ -127,6 +125,7 @@ class ChannelHit:
             "dir": self.dir,
             "verified": True,
             "locked": self.locked,
+            "location": self.location,
         }
 
 
@@ -246,8 +245,10 @@ class ChannelPool:
                 channel, step, major, requirement, offered, admitted
             )
         version = max(matched, key=parse_version)
-        record = self._release(channel, index, index_tree, step, version)
-        return self._hit(channel, index, record)
+        record, _tree, location = self._release(
+            channel, index, index_tree, step, version
+        )
+        return self._hit(channel, index, record, location=location)
 
     # ── lookup pieces ────────────────────────────────────────────────────
 
@@ -399,7 +400,9 @@ class ChannelPool:
                 f"the lock pins {step} {version}, outside the recipe's "
                 f"requirement {requirement}; update the lock",
             )
-        record = self._release(channel, index, index_tree, step, version)
+        record, _tree, location = self._release(
+            channel, index, index_tree, step, version
+        )
         if record.content_hash != locked.content_hash:
             raise CatalogueError(
                 channel,
@@ -407,7 +410,7 @@ class ChannelPool:
                 f"{locked.content_hash}, but its release record has "
                 f"{record.content_hash}; update the lock",
             )
-        return self._hit(channel, index, record, locked=True)
+        return self._hit(channel, index, record, location=location, locked=True)
 
     @staticmethod
     def _index_withdrawn(index: Any, step: str, version: str) -> bool:
@@ -425,18 +428,23 @@ class ChannelPool:
         index_tree: Path,
         step: str,
         version: str,
-    ) -> StepReleaseRecord:
-        """Fetch and verify the step release record of one version.
+    ) -> "Tuple[StepReleaseRecord, Path, str]":
+        """Fetch and verify the step release of one version.
 
-        The record is read from the repository the channel's index
-        distributes the step from (or its ``records`` location), verified
+        The release is read from the repository the channel's index
+        distributes the step from (or its ``records`` location), or — when
+        git cannot be reached — from the distributions the index lists for
+        the repository, in order.  Every copy is verified the same way,
         with the repository's signer key — carried by the channel repo
-        whose index the space accepted — and checked against the step
-        repo's tree at the commit the record names, which lands in the
-        shared catalogue store.
+        whose index the space accepted — and against the step tree at the
+        commit the record names, which lands in the shared catalogue store.
+
+        Returns:
+            ``(record, tree, location)``: the verified record, its tree in
+            the store, and the location that served the copy.
 
         Raises:
-            CatalogueError: If the record cannot be fetched or verified.
+            CatalogueError: If no location serves a copy that verifies.
         """
         try:
             repository, _entry = index.step(step)
@@ -452,45 +460,23 @@ class ChannelPool:
                 f"the channel repo carries no key for the signer of "
                 f"{repository.uri!r} ({repository.signer!r})",
             )
-        records_uri = fetch_uri(repository.records or repository.uri)
         try:
-            record_json, signature = fetch_git_record(records_uri, step, version)
-        except FetchError as exc:
-            raise CatalogueError(
-                channel,
-                f"cannot fetch the release record of {step} {version}: {exc}",
-            ) from exc
-        try:
-            record = StepReleaseRecord.from_json(record_json)
-            if record.step != step or record.version != version:
-                raise ReleaseError(
-                    f"the record names {record.step} {record.version}, not "
-                    f"{step} {version}"
-                )
-            if not same_source(record.source, repository.uri):
-                raise ReleaseError(
-                    f"the record names source {record.source!r}, not the "
-                    f"repository {repository.uri!r}"
-                )
-            self._store.fetch(fetch_uri(repository.uri), record.commit)
-            record = verify_step_release(
-                record_json,
-                signature,
-                pem,
-                self._store.tree_dir(fetch_uri(repository.uri), record.commit),
+            fetched = fetch_step_release(
+                repository, channel, step, version, pem, self._store
             )
-        except (SignatureError, ReleaseError, FetchError) as exc:
+        except StepReleaseFetchError as exc:
             raise CatalogueError(
                 channel,
-                f"the release record of {step} {version} does not verify: {exc}",
+                f"cannot fetch a verifiable release of {step} {version}: {exc}",
             ) from exc
-        return record
+        return fetched.record, fetched.tree, fetched.location
 
     def _hit(
         self,
         channel: str,
         index: Any,
         record: StepReleaseRecord,
+        location: str = "",
         locked: bool = False,
     ) -> ChannelHit:
         """The hit of a verified release record."""
@@ -508,6 +494,7 @@ class ChannelPool:
             tree=tree,
             images=tuple(record.images),
             locked=locked,
+            location=location,
         )
 
     def _no_candidate(

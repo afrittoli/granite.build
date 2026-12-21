@@ -15,14 +15,19 @@ from libgbtest.catalogue import new_keypair
 from gbcli.commands.command_channel import cli
 from gbcommon.catalogue.channel import (
     CHANNEL_INDEX_SCHEMA,
+    ChannelDistribution,
     ChannelError,
     ChannelIndex,
     ChannelRepository,
     ChannelStep,
     VersionRange,
+    channel_index_package,
     load_channel_index,
+    oci_distribution_target,
     parse_channel_index,
+    pypi_distribution_package,
     sign_channel_index,
+    step_distribution_path,
     verify_channel_index,
 )
 from gbcommon.catalogue.signing import SignatureError, generate_keypair
@@ -261,6 +266,135 @@ def test_parse_refuses_bad_records_uri(records: str) -> None:
     )
     with pytest.raises(ChannelError, match="records:"):
         parse_channel_index(data)
+
+
+# ---------------------------------------------------------------------------
+# distributions
+# ---------------------------------------------------------------------------
+
+_OCI_BASE = "https://registry.acme.io/acme"
+_PYPI_BASE = "https://index.acme.io/simple"
+
+
+def _repository(**overrides: object) -> dict:
+    """A valid repositories entry, with optional overrides."""
+    data: dict = {"uri": _URI, "signer": _SIGNER, "steps": {}}
+    data.update(overrides)
+    return data
+
+
+def test_parse_distributions() -> None:
+    index = parse_channel_index(
+        _index(
+            repositories=[
+                _repository(
+                    distributions=[
+                        {"type": "oci", "base": _OCI_BASE},
+                        {"type": "pypi", "base": _PYPI_BASE},
+                    ]
+                )
+            ]
+        )
+    )
+    assert index.repositories[0].distributions == (
+        ChannelDistribution(type="oci", base=_OCI_BASE),
+        ChannelDistribution(type="pypi", base=_PYPI_BASE),
+    )
+
+
+def test_parse_distributions_default_to_empty() -> None:
+    index = parse_channel_index(_index(repositories=[_repository()]))
+    assert index.repositories[0].distributions == ()
+    # An explicit null is the same as absence.
+    index = parse_channel_index(
+        _index(repositories=[_repository(distributions=None)])
+    )
+    assert index.repositories[0].distributions == ()
+
+
+def test_distributions_are_signed_with_the_index() -> None:
+    # The canonical JSON carries the distributions, so a signature covers
+    # them: an index whose distributions were changed no longer verifies.
+    data = _index(
+        repositories=[_repository(distributions=[{"type": "oci", "base": _OCI_BASE}])]
+    )
+    index = parse_channel_index(data)
+    assert b'"distributions":[{"base":' in index.to_canonical_json()
+    assert ChannelIndex.from_json(index.to_canonical_json()) == index
+
+
+@pytest.mark.parametrize(
+    "distributions,match",
+    [
+        ("nope", "must be a list"),
+        ([{"type": "oci"}], "must hold exactly a type and a base"),
+        ([{"type": "oci", "base": _OCI_BASE, "extra": 1}], "extra: unknown key"),
+        ([{"base": _OCI_BASE}], "must hold exactly a type and a base"),
+        ([{"type": "http", "base": _OCI_BASE}], "type: must be one of oci, pypi"),
+        ([{"type": "oci", "base": ""}], "base: must be a non-empty string"),
+        ([{"type": "oci", "base": 7}], "base: must be a non-empty string"),
+        ([{"type": "oci", "base": "ftp://registry.acme.io"}], "unsupported scheme"),
+        ([{"type": "oci", "base": "registry.acme.io/acme"}], "unsupported scheme"),
+        ([{"type": "oci", "base": "https://reg.acme.io/ac me"}], "whitespace"),
+        ([{"type": "oci", "base": "https://reg.acme.io/ac\\me"}], "backslash"),
+        ([{"type": "oci", "base": "https://reg.acme.io/ac\x01me"}], "whitespace"),
+        ([{"type": "oci", "base": "https://user:pw@reg.acme.io/acme"}], "user information"),
+        ([{"type": "oci", "base": "https://reg.acme.io/acme?x=1"}], "query or fragment"),
+        ([{"type": "oci", "base": "https://reg.acme.io/acme#frag"}], "query or fragment"),
+        ([{"type": "oci", "base": "https://reg.acme.io"}], None),  # no path is fine
+        (
+            [
+                {"type": "oci", "base": _OCI_BASE},
+                {"type": "oci", "base": _OCI_BASE},
+            ],
+            "already listed",
+        ),
+    ],
+)
+def test_parse_distribution_errors(distributions: object, match: "str | None") -> None:
+    data = _index(repositories=[_repository(distributions=distributions)])
+    if match is None:
+        assert parse_channel_index(data).repositories[0].distributions
+        return
+    with pytest.raises(ChannelError, match=match):
+        parse_channel_index(data)
+
+
+def test_step_distribution_path() -> None:
+    assert step_distribution_path("eval/score") == "eval-score"
+    assert step_distribution_path("train") == "train"
+    with pytest.raises(ChannelError, match="step name"):
+        step_distribution_path("Eval/score")
+
+
+def test_oci_distribution_target() -> None:
+    target = oci_distribution_target(
+        ChannelDistribution(type="oci", base=_OCI_BASE), "eval/score", "2.3.0"
+    )
+    assert target == ("https://registry.acme.io", "acme/eval-score", "2.3.0")
+    # A base without a path serves the step at the path's root.
+    target = oci_distribution_target(
+        ChannelDistribution(type="oci", base="https://registry.acme.io"),
+        "eval/score",
+        "2.3.0",
+    )
+    assert target == ("https://registry.acme.io", "eval-score", "2.3.0")
+    with pytest.raises(ChannelError, match="version must be"):
+        oci_distribution_target(
+            ChannelDistribution(type="oci", base=_OCI_BASE), "eval/score", "2.3"
+        )
+
+
+def test_pypi_distribution_package() -> None:
+    assert pypi_distribution_package("acme", "eval/score") == "acme-eval-score"
+    with pytest.raises(ChannelError, match="channel name"):
+        pypi_distribution_package("Acme", "eval/score")
+
+
+def test_channel_index_package() -> None:
+    assert channel_index_package("acme") == "gb-channel-acme"
+    with pytest.raises(ChannelError, match="channel name"):
+        channel_index_package("nope_x")
 
 
 def test_parse_refuses_duplicate_repository_uri(tmp_path: Path) -> None:
@@ -563,3 +697,141 @@ def test_cli_verify_refuses_missing_signature(tmp_path: Path) -> None:
     _private, public = new_keypair(tmp_path, "channel")
     result = _invoke(["verify", str(root), "--trust", str(public)])
     assert result.exit_code == 1
+
+
+# ---------------------------------------------------------------------------
+# CLI: distribution of the signed index
+# ---------------------------------------------------------------------------
+
+
+def _signed_channel(tmp_path: Path) -> "tuple[Path, Path, Path]":
+    """A channel directory with a signed index; return (dir, key, public)."""
+    root = _channel_dir(tmp_path, _index())
+    private, public = new_keypair(tmp_path, "channel")
+    assert _invoke(["sign", str(root), "--key", str(private)]).exit_code == 0
+    return root, private, public
+
+
+def test_cli_package_builds_wheel_and_layout(tmp_path: Path) -> None:
+    root, _private, _public = _signed_channel(tmp_path)
+    result = _invoke(
+        ["package", str(root), "--version", "1.0.0", "--out", str(tmp_path / "dist")]
+    )
+    assert result.exit_code == 0, result.output
+    wheel = tmp_path / "dist/gb_channel_acme-1.0.0-py3-none-any.whl"
+    assert wheel.is_file()
+    assert (tmp_path / "dist/index.json").is_file()
+    assert str(wheel) in result.output
+
+
+def test_cli_package_requires_a_signature(tmp_path: Path) -> None:
+    root = _channel_dir(tmp_path, _index())
+    result = _invoke(
+        ["package", str(root), "--version", "1.0.0", "--out", str(tmp_path / "dist")]
+    )
+    assert result.exit_code == 1
+    assert "gb channel sign" in result.stderr
+
+
+def test_cli_package_refuses_a_bad_version(tmp_path: Path) -> None:
+    root, _private, _public = _signed_channel(tmp_path)
+    result = _invoke(
+        ["package", str(root), "--version", "latest", "--out", str(tmp_path / "dist")]
+    )
+    assert result.exit_code == 1
+    assert "MAJOR.MINOR.PATCH" in result.stderr
+
+
+def test_cli_push_oci_round_trip(tmp_path: Path, monkeypatch) -> None:
+    from libgbtest.oci import FakeRegistry, serve
+
+    from gbcommon.catalogue.distribution import (
+        CHANNEL_INDEX_TAG,
+        pull_channel_oci,
+    )
+
+    root, _private, _public = _signed_channel(tmp_path)
+    assert (
+        _invoke(
+            [
+                "package",
+                str(root),
+                "--version",
+                "1.0.0",
+                "--out",
+                str(tmp_path / "dist"),
+                "--no-wheel",
+            ]
+        ).exit_code
+        == 0
+    )
+    registry = FakeRegistry()
+    serve(monkeypatch, registry)
+    result = _invoke(
+        [
+            "push-oci",
+            str(tmp_path / "dist"),
+            "--registry",
+            "https://registry.example",
+            "--repository",
+            "acme/channel",
+        ]
+    )
+    assert result.exit_code == 0, result.output
+    # The tag defaults to the convention a server reads.
+    assert "pushed https://registry.example/acme/channel:index" in result.output
+
+    tree, digest = pull_channel_oci(
+        "https://registry.example", "acme/channel", CHANNEL_INDEX_TAG, tmp_path / "p"
+    )
+    assert digest.startswith("sha256:")
+    assert load_channel_index(tree).channel == "acme"
+
+
+def test_cli_publish_pypi_uploads_the_wheel(tmp_path: Path, monkeypatch) -> None:
+    import gbcommon.catalogue.distribution as distribution
+    from libgbtest.oci import FakeResponse
+
+    root, _private, _public = _signed_channel(tmp_path)
+    assert (
+        _invoke(
+            [
+                "package",
+                str(root),
+                "--version",
+                "1.0.0",
+                "--out",
+                str(tmp_path / "dist"),
+                "--no-oci",
+            ]
+        ).exit_code
+        == 0
+    )
+    captured: dict[str, object] = {}
+
+    def fake_request(method: str, url: str, **kwargs: object) -> FakeResponse:
+        captured["method"] = method
+        captured["url"] = url
+        captured.update(kwargs)
+        return FakeResponse(200)
+
+    monkeypatch.setattr(distribution, "_request", fake_request)
+    monkeypatch.setenv("GB_TEST_PASSWORD", "secret")
+    result = _invoke(
+        [
+            "publish-pypi",
+            str(tmp_path / "dist/gb_channel_acme-1.0.0-py3-none-any.whl"),
+            "--upload-url",
+            "http://127.0.0.1:8081/",
+            "--username",
+            "demo",
+            "--password-env",
+            "GB_TEST_PASSWORD",
+        ]
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["method"] == "POST"
+    fields = captured["data"]
+    assert isinstance(fields, dict)
+    assert fields["name"] == "gb-channel-acme"
+    assert fields["version"] == "1.0.0"

@@ -673,3 +673,169 @@ def release(repo_root, step_dir, key, out, source):
     click.echo(f"tagged {tag} at {commit}")
     click.echo(f"source {record.source}")
     click.echo(f"content hash {record.content_hash}")
+
+
+# ---------------------------------------------------------------------------
+# Offline step distribution commands (no gbserver needed)
+# ---------------------------------------------------------------------------
+
+
+def _read_record_and_signature(record: str, signature: str) -> "tuple[bytes, str]":
+    """Read a release record and its signature file, exiting on any error.
+
+    Returns:
+        ``(record bytes, base64 signature)``.
+    """
+    try:
+        record_bytes = Path(record).read_bytes()
+        signature_bytes = Path(signature).read_bytes()
+    except OSError as exc:
+        _fail(f"cannot read release record or signature: {exc}")
+    if not signature_bytes.strip():
+        _fail(f"signature file is empty: {signature}")
+    try:
+        return record_bytes, signature_bytes.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        _fail(f"signature file is not valid text: {exc}")
+
+
+@cli.command()
+@click.argument("repo_root", type=click.Path(file_okay=False))
+@click.argument("step_dir")
+@click.option(
+    "--record",
+    required=True,
+    type=click.Path(dir_okay=False),
+    help="The step release record JSON file, as written by gb step release.",
+)
+@click.option(
+    "--signature",
+    required=True,
+    type=click.Path(dir_okay=False),
+    help="The base64 signature file for the record.",
+)
+@click.option(
+    "--channel",
+    required=True,
+    help="The channel the release is distributed through; with the step's "
+    "path it names the wheel (<channel>-<step-path-with-dashes>).",
+)
+@click.option(
+    "--out",
+    required=True,
+    type=click.Path(file_okay=False),
+    help="Directory to write the wheel and/or OCI layout into.",
+)
+@click.option(
+    "--wheel/--no-wheel",
+    default=True,
+    help="Build a wheel carrying the step tree and its release record.",
+)
+@click.option(
+    "--oci/--no-oci",
+    default=True,
+    help="Build an OCI image layout carrying the step tree and its release "
+    "record.",
+)
+def package(repo_root, step_dir, record, signature, channel, out, wheel, oci):
+    """Build release artifacts (wheel, OCI layout) of the step at STEP_DIR.
+
+    Verifies the working tree against the signed release record first (the
+    step directory and the shared files its definition declares must hash to
+    the record's content hash), then builds a wheel and/or an OCI image
+    layout carrying that tree, the record and its signature.  Nothing is
+    executed or imported from the tree; the artifacts are transport only.
+    """
+    from gbcommon.catalogue.distribution import (
+        DistributionError,
+        build_step_oci_layout,
+        build_step_wheel,
+    )
+    from gbcommon.catalogue.release import ReleaseError
+    from gbcommon.catalogue.steprelease import StepReleaseRecord, verify_step_tree
+
+    if not wheel and not oci:
+        _fail("nothing to build: pass --wheel and/or --oci")
+    record_bytes, signature_b64 = _read_record_and_signature(record, signature)
+    try:
+        parsed = StepReleaseRecord.from_json(record_bytes)
+        verify_step_tree(Path(repo_root), parsed)
+        wheel_path = layout_path = None
+        if wheel:
+            wheel_path = build_step_wheel(
+                Path(repo_root), record_bytes, signature_b64, channel, Path(out)
+            )
+        if oci:
+            layout_path = build_step_oci_layout(
+                Path(repo_root), record_bytes, signature_b64, channel, Path(out)
+            )
+    except (DistributionError, ReleaseError, OSError) as exc:
+        _fail(str(exc))
+    if wheel_path is not None:
+        click.echo(str(wheel_path))
+    if layout_path is not None:
+        click.echo(str(layout_path))
+
+
+@cli.command("push-oci")
+@click.argument("layout", type=click.Path(file_okay=False))
+@click.option(
+    "--registry",
+    required=True,
+    help="The registry's base URL.",
+)
+@click.option(
+    "--repository",
+    required=True,
+    help="The repository path, e.g. acme/eval-score.",
+)
+@click.option(
+    "--tag",
+    required=True,
+    help="The tag to create or update; a channel's distributions name it as "
+    "the release's version.",
+)
+def push_oci(layout, registry, repository, tag):
+    """Push an OCI image layout to a registry."""
+    from gbcommon.catalogue.distribution import DistributionError
+    from gbcommon.catalogue.distribution import push_oci as push
+
+    try:
+        digest = push(Path(layout), registry, repository, tag)
+    except (DistributionError, OSError) as exc:
+        _fail(str(exc))
+    click.echo(f"pushed {registry}/{repository}:{tag}@{digest}")
+
+
+@cli.command("publish-pypi")
+@click.argument("wheel", type=click.Path(dir_okay=False))
+@click.option(
+    "--upload-url",
+    required=True,
+    help="The index's upload endpoint URL.",
+)
+@click.option(
+    "--username",
+    required=True,
+    help="Basic-auth user name for the upload.",
+)
+@click.option(
+    "--password-env",
+    required=True,
+    metavar="VAR",
+    help="Name of the environment variable holding the upload password.",
+)
+def publish_pypi(wheel, upload_url, username, password_env):
+    """Upload a release wheel to a Python package index."""
+    import os
+
+    from gbcommon.catalogue.distribution import DistributionError, publish_wheel
+
+    password = os.environ.get(password_env)
+    if not password:
+        _fail(f"--password-env names an unset or empty variable: {password_env}")
+    try:
+        publish_wheel(Path(wheel), upload_url, username, password)
+    except (DistributionError, OSError) as exc:
+        _fail(str(exc))
+    click.echo(f"published {wheel} to {upload_url}")

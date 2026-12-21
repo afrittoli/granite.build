@@ -822,6 +822,10 @@ def format_step_lineage(record: Dict) -> str:
         parts.append(f"verified={record['verified']}")
     if "locked" in record:
         parts.append(f"locked={record['locked']}")
+    if record.get("location"):
+        # Which location served the verified copy: the git records location
+        # or the OCI / PyPI distribution the channel index lists.
+        parts.append(f"location={record['location']}")
     if record.get("config_sha256"):
         parts.append(f"config_sha256={record['config_sha256']}")
     return f"{label}: " + " ".join(parts)

@@ -398,7 +398,7 @@ def test_lookup_verifies_the_content_hash_of_the_step_tree(
     # Tamper with the stored step tree: the lookup must refuse the release
     # whose content hash no longer verifies.
     (first.path / "bash-v1" / "marker.txt").write_text("tampered")
-    with pytest.raises(CatalogueError, match="does not verify"):
+    with pytest.raises(CatalogueError, match="cannot fetch a verifiable release"):
         pool.lookup(channel.name, STEP, 1)
 
 
@@ -532,3 +532,278 @@ def test_an_unsubscribed_channel_keeps_the_catalogue_path(tmp_path: Path) -> Non
 
     resolved = _resolve("space://steps/s")
     assert (_path(resolved) / "marker.txt").read_text() == "base:s"
+
+
+# ---------------------------------------------------------------------------
+# Distributions: OCI and PyPI copies of a step release
+# ---------------------------------------------------------------------------
+
+
+def _released_record(step) -> "tuple[bytes, str]":
+    """The newest released version's record bytes and signature."""
+    version = step.versions[-1]
+    record_path = step.work / step.step / f"{version}.json"
+    return record_path.read_bytes(), (
+        step.work / step.step / f"{version}.sig"
+    ).read_text().strip()
+
+
+def _tag_tree(step, tmp_path: Path) -> Path:
+    """The step repo's tree at the newest release tag, extracted.
+
+    A release artifact is built from the released tree — the tagged commit,
+    which predates the record files the repo carries at its tip — exactly
+    as a maintainer packages from a clean checkout of the tag.
+    """
+    import io
+    import subprocess
+    import tarfile
+
+    version = step.versions[-1]
+    done = subprocess.run(
+        ["git", "-C", str(step.work), "archive", f"{step.step}/v{version}"],
+        capture_output=True,
+        check=True,
+    )
+    dest = tmp_path / "tagged-tree"
+    dest.mkdir(parents=True)
+    with tarfile.open(fileobj=io.BytesIO(done.stdout)) as archive:
+        archive.extractall(dest)
+    return dest
+
+
+def _oci_artifact(step, tmp_path: Path, monkeypatch, base: str) -> None:
+    """Push the step's newest release to a fake registry under ``base``."""
+    from gbcommon.catalogue.channel import ChannelDistribution, oci_distribution_target
+    from gbcommon.catalogue.distribution import build_step_oci_layout, push_oci
+    from libgbtest.oci import FakeRegistry, serve
+
+    record_json, signature = _released_record(step)
+    layout = build_step_oci_layout(
+        _tag_tree(step, tmp_path), record_json, signature, "acme", tmp_path / "layout"
+    )
+    registry, repository, tag = oci_distribution_target(
+        ChannelDistribution(type="oci", base=base), step.step, step.versions[-1]
+    )
+    registry_obj = FakeRegistry(base=registry)
+    serve(monkeypatch, registry_obj)
+    push_oci(layout, registry, repository, tag)
+    return registry_obj
+
+
+def _pool_with_records_gone(
+    tmp_path: Path,
+    step,
+    spec,
+    records: "str | None" = "file:///nowhere/at/all",
+    **repository_extra,
+):
+    """A refreshed pool whose repository entry carries ``repository_extra``.
+
+    By default the records location points at a directory that does not
+    exist, so git serves neither the record nor (through it) the tree:
+    whatever resolves comes from the entry's distributions or its mirror.
+    """
+    channel = release_channel(tmp_path)
+    entry = step.repository_entry(records=records, **repository_extra)
+    entry["steps"] = {STEP: spec}
+    channel.publish(
+        channel.index([entry]),
+        keys={public_key_fingerprint(step.public_key.read_bytes()): step.public_key},
+    )
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    cache.update_space(SPACE, channel.name)
+    pool = ChannelPool(SPACE, [SpaceChannel(name=channel.name)], cache)
+    return pool, channel
+
+
+def test_git_unreachable_falls_back_to_an_oci_copy(tmp_path, monkeypatch) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    _oci_artifact(step, tmp_path, monkeypatch, "https://registry.example/acme")
+    pool, channel = _pool_with_records_gone(
+        tmp_path,
+        step,
+        {"versions": ["1.0.0"]},
+        distributions=[{"type": "oci", "base": "https://registry.example/acme"}],
+    )
+
+    hit = pool.lookup(channel.name, STEP, 1)
+
+    assert hit.version == "1.0.0"
+    # The copy was served by the OCI distribution and verified the same way.
+    assert hit.location == "oci https://registry.example/acme"
+    assert (hit.path / "bash-v1" / "marker.txt").read_text() == f"{STEP}:1.0.0"
+    assert hit.content_hash.startswith("sha256:")
+    assert hit.lineage()["location"] == hit.location
+
+
+def test_git_unreachable_falls_back_to_a_pypi_copy(tmp_path) -> None:
+    from gbcommon.catalogue.distribution import build_step_wheel
+    from libgbtest.pypi import PyPIServer
+
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    record_json, signature = _released_record(step)
+    wheel = build_step_wheel(
+        _tag_tree(step, tmp_path), record_json, signature, "acme", tmp_path / "wheels"
+    )
+    with PyPIServer(tmp_path / "wheels") as index:
+        pool, channel = _pool_with_records_gone(
+            tmp_path,
+            step,
+            {"versions": ["1.0.0"]},
+            distributions=[{"type": "pypi", "base": index.simple_url}],
+        )
+        hit = pool.lookup(channel.name, STEP, 1)
+
+    assert hit.version == "1.0.0"
+    assert hit.location == f"pypi {index.simple_url}"
+    assert (hit.path / "bash-v1" / "marker.txt").read_text() == f"{STEP}:1.0.0"
+
+
+def test_a_tampered_distribution_copy_is_refused(tmp_path, monkeypatch) -> None:
+    """A copy whose bytes do not match the signed record is never admitted."""
+    import json
+
+    from libgbtest.oci import FakeRegistry, serve
+
+    from gbcommon.catalogue.distribution import build_step_oci_layout, push_oci
+
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    record_json, signature = _released_record(step)
+    layout = build_step_oci_layout(
+        _tag_tree(step, tmp_path), record_json, signature, "acme", tmp_path / "layout"
+    )
+    registry = FakeRegistry()
+    serve(monkeypatch, registry)
+    push_oci(layout, "https://registry.example", "acme/eval-score", "1.0.0")
+    # Tamper with the tree layer the registry serves.
+    index = json.loads((layout / "index.json").read_text())
+    manifest = json.loads(
+        (layout / "blobs" / "sha256" / index["manifests"][0]["digest"][7:]).read_bytes()
+    )
+    tree_digest = manifest["layers"][0]["digest"]
+    registry.blobs[tree_digest] = b"tampered bytes"
+
+    pool, channel = _pool_with_records_gone(
+        tmp_path,
+        step,
+        {"versions": ["1.0.0"]},
+        distributions=[{"type": "oci", "base": "https://registry.example"}],
+    )
+
+    # The version was never admitted: no copy verified, so no build runs it.
+    assert pool.cache.admission(channel.name).get(STEP, {}).get("1.0.0") != ADMITTED
+    with pytest.raises(CatalogueError, match="no version of"):
+        pool.lookup(channel.name, STEP, 1)
+
+
+def test_a_distribution_copy_of_another_release_is_refused(
+    tmp_path, monkeypatch
+) -> None:
+    """A copy whose record names another version is never admitted."""
+    from libgbtest.oci import FakeRegistry, serve
+
+    from gbcommon.catalogue.distribution import build_step_oci_layout, push_oci
+
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    # The registry serves the 1.0.0 artifact under the 1.1.0 tag: the copy
+    # carries a record that names another version than its slot.
+    step.release("1.1.0")
+    old_record = (step.work / step.step / "1.0.0.json").read_bytes()
+    old_signature = (step.work / step.step / "1.0.0.sig").read_text().strip()
+    layout = build_step_oci_layout(
+        _tag_tree(step, tmp_path),
+        old_record,
+        old_signature,
+        "acme",
+        tmp_path / "layout",
+    )
+    registry = FakeRegistry()
+    serve(monkeypatch, registry)
+    push_oci(layout, "https://registry.example", "acme/eval-score", "1.1.0")
+    pool, channel = _pool_with_records_gone(
+        tmp_path,
+        step,
+        {"versions": ["1.1.0"]},
+        distributions=[{"type": "oci", "base": "https://registry.example"}],
+    )
+
+    assert pool.cache.admission(channel.name).get(STEP, {}).get("1.1.0") != ADMITTED
+    with pytest.raises(CatalogueError, match="no version of"):
+        pool.lookup(channel.name, STEP, 1)
+
+
+def test_a_mirror_rule_is_tried_before_the_distribution(
+    tmp_path, monkeypatch
+) -> None:
+    """A ``channel_mirrors:`` rewrite of a distribution base serves first."""
+    from gbserver.catalogue.settings import override_catalogue_settings
+    from gbserver.types.deployment import GBServerDeploymentSettings
+
+    from gbcommon.catalogue.channel import ChannelDistribution, oci_distribution_target
+    from gbcommon.catalogue.distribution import build_step_oci_layout, push_oci
+    from libgbtest.oci import FakeRegistry, serve
+
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    record_json, signature = _released_record(step)
+    layout = build_step_oci_layout(
+        _tag_tree(step, tmp_path), record_json, signature, "acme", tmp_path / "layout"
+    )
+    # Only the mirrored base is served: the listed base's host answers no
+    # request, so the lookup fails unless the mirror is tried first.
+    internal = FakeRegistry(base="https://mirror.example")
+    serve(monkeypatch, internal)
+    registry, repository, tag = oci_distribution_target(
+        ChannelDistribution(type="oci", base="https://mirror.example/acme"),
+        step.step,
+        step.versions[-1],
+    )
+    push_oci(layout, registry, repository, tag)
+
+    settings = GBServerDeploymentSettings(
+        channel_mirrors=[
+            {"from": "https://registry.example", "to": "https://mirror.example"}
+        ]
+    )
+    with override_catalogue_settings(settings):
+        pool, channel = _pool_with_records_gone(
+            tmp_path,
+            step,
+            {"versions": ["1.0.0"]},
+            distributions=[{"type": "oci", "base": "https://registry.example/acme"}],
+        )
+        hit = pool.lookup(channel.name, STEP, 1)
+
+    # The mirror served the copy, not the listed base.
+    assert hit.location == "oci https://mirror.example/acme"
+    assert internal.requests_to("https://mirror.example")
+
+
+def test_a_mirror_rule_is_tried_before_git(tmp_path) -> None:
+    """A ``channel_mirrors:`` rewrite of a git location serves first."""
+    import shutil
+
+    from gbserver.catalogue.settings import override_catalogue_settings
+    from gbserver.types.deployment import GBServerDeploymentSettings
+
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    # An internal mirror of the step repo, and the upstream repo gone: only
+    # the mirror's rewrite of the repository URI can serve the release.
+    mirror = tmp_path / "mirror-repo"
+    shutil.copytree(step.work, mirror)
+    shutil.rmtree(step.work)
+
+    settings = GBServerDeploymentSettings(
+        channel_mirrors=[{"from": step.uri, "to": f"git+file://{mirror}"}]
+    )
+    with override_catalogue_settings(settings):
+        pool, channel = _pool_with_records_gone(
+            tmp_path, step, {"versions": ["1.0.0"]}, records=None
+        )
+        hit = pool.lookup(channel.name, STEP, 1)
+
+    assert hit.version == "1.0.0"
+    assert hit.location == f"git git+file://{mirror}"
+    assert (hit.path / "bash-v1" / "marker.txt").read_text() == f"{STEP}:1.0.0"

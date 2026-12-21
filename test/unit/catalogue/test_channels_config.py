@@ -11,9 +11,13 @@ from gbserver.catalogue.channels_config import (
     PROJECT_CHANNEL_URI,
     AcceptedChannel,
     ChannelGate,
+    ChannelMirror,
     admit_decision,
     accepted_channels,
+    channel_mirrors,
+    mirror_candidates,
     parse_accepted_channels,
+    parse_channel_mirrors,
     parse_space_channels,
 )
 from gbserver.catalogue.semver_range import parse as parse_range
@@ -472,3 +476,85 @@ def test_space_narrow():
     assert "train" in _narrow_reason(
         {"steps": ["train"], "caps": {"train": "<three"}}
     )
+
+
+# channel_mirrors --------------------------------------------------------
+
+
+def _mirrors(raw) -> list:
+    """Parse a channel_mirrors list, alone."""
+    return parse_channel_mirrors(raw)
+
+
+def _mirror_reason(raw) -> str:
+    with pytest.raises(ValueError) as err:
+        _mirrors(raw)
+    return str(err.value)
+
+
+def test_mirror_rules_parse_in_order():
+    mirrors = _mirrors(
+        [
+            {"from": "https://github.com/acme", "to": "https://git.internal/acme"},
+            {"from": "https://registry.acme.io", "to": "http://registry.internal:5000"},
+        ]
+    )
+    assert mirrors == [
+        ChannelMirror(
+            source="https://github.com/acme", target="https://git.internal/acme"
+        ),
+        ChannelMirror(
+            source="https://registry.acme.io", target="http://registry.internal:5000"
+        ),
+    ]
+
+
+def test_mirror_rules_default_to_empty():
+    assert _mirrors(None) == []
+
+
+def test_mirror_rule_errors():
+    assert "channel_mirrors must be a list" in _mirror_reason("nope")
+    assert "must be a mapping" in _mirror_reason(["nope"])
+    assert "unknown field 'src'" in _mirror_reason(
+        [{"from": "a", "to": "b", "src": "c"}]
+    )
+    assert "from must be a non-empty string" in _mirror_reason([{"to": "b"}])
+    assert "to must be a non-empty string" in _mirror_reason([{"from": "a"}])
+    assert "from must be a non-empty string" in _mirror_reason(
+        [{"from": "", "to": "b"}]
+    )
+    assert "whitespace or backslashes" in _mirror_reason([{"from": "a b", "to": "c"}])
+    assert "whitespace or backslashes" in _mirror_reason([{"from": "a", "to": "c\\d"}])
+
+
+def test_mirror_candidates_rewrite_prefixes_then_the_original():
+    mirrors = _mirrors(
+        [
+            {"from": "https://registry.acme.io", "to": "http://reg.internal:5000"},
+            {"from": "https://", "to": "http://"},
+        ]
+    )
+    candidates = mirror_candidates("https://registry.acme.io/acme", mirrors)
+    assert candidates == [
+        "http://reg.internal:5000/acme",
+        "http://registry.acme.io/acme",
+        "https://registry.acme.io/acme",
+    ]
+    # A value no rule matches comes back alone.
+    assert mirror_candidates("git+ssh://git@example.com/acme", mirrors) == [
+        "git+ssh://git@example.com/acme"
+    ]
+    # A rewrite that produces the value itself is not duplicated.
+    same = _mirrors([{"from": "https://x", "to": "https://x"}])
+    assert mirror_candidates("https://x/y", same) == ["https://x/y"]
+
+
+def test_mirror_rules_are_read_from_the_settings():
+    settings = GBServerDeploymentSettings(
+        channel_mirrors=[{"from": "https://a", "to": "https://b"}]
+    )
+    with override_catalogue_settings(settings):
+        assert channel_mirrors() == [
+            ChannelMirror(source="https://a", target="https://b")
+        ]

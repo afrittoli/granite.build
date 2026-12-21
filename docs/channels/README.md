@@ -10,9 +10,11 @@ its own, at its own version, from a git repository that may hold many steps.
 This document describes what exists in the code today. The format modules are
 [`steprelease.py`](../../src/gbcommon/catalogue/steprelease.py) (step releases),
 [`channel.py`](../../src/gbcommon/catalogue/channel.py) (channel indexes),
+[`distribution.py`](../../src/gbcommon/catalogue/distribution.py) (OCI and
+PyPI distribution),
 [`lockfile.py`](../../src/gbcommon/catalogue/lockfile.py) (lock files),
 [`channels_config.py`](../../src/gbserver/catalogue/channels_config.py)
-(acceptance and subscriptions) and
+(acceptance, subscriptions and mirrors) and
 [`channel_cache.py`](../../src/gbserver/catalogue/channel_cache.py) (the
 server's cache and admission state). Working demo indexes sit in
 [`demo/catalogue/channels/`](../../demo/catalogue/channels/).
@@ -112,6 +114,11 @@ repositories:
   - uri: https://github.com/acme/eval-steps.git
     signer: <public key fingerprint that signs this repo's step releases>
     records: <URI of the step release records location>   # optional
+    distributions:                        # optional, in order
+      - type: oci
+        base: https://registry.acme.io/acme
+      - type: pypi
+        base: https://index.acme.io/simple
     steps:
       eval/score:
         versions: ["2.3.0", "2.4.1"]     # exact list, or
@@ -136,6 +143,11 @@ Fields:
     protocol has no transport the server allows. When it is absent, the
     records are read from the repository itself. The server reads each
     version's record as `<step>/<version>.json` with its `.sig` next to it.
+  - `distributions`: an optional list of OCI and PyPI locations the
+    repository's step releases are also published to (see
+    [Distribution](#distribution)). Each entry holds a `type` (`oci` or
+    `pypi`) and a `base` URI, and the server tries them in order when git
+    cannot be reached.
   - `steps`: the steps distributed from this repository. Each step entry holds
     either `versions`, an exact list of `MAJOR.MINOR.PATCH` versions, or
     `range`, and exactly one of the two. A range is comma-separated clauses,
@@ -194,6 +206,128 @@ maintainer runs. The demo indexes under
 format, and [`demo/catalogue/bin/step-release-job`](../../demo/catalogue/bin/step-release-job)
 checks and signs a copy of them with the demo keys.
 
+## Distribution
+
+Steps and channel indexes are authored in git, but a release may also be
+published to an OCI registry and a Python package index, so a server that
+cannot reach git still resolves the same steps. Both are transport only:
+every copy carries the same signed release record and the same tree, and a
+server verifies every copy the same way before using it — the record's
+signature under the repository's signer key, and the tree's content hash
+against the record. A copy that does not verify is refused and the next
+location tried. The format module is
+[`distribution.py`](../../src/gbcommon/catalogue/distribution.py).
+
+A channel's index lists, per repository, the `distributions:` the releases
+are published to. The naming rule ties a release to its location:
+
+- OCI: `<base>/<step-path-with-dashes>:<version>` — the base's scheme and
+  host name the registry, its path prefixes the repository, the step's path
+  with `/` replaced by `-` names the repository's last segment, and the
+  version is the tag. `eval/score` `2.3.0` under
+  `https://registry.acme.io/acme` is the repository `acme/eval-score`, tag
+  `2.3.0`.
+- PyPI: package `<channel>-<step-path-with-dashes>`, version `<version>` —
+  `acme-eval-score` `2.3.0` on the base's simple index.
+
+The channel's own signed index is publishable the same way: package
+`gb-channel-<channel>` (versioned `MAJOR.MINOR.PATCH`, the maintainer's
+choice, ordered by an index server) and OCI repository of the maintainer's
+choice under the moving tag `index`.
+
+### Packaging and publishing a step release
+
+```shell
+gb step package REPO_ROOT STEP_DIR --record RECORD --signature SIG \
+    --channel CHANNEL --out OUT [--wheel/--no-wheel] [--oci/--no-oci]
+gb step push-oci LAYOUT --registry REGISTRY --repository REPOSITORY --tag TAG
+gb step publish-pypi WHEEL --upload-url URL --username USER --password-env VAR
+```
+
+`gb step package` verifies the working tree against the signed release
+record first (the step directory and the shared files its definition
+declares must hash to the record's content hash — package from a clean
+checkout of the release tag), then builds artifacts carrying that tree, the
+record and its signature: a wheel (`<channel>-<step-with-dashes>` at the
+release's version) and an OCI image layout (a config blob and three layers:
+the deterministic tree tar+gzip, the signed record, the base64 signature).
+Nothing in the tree is imported or executed; the archives only extract
+regular files, and absolute paths, `..` components, links and device nodes
+are rejected before anything is written.
+
+`gb step push-oci` and `gb step publish-pypi` upload what `package` built,
+to the registry and index the channel's `distributions:` name. Publishing
+commands refuse the public registries and indexes (`pypi.org`,
+`upload.pypi.org`, `test.pypi.org`, `docker.io`, `ghcr.io`, `quay.io`,
+`gcr.io`, `public.ecr.aws`, `mcr.microsoft.com`) and their subdomains, so a
+release is only ever pushed to a registry or index the publisher names.
+Plain HTTP is only accepted for `localhost` and `127.0.0.1`.
+
+### Publishing a channel index
+
+```shell
+gb channel package DIRECTORY --version VERSION --out OUT \
+    [--wheel/--no-wheel] [--oci/--no-oci]
+gb channel push-oci LAYOUT --registry REGISTRY --repository REPOSITORY [--tag TAG]
+gb channel publish-pypi WHEEL --upload-url URL --username USER --password-env VAR
+```
+
+`gb channel package` builds the same artifacts for the channel repository's
+tree — `channel.yaml`, its signature and the `keys/` it carries, minus git
+metadata and the maintainer's private `.keys/` — so a server that cannot
+reach git accepts the channel from an OCI registry or a package index and
+verifies the index exactly as it does a git checkout. `gb channel push-oci`
+defaults its tag to `index`, the convention a server reads. The commands
+require a signed index (`gb channel sign` first).
+
+### How a server fetches
+
+The server tries locations in order and verifies every copy:
+
+1. git: the repository's records location (or the repository itself), then
+   the repository tree at the commit the record names;
+2. each distribution the channel index lists, in index order — an OCI
+   artifact pulled by its version tag, or a wheel fetched by version from
+   the simple index, each unpacked and checked against the record's
+   signature and content hash before use.
+
+The first verifiable copy wins; its tree lands in the shared catalogue
+store under the `(repository, commit)` key a git fetch would have used, so
+resolution finds it there whatever location served it. A version no
+location serves a verifiable copy of is left out of the admission state and
+retried on the next refresh. A step's lineage records which location served
+the copy (`location=git ...`, `location=oci ...`, `location=pypi ...`), and
+`gb build lineage` prints it.
+
+An accepted channel may itself live at an OCI or PyPI location: the
+`accepted_channels:` entry's `uri` is then `oci+<registry-base>/<repository>`
+(the tag read is `index`) or `pypi+<simple-index-base>` (the newest
+`gb-channel-<name>` wheel). The refresh pulls or downloads the index, checks
+its signature exactly as a git checkout's, and records the artifact's digest
+(the OCI manifest digest, or the wheel's sha256) as the index's identity
+where a git channel records its commit — a space accepts and resolves
+through it the same way.
+
+### Mirrors
+
+A deployment behind a firewall can serve channels and releases from
+internal mirrors with the `channel_mirrors:` server setting (YAML only):
+
+```yaml
+channel_mirrors:
+  - from: https://github.com/acme            # a git URI prefix
+    to: https://git.internal.acme
+  - from: https://registry.acme.io           # or a distribution base
+    to: http://registry.internal.acme:5000
+```
+
+Each rule maps a `from` prefix — the start of a git URI, an OCI registry
+base, a PyPI index base or a channel's `oci+`/`pypi+` location — to a `to`
+prefix it is rewritten to. Every location the server fetches (a channel
+index, a records location, a repository tree, a distribution) is tried
+through its matching mirror rewrites first, the listed location last; the
+rewrites change only where the bytes come from, never what verifies them.
+
 ## Accepting channels
 
 A deployment lists the channels it accepts in the `accepted_channels:` server
@@ -215,7 +349,12 @@ accepted_channels:
 Each entry holds a `name`, a `uri`, a `keys` list of at least one public key
 fingerprint allowed to sign the channel's `channel.yaml`, and a `gate`.
 Channel names and URIs are unique across the setting. The reserved name `gb`
-may only be configured for the project channel.
+may only be configured for the project channel. The `uri` names the
+channel's git repository, or — when the signed index is published to an OCI
+registry or a package index instead — an `oci+<registry-base>/<repository>`
+or `pypi+<simple-index-base>` location (see
+[Distribution](#distribution)); the refresh verifies the index the same way
+whatever the location.
 
 ### The gate
 
@@ -252,8 +391,10 @@ through the gate.
 Each new version is verified against its step release record first: the
 record is fetched from the repository's records location, verified with the
 repository's signer key, and checked against the step repository's tree at the
-commit the record names. A version whose record cannot be fetched or verified
-is left out and retried on the next refresh. A version already in the
+commit the record names — or, when git cannot be reached, from the
+distributions the index lists for the repository, in order (see
+[Distribution](#distribution)). A version no location serves a verifiable
+copy of is left out and retried on the next refresh. A version already in the
 admission state keeps its state, so a pending version stays pending until
 approved.
 
@@ -415,8 +556,9 @@ restart of the build serves the lock copy the server stored on the first
 run, never one read from the archive again.
 
 `gb build lineage` prints a channel step's record — its channel, version,
-commit, content hash, that it verified, and whether a lock entry pinned it:
+commit, content hash, that it verified, whether a lock entry pinned it, and
+which location served the verified copy:
 
 ```
-eval/score@2: resolution=channel channel=acme version=2.4.1 commit=<sha> content_hash=deadbeef verified=True locked=True
+eval/score@2: resolution=channel channel=acme version=2.4.1 commit=<sha> content_hash=deadbeef verified=True locked=True location=git https://github.com/acme/eval-steps.git
 ```
