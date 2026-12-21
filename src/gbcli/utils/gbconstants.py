@@ -44,6 +44,9 @@ CURRENT_BUILD_YAML_VERSION_KEY = "version"
 CURRENT_BUILD_YAML_VERSION = "0.0.1"
 BUILD_PARAMETERS_FILE = "parameters.yaml"
 BUILD_PARAMETERS_APPLIED_FILE = "parameters-applied.yaml"
+# The recipe file a build directory may hold; its lock file is named
+# ``<recipe-name>.lock.yaml`` after the recipe's ``name:``.
+RECIPE_FILE = "recipe.yaml"
 BUILD_RUN_FILE = "run.yaml"
 BUILD_RUN_YAML_KEY = "targets_to_run"
 BUILD_START_IGNORE = [

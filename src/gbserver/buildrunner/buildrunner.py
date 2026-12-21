@@ -39,6 +39,7 @@ from gbserver.buildrunner.buildlogger import (
 from gbserver.catalogue import (
     drop_client_resolved_commits,
     drop_client_resolved_mappings,
+    lock_record,
     record_resolved_commits,
     record_resolved_mappings,
     write_resolved_commits,
@@ -447,6 +448,10 @@ class BuildRunner(AbstractBuildRunner):
                 # A restart serves the branch commits its first run
                 # recorded, the same way: from server-side storage.
                 recorded_commits=self.stored_build.resolved_commits or None,
+                # A restart serves the recipe's lock entries its first run
+                # read from the archive, the same way: from server-side
+                # storage, never from the client-controlled archive again.
+                recorded_lock=self.stored_build.recipe_lock or None,
             )
 
             if build.val_errors and not build.val_errors.is_valid(check_warnings=True):
@@ -454,6 +459,7 @@ class BuildRunner(AbstractBuildRunner):
 
             self.__record_resolved_commits(build_dir)
             self.__record_resolved_mappings(build_dir)
+            self.__record_recipe_lock(build_dir)
 
             lineage_body = STARTING_BUILD_MESSAGE.format(
                 build_status_link=get_build_status_link(build_id)
@@ -686,6 +692,52 @@ class BuildRunner(AbstractBuildRunner):
             return
         if updated is not None:
             self.stored_build = updated
+
+    def __record_recipe_lock(self: Self, build_dir: Path) -> None:
+        """Store, with the build, the lock entries its recipe carried.
+
+        On the first run of a build whose recipe carries a lock file
+        (``<recipe-name>.lock.yaml``, read from the archive by
+        ``install_recipe``), the lock entries are stored in the build's own
+        server-side record (``StoredBuild.recipe_lock``): they are written
+        once and never overwritten, and a restart serves them in place of
+        the copy the archive holds, so a client-supplied file is never
+        trusted again.
+        """
+        from gbcommon.catalogue.lockfile import LockFile
+        from gbcommon.uri.space import SpaceURI
+
+        try:
+            _requirements, locked = SpaceURI.current_recipe_channels()
+            if not locked:
+                return
+            record = lock_record(LockFile(steps=locked))
+            if not self.stored_build.recipe_lock:
+                # Written once, on the first run that carries a lock; never
+                # overwritten.  The should_update guard makes the
+                # check-and-set atomic against a concurrent run.
+                updated = self.storage.build_storage.update_fields(
+                    self.stored_build.uuid,
+                    {"recipe_lock": record},
+                    should_update=lambda item: not item.recipe_lock,
+                    update_updated_time=False,
+                )
+                if updated is not None:
+                    self.stored_build = updated
+                    logger.info(
+                        "build %s: recorded the lock entries its recipe "
+                        "carried",
+                        self.stored_build.uuid,
+                    )
+        except Exception as e:  # the run itself is not affected
+            logger.warning(
+                "build %s: cannot record the lock entries its recipe "
+                "carried; a restart reads the lock from the archive again: "
+                "%s",
+                self.stored_build.uuid,
+                e,
+            )
+            return
 
     def __extract_build_archive(
         self: Self, stored_build: StoredBuild, build_dir: Path

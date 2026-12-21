@@ -48,6 +48,7 @@ from gbcli.utils.gbconstants import (
     BUILD_RUN_YAML_KEY,
     CURRENT_BUILD_YAML_VERSION,
     CURRENT_BUILD_YAML_VERSION_KEY,
+    RECIPE_FILE,
     SPACE_REPO_BUILD_FOLDER,
     TEMPLATES_REPO_FOLDER,
     USER_NOT_LOGGED_IN_ERROR_MESSAGE,
@@ -444,6 +445,10 @@ def build_start(
     experiment_folder = prepare_build_local_contents(
         build_file_path, branch_name, filename
     )
+    # The recipe and its lock file travel in the build archive, so the
+    # server pins the recipe's steps for this build and resolves its
+    # channel steps through the lock.
+    copy_recipe_files(build_file_path, experiment_folder)
     if overrides_text is not None:
         # The overrides travel in the build archive, so they are stored with
         # the build and a restart uses them again.
@@ -670,6 +675,9 @@ def build_validate(
         experiment_folder = prepare_build_local_contents(
             build_file_path, branch_name, filename
         )
+        # The recipe and its lock file travel in the validation archive, so
+        # the server validates the build the way `gb build start` would.
+        copy_recipe_files(build_file_path, experiment_folder)
         if mappings_text is not None:
             # The mappings travel in the validation archive, so the server
             # resolves the build's namespaces the way `gb build start` would.
@@ -853,8 +861,10 @@ def format_step_lineage(record: Dict) -> str:
     ``config_sha256`` and its ``resolution``, plus ``branch``, ``override``,
     ``approval``/``approver`` and ``verification_errors`` when the record
     carries them (a live or development-pin catalogue records no approval
-    fields). A space, file or builtin step prints only its label (the step's
-    uri) and its ``resolution`` (and ``verified``).
+    fields). A channel step prints its label and the channel, version,
+    commit, short content hash, whether it verified and whether a lock
+    entry pinned it. A space, file or builtin step prints only its label
+    (the step's uri) and its ``resolution`` (and ``verified``).
 
     Args:
         record: a parsed step lineage record (see
@@ -863,7 +873,9 @@ def format_step_lineage(record: Dict) -> str:
     Returns:
         The formatted line, e.g. ``train@2: resolution=catalogue
         catalogue=acme uri=... version=1.2.0 commit=... content_hash=deadbeef
-        signer=...``.
+        signer=...``, or ``eval/score@2: resolution=channel channel=acme
+        version=2.4.1 commit=... content_hash=deadbeef verified=True
+        locked=True``.
     """
     step = str(record.get("step") or "")
     major = record.get("major")
@@ -882,10 +894,25 @@ def format_step_lineage(record: Dict) -> str:
             f"content_hash={str(record.get('content_hash') or '')[:8]}",
             f"signer={record.get('signer') or ''}",
         ]
+    if "channel" in record:
+        # A channel record: the channel, version, commit and short content
+        # hash (the hash carries its ``sha256:`` prefix, dropped so the
+        # short form shows hex, like a catalogue record's).
+        hash_text = str(record.get("content_hash") or "")
+        if hash_text.startswith("sha256:"):
+            hash_text = hash_text[len("sha256:") :]
+        parts += [
+            f"channel={record.get('channel') or ''}",
+            f"version={record.get('version') or ''}",
+            f"commit={record.get('commit') or ''}",
+            f"content_hash={hash_text[:8]}",
+        ]
     if record.get("verification"):
         parts.append(f"verification={record['verification']}")
     if "verified" in record:
         parts.append(f"verified={record['verified']}")
+    if "locked" in record:
+        parts.append(f"locked={record['locked']}")
     if record.get("pinned_by"):
         parts.append(f"pinned_by={record['pinned_by']}")
     recipe = record.get("recipe")
@@ -2732,6 +2759,37 @@ def ignore_build_files(directory, contents):
         for item in contents
         if item != BUILD_FILENAME and item != BUILD_PARAMETERS_FILE
     ]
+
+
+def copy_recipe_files(build_file_path: str, experiment_folder: str) -> None:
+    """Copy the build's recipe.yaml and its lock file into the archive folder.
+
+    The recipe travels with the build archive the way ``build.yaml`` and
+    ``parameters.yaml`` do, so the server pins the recipe's steps for that
+    build.  Its lock file — ``<recipe-name>.lock.yaml``, named by the
+    recipe's ``name:`` — rides along, so the server resolves the recipe's
+    channel steps through the lock (a restart serves the copy the server
+    stored on the first run instead).  Nothing is copied when the build
+    directory holds no ``recipe.yaml``.
+    """
+    directory = Path(build_file_path).parent
+    recipe = directory / RECIPE_FILE
+    if not recipe.is_file():
+        return
+    shutil.copy(recipe, Path(experiment_folder) / RECIPE_FILE)
+    # The lock file is named by the recipe's name; a name that could not
+    # name a recipe (or a recipe.yaml that does not parse) has no lock file
+    # to carry — the server reports the malformed recipe itself.
+    try:
+        raw = yaml.safe_load(recipe.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return
+    name = raw.get("name") if isinstance(raw, dict) else None
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+        return
+    lock = directory / f"{name}.lock.yaml"
+    if lock.is_file():
+        shutil.copy(lock, Path(experiment_folder) / lock.name)
 
 
 def get_build_id_from_url(

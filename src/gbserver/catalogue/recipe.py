@@ -20,6 +20,8 @@ for that build only.  Every other step resolves through the space.
         version: 1.0.0
         commit: <40 hex>
         steps: [eval/toy-accuracy@1, eval/toy-latency@1]
+    steps:
+      acme:eval/score@2: ">=2.3"
 
 A PyPI pin also gives ``digest`` (the wheel's sha256); its ``uri`` names the
 version, an OCI pin's ``uri`` the digest.
@@ -30,23 +32,40 @@ opened as the space's entry for that uri with the recipe's version and commit
 (and, for PyPI or OCI, the recipe's uri and digest),
 so the server's host allowlist, record sources, signers, policy, approvals and
 the space's credential apply as they do to the space's own pin.
+
+The top-level ``steps:`` mapping names, by channel-qualified reference
+(``<channel>:<step>@<major>``), the steps the recipe takes from the channels
+its space subscribes to, each with the version range the resolution must
+satisfy.  When the recipe directory holds ``<recipe-name>.lock.yaml``
+(:mod:`gbcommon.catalogue.lockfile`), its entries pin those references
+exactly; the lock travels with the build archive, and a restart of the build
+serves the copy the server stored on the first run
+(``StoredBuild.recipe_lock``), never one read from the archive again.
 """
 
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import yaml
 
+from gbcommon.catalogue.lockfile import (
+    LOCK_VERSION,
+    LockFile,
+    LockError,
+    parse_lock,
+    parse_ref,
+)
 from gbserver.catalogue.config import CatalogueEntry, check_bundle_pin
 from gbserver.catalogue.errors import CatalogueError
+from gbserver.catalogue.semver_range import parse as parse_range
 
 #: The file in a recipe directory, and in the build archive, read by the server.
 RECIPE_FILE = "recipe.yaml"
 
-_RECIPE_KEYS = frozenset({"name", "description", "catalogues"})
+_RECIPE_KEYS = frozenset({"name", "description", "catalogues", "steps"})
 _PIN_KEYS = frozenset({"name", "uri", "version", "commit", "digest", "steps", "catalogue", "source"})
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 _STEP_RE = re.compile(r"([a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)*)@([0-9]+)")
@@ -73,6 +92,9 @@ class Recipe:
         name: The recipe's name, used in messages and lineage.
         description: Free text.
         pins: The catalogue releases it pins, in file order.
+        requirements: The version ranges its channel steps must satisfy,
+            keyed by channel-qualified reference
+            (``<channel>:<step>@<major>``).
         sha256: The hex digest of the ``recipe.yaml`` bytes the server read;
             empty for a recipe no file backs (a test fixture).
         source: Where the recipe came from, ``local`` (a ``recipe.yaml``
@@ -84,6 +106,7 @@ class Recipe:
     name: str
     description: str
     pins: Tuple[RecipePin, ...]
+    requirements: Dict[str, str] = field(default_factory=dict)
     sha256: str = ""
     source: str = "local"
 
@@ -180,6 +203,55 @@ def _parse_pin(
     return RecipePin(entry=entry, steps=tuple(steps))
 
 
+def _parse_requirements(recipe: str, raw: Any) -> Dict[str, str]:
+    """Validate the recipe's ``steps:`` channel requirements.
+
+    Args:
+        recipe: The recipe's name, for error messages.
+        raw: The ``steps:`` value as loaded from YAML, or None.
+
+    Returns:
+        The requirements, keyed by channel-qualified reference
+        (``<channel>:<step>@<major>``), each a version range string.
+
+    Raises:
+        CatalogueError: If ``raw`` is not a mapping, a reference is not a
+            well-formed ``<channel>:<step>@<major>`` (validated with
+            :func:`gbcommon.catalogue.lockfile.parse_ref`), or a range is
+            not text the semver range parser accepts.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise CatalogueError(
+            "recipe",
+            f"recipe {recipe}: steps must be a mapping of "
+            "<channel>:<step>@<major> to a version range",
+        )
+    requirements: Dict[str, str] = {}
+    for ref, requirement in raw.items():
+        try:
+            parse_ref(ref, f"recipe {recipe}")
+        except LockError as exc:
+            raise CatalogueError("recipe", f"recipe {recipe}: {exc}") from exc
+        if not isinstance(requirement, str) or not requirement:
+            raise CatalogueError(
+                "recipe",
+                f"recipe {recipe}: the requirement of {ref!r} must be a "
+                "version range string, e.g. \">=2.3,<3\"",
+            )
+        try:
+            parse_range(requirement)
+        except ValueError as exc:
+            raise CatalogueError(
+                "recipe",
+                f"recipe {recipe}: the requirement of {ref!r} is not a "
+                f"version range: {exc}",
+            ) from exc
+        requirements[str(ref)] = requirement
+    return requirements
+
+
 def parse_recipe(
     raw: Any, development_server: Optional[bool] = None, sha256: str = ""
 ) -> Recipe:
@@ -199,8 +271,9 @@ def parse_recipe(
     Raises:
         CatalogueError: If the recipe is malformed: unknown keys, a
             ``credential`` or ``branch``, a git pin without version or commit,
-            a step not written ``name@major``, a step pinned twice, or a
-            duplicate catalogue name.
+            a step not written ``name@major``, a step pinned twice, a
+            duplicate catalogue name, or a ``steps:`` requirement whose
+            reference or range is invalid.
     """
     if not isinstance(raw, dict):
         raise CatalogueError("recipe", f"{RECIPE_FILE} must be a mapping")
@@ -212,6 +285,7 @@ def parse_recipe(
     extra = sorted(set(raw) - _RECIPE_KEYS)
     if extra:
         raise CatalogueError("recipe", f"recipe {name}: unknown keys {extra}")
+    requirements = _parse_requirements(name, raw.get("steps"))
     description = raw.get("description") or ""
     if not isinstance(description, str):
         raise CatalogueError("recipe", f"recipe {name}: description must be text")
@@ -238,7 +312,11 @@ def parse_recipe(
             seen[step] = pin.entry.name
         pins.append(pin)
     return Recipe(
-        name=name, description=description, pins=tuple(pins), sha256=sha256
+        name=name,
+        description=description,
+        pins=tuple(pins),
+        requirements=requirements,
+        sha256=sha256,
     )
 
 
@@ -266,23 +344,102 @@ def read_recipe(
     )
 
 
-def install_recipe(build_dir: Path) -> Optional[Recipe]:
+def lock_file_name(recipe_name: str) -> str:
+    """The lock file of a recipe called ``recipe_name``."""
+    return f"{recipe_name}.lock.yaml"
+
+
+def read_recipe_lock(build_dir: Path, recipe_name: str) -> LockFile:
+    """The recipe's lock file in ``build_dir``, or an empty lock.
+
+    Args:
+        build_dir: The recipe's (the build's) directory.
+        recipe_name: The recipe's name, which names the file.
+
+    Returns:
+        The parsed lock; empty when the directory holds no lock file.
+
+    Raises:
+        CatalogueError: If the file cannot be read or does not follow the
+            lock format.
+    """
+    path = Path(build_dir) / lock_file_name(recipe_name)
+    if not path.is_file():
+        return LockFile()
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise CatalogueError(
+            "recipe",
+            f"recipe {recipe_name}: cannot read {path.name}: {exc}",
+        ) from exc
+    try:
+        return parse_lock(raw, source=path.name)
+    except LockError as exc:
+        raise CatalogueError("recipe", f"recipe {recipe_name}: {exc}") from exc
+
+
+def lock_from_record(record: Dict[str, Dict[str, str]]) -> LockFile:
+    """The lock a stored build recorded (``StoredBuild.recipe_lock``).
+
+    Args:
+        record: The stored record, ``{reference: {version, commit,
+            content_hash, repository}}``.
+
+    Returns:
+        The lock it holds.
+
+    Raises:
+        CatalogueError: If the record does not follow the lock format.
+    """
+    try:
+        return parse_lock(
+            {"version": LOCK_VERSION, "steps": record or {}}, source="recorded lock"
+        )
+    except LockError as exc:
+        raise CatalogueError("recipe", f"the recorded lock is malformed: {exc}") from exc
+
+
+def lock_record(lock: LockFile) -> Dict[str, Dict[str, str]]:
+    """A lock as a storable record (``StoredBuild.recipe_lock``)."""
+    return {
+        ref: {
+            "version": entry.version,
+            "commit": entry.commit,
+            "content_hash": entry.content_hash,
+            "repository": entry.repository,
+        }
+        for ref, entry in lock.steps.items()
+    }
+
+
+def install_recipe(
+    build_dir: Path,
+    recorded_lock: Optional[Dict[str, Dict[str, str]]] = None,
+) -> Optional[Recipe]:
     """Read the build's recipe and pin its steps for this build.
 
     The recipe is added to the catalogue pool of the space in force on this
-    thread (``SpaceURI``).  A build without a recipe removes one a previous
-    build on the thread left.
+    thread (``SpaceURI``), and its channel requirements and lock entries are
+    set for the channel step lookups of this build
+    (:meth:`SpaceURI.set_recipe_channels`).  A build without a recipe
+    removes one a previous build on the thread left.
 
     Args:
         build_dir: The build's directory.
+        recorded_lock: The lock entries an earlier run of this build
+            recorded (``StoredBuild.recipe_lock``), served on a restart in
+            place of the lock file the archive holds; None on a first run,
+            which then reads ``<recipe-name>.lock.yaml`` from ``build_dir``.
 
     Returns:
         The recipe installed, or None.
 
     Raises:
         CatalogueError: If the recipe is malformed, it pins catalogues while
-            this server has catalogues disabled or the space lists none, or
-            it pins a uri the space does not list.
+            this server has catalogues disabled or the space lists none, it
+            pins a uri the space does not list, or its lock file (or the
+            recorded lock) does not follow the lock format.
     """
     from gbcommon.uri.space import SpaceURI
     from gbserver.catalogue.settings import catalogue_settings
@@ -293,12 +450,21 @@ def install_recipe(build_dir: Path) -> Optional[Recipe]:
     if recipe is None:
         if current is not None and current.recipe is not None:
             SpaceURI.set_catalogues(current.without_recipe())
+        SpaceURI.set_recipe_channels({}, {})
         return None
     refusal = local_recipe_refusal(recipe)
     if refusal is not None:
         # Refused here too, so a recipe with no pins (never installed in the
         # pool, so never seen by build validation) is refused as well.
         raise CatalogueError(recipe.name, refusal)
+    # The lock a restart serves comes from server-side storage, never from
+    # the archive the client controls; a first run reads the recipe's file.
+    lock = (
+        lock_from_record(recorded_lock)
+        if recorded_lock
+        else read_recipe_lock(build_dir, recipe.name)
+    )
+    SpaceURI.set_recipe_channels(recipe.requirements, lock.steps)
     if not recipe.pins:
         if current is not None:
             SpaceURI.set_catalogues(current.without_recipe())

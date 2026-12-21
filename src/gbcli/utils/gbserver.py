@@ -2,7 +2,7 @@
 
 import json
 import logging
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 import requests
 from requests.exceptions import ConnectionError
@@ -522,6 +522,26 @@ def space_channels_update(
         url=url,
         http_method="post",
         body={"name": name},
+        params=None,
+    )
+
+
+def recipe_lock_resolve(
+    token: str, space_name: str, name: str, steps: Dict[str, str]
+) -> Any:
+    """Resolve a recipe's channel steps on the server, for its lock file.
+
+    Read-only: the server resolves each reference the recipe's ``steps:``
+    requirements name through the space's channel pool and returns the
+    release it picked; the caller folds the releases into the recipe's
+    lock file.
+    """
+    url = f"{server_api('channels')}space/{space_name}/recipe-lock"
+    return gb_server_request(
+        user_token=token,
+        url=url,
+        http_method="post",
+        body={"name": name, "steps": steps},
         params=None,
     )
 

@@ -80,6 +80,14 @@ class StoredBuild(BaseStoredItem, TaggedItem):
     resolved_commits: Dict[str, Dict[str, Dict[str, str]]] = Field(
         default_factory=dict
     )
+    # The lock entries the build's recipe carried, ``{reference: {version,
+    # commit, content_hash, repository}}``, as lock_record produced them.
+    # A server-side record of the ``<recipe-name>.lock.yaml`` the build's
+    # first run read from its archive: the runner writes it once, on the
+    # first run of a build whose recipe carries a lock, and never
+    # overwrites it; a restart serves it (``install_recipe``), never a lock
+    # file read from the client-controlled archive again.
+    recipe_lock: Dict[str, Dict[str, str]] = Field(default_factory=dict)
     retry_count: int = (
         0  # Number of automatic retries that have been submitted for this build
     )

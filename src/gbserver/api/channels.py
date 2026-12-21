@@ -10,26 +10,31 @@ withdrawing one of its versions, reading its admission state, and moving a
 space's subscriptions to the freshly cached indexes.  They sit next to the
 catalogue resolution the server does at build time, and are admin-only the
 same way the catalogue approval endpoints are: the channel endpoints need a
-super-admin, the space one an admin of the space (or a super-admin).
+super-admin, the space one an admin of the space (or a super-admin).  The
+recipe lock endpoint is read-only, so a member of the space may call it too.
 """
 
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import yaml
 from fastapi import FastAPI, HTTPException, Request, status
 from pydantic import BaseModel
 
+from gbcommon.catalogue.lockfile import parse_ref
 from gbserver.api.utils import is_space_admin, is_super_admin
 from gbserver.catalogue.channel_cache import ChannelCache, ChannelCacheError, due
+from gbserver.catalogue.channel_pool import ChannelPool
 from gbserver.catalogue.channels_config import (
     AcceptedChannel,
     SpaceChannel,
     accepted_channels,
     parse_space_channels,
 )
+from gbserver.catalogue.semver_range import parse as parse_range
 from gbserver.catalogue.store import FetchError, fetch_git_files
 from gbserver.spaces.db_space import get_space_config_uri
+from gbserver.spaces.user_spaces_list import space_access_check
 from gbserver.storage.singleton_storage import get_admin_storage
 
 channels_api = FastAPI()
@@ -66,6 +71,35 @@ class SpaceUpdateResponse(BaseModel):
 
     space: str
     channels: List[SpaceChannelUpdate]
+
+
+class RecipeLockRequest(BaseModel):
+    """A recipe's channel step references, for lock resolution.
+
+    Holds what ``gb recipe lock`` read out of the recipe's ``recipe.yaml``:
+    its name (which names the lock file) and the ``steps:`` requirements,
+    keyed by channel-qualified reference.
+    """
+
+    name: str
+    steps: Dict[str, str]
+
+
+class RecipeLockStep(BaseModel):
+    """One resolved channel step reference, for a recipe's lock file."""
+
+    version: str
+    commit: str
+    content_hash: str
+    repository: str
+
+
+class RecipeLockResponse(BaseModel):
+    """The releases a recipe's channel step references resolved to."""
+
+    space: str
+    recipe: str
+    steps: Dict[str, RecipeLockStep]
 
 
 def _require_super_admin(request: Request) -> None:
@@ -286,3 +320,73 @@ def update_space_channels(
             _refresh_and_update(cache, space_name, _accepted(subscription.name))
         )
     return SpaceUpdateResponse(space=space_name, channels=updated)
+
+
+def _require_space_member_or_admin(request: Request, space_name: str) -> None:
+    """Refuse anyone but a member or an admin of the space (or a super-admin).
+
+    The recipe lock endpoint is read-only, so a member of the space may use
+    it, not only an admin.
+
+    Raises HTTPException with 404 when the space does not exist, 401 when
+    the caller is neither a member nor an admin of it.
+    """
+    storage = get_admin_storage()
+    if storage.space_storage.get_by_name(space_name) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Space '{space_name}' not found",
+        )
+    if is_space_admin(request, space_name) or is_super_admin(request):
+        return
+    email = request.state.data["user"].email
+    if not space_access_check(email, space_name):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=(
+                f"Membership of space '{space_name}' is required to resolve "
+                "a recipe's lock"
+            ),
+        )
+
+
+@channels_api.post("/space/{space_name}/recipe-lock")
+def resolve_recipe_lock(
+    space_name: str, body: RecipeLockRequest, request: Request
+) -> RecipeLockResponse:
+    """Resolve every channel step a recipe uses, for its lock file.
+
+    Each reference of the recipe's ``steps:`` requirements resolves through
+    the space's channel pool, at the versions the space accepted, narrowed
+    by the requirement the recipe states for it.  Read-only: nothing the
+    endpoint reads — the space's subscriptions, the cached indexes — is
+    changed.  A member or an admin of the space (or a super-admin) may call
+    it; ``gb recipe lock`` writes the lock file it returns.
+    """
+    _require_space_member_or_admin(request, space_name)
+    pool = ChannelPool(
+        space_name,
+        _space_subscriptions(space_name),
+        ChannelCache.from_settings(),
+    )
+    steps: Dict[str, RecipeLockStep] = {}
+    for ref in sorted(body.steps):
+        requirement = body.steps[ref]
+        try:
+            channel, step, major = parse_ref(ref, f"recipe {body.name}")
+            if requirement:
+                parse_range(requirement)
+            hit = pool.lookup(channel, step, major, requirement)
+        except ValueError as exc:
+            # LockError and CatalogueError are ValueErrors; either names
+            # the reference or channel it refused.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        steps[ref] = RecipeLockStep(
+            version=hit.version,
+            commit=hit.commit,
+            content_hash=hit.content_hash,
+            repository=hit.repository,
+        )
+    return RecipeLockResponse(space=space_name, recipe=body.name, steps=steps)

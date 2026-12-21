@@ -65,6 +65,9 @@ class ChannelHit:
             directory inside the fetched repository tree).
         tree: The repository tree at ``commit``, in the catalogue store.
         images: The image references by digest the release record carries.
+        locked: Whether a lock entry pinned the release (lineage records
+            it, so ``gb build lineage`` can tell a locked resolution from a
+            fresh one).
     """
 
     channel: str
@@ -77,6 +80,7 @@ class ChannelHit:
     path: Path
     tree: Path
     images: Tuple[str, ...] = ()
+    locked: bool = False
 
     @property
     def major(self) -> int:
@@ -89,7 +93,10 @@ class ChannelHit:
         Returns:
             The channel, step name, major, version, commit, content hash,
             repository and step directory of the release, with
-            ``resolution``: ``"channel"``.
+            ``resolution``: ``"channel"``, ``verified``: ``True`` (the hit
+            is only returned once the release record verified against the
+            step tree) and ``locked``: whether a lock entry pinned the
+            release.
         """
         return {
             "resolution": "channel",
@@ -101,6 +108,8 @@ class ChannelHit:
             "content_hash": self.content_hash,
             "repository": self.repository,
             "dir": self.dir,
+            "verified": True,
+            "locked": self.locked,
         }
 
 
@@ -352,7 +361,7 @@ class ChannelPool:
                 f"{locked.content_hash}, but its release record has "
                 f"{record.content_hash}; update the lock",
             )
-        return self._hit(channel, index, record)
+        return self._hit(channel, index, record, locked=True)
 
     @staticmethod
     def _index_withdrawn(index: Any, step: str, version: str) -> bool:
@@ -431,7 +440,13 @@ class ChannelPool:
             ) from exc
         return record
 
-    def _hit(self, channel: str, index: Any, record: StepReleaseRecord) -> ChannelHit:
+    def _hit(
+        self,
+        channel: str,
+        index: Any,
+        record: StepReleaseRecord,
+        locked: bool = False,
+    ) -> ChannelHit:
         """The hit of a verified release record."""
         repository, _entry = index.step(record.step)
         tree = self._store.tree_dir(fetch_uri(repository.uri), record.commit)
@@ -446,6 +461,7 @@ class ChannelPool:
             path=tree / record.dir,
             tree=tree,
             images=tuple(record.images),
+            locked=locked,
         )
 
     def _no_candidate(

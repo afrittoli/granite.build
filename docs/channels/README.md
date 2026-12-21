@@ -315,5 +315,44 @@ of the reference it is locked for), the git `commit`, the `content_hash` of
 the step tree, and the `repository` the release was resolved from. Entries
 with the same content always serialise to the same bytes.
 
-Resolution itself, which picks the releases and writes the lock, is in
-progress.
+### Recipes: requirements and locks
+
+A recipe names the channel steps it uses in its `recipe.yaml` `steps:`
+mapping, keyed by reference, each with the version range its resolution
+must satisfy:
+
+```yaml
+name: eval-smoke
+steps:
+  acme:eval/score@2: ">=2.3"
+```
+
+`gb recipe lock` writes and updates the lock:
+
+```shell
+gb recipe lock <recipe-dir> --space SPACE
+```
+
+It asks the server to resolve every reference the recipe's `steps:` names,
+through the channels that space subscribes to and narrowed by each
+requirement, and folds the releases into `<recipe-name>.lock.yaml` with the
+lock format's `update` (entries no reference names any more are kept until
+removed by hand). The endpoint it calls is read-only and needs a member or
+an admin of the space. With `--check` nothing is written and the exit code
+is 1 when the lock file would change.
+
+When a build of the recipe runs, each `space://steps/<channel>:<step>@<major>`
+reference resolves through the channel pool with the recipe's requirement,
+and a lock entry for the reference pins the release exactly — the locked
+version must still be one the channel offers the space, and its content
+hash must still match the release record, or the build fails asking for a
+lock update. The recipe and its lock file travel with the build archive; a
+restart of the build serves the lock copy the server stored on the first
+run, never one read from the archive again.
+
+`gb build lineage` prints a channel step's record — its channel, version,
+commit, content hash, that it verified, and whether a lock entry pinned it:
+
+```
+eval/score@2: resolution=channel channel=acme version=2.4.1 commit=<sha> content_hash=deadbeef verified=True locked=True
+```

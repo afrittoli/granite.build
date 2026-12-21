@@ -304,6 +304,7 @@ class Build(BuildEntity):
         ] = None,
         recorded_mappings: Optional[Dict[str, Dict[str, str]]] = None,
         recorded_commits: Optional[Dict[str, Dict[str, Dict[str, str]]]] = None,
+        recorded_lock: Optional[Dict[str, Dict[str, str]]] = None,
         **kwargs,
     ) -> None:
         if build_id is None:
@@ -362,7 +363,10 @@ class Build(BuildEntity):
             install_recorded_commits(recorded_commits or {})
             # The recipe's pins (recipe.yaml in the archive) apply to this
             # build only; a build without one clears a previous build's.
-            install_recipe(new_build_dir)
+            # Its channel requirements and lock entries apply with it: the
+            # lock a restart serves comes from server-side storage, never
+            # from the archive the client controls.
+            install_recipe(new_build_dir, recorded_lock=recorded_lock)
             # The build's --catalogue namespace mappings layer over the
             # space's own catalogue_mappings, for this build only; a build
             # without them clears a previous build's.

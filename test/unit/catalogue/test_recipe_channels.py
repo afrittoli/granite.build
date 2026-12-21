@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""A recipe's channel requirements and lock (CH-4).
+
+A recipe's ``recipe.yaml`` may state, under ``steps:``, a version range for
+each channel-qualified reference it uses; its ``<recipe-name>.lock.yaml``
+pins those references exactly.  This covers parsing the requirements,
+passing them and the lock entries to the channel pool's lookup when a
+``space://steps/<channel>:<step>@<major>`` reference resolves, serving a
+stored lock on a restart, and the endpoint ``gb recipe lock`` calls.
+"""
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.parse import urlparse
+
+import pytest
+import yaml
+from fastapi import HTTPException
+from libgbtest.catalogue import release_channel, release_step
+
+from gbcommon.catalogue.lockfile import LockEntry, LockFile, dump_lock
+from gbcommon.catalogue.signing import public_key_fingerprint
+from gbcommon.uri.space import SpaceURI
+from gbcommon.uri.uri import URI
+from gbserver.api import channels as channels_api
+from gbserver.catalogue import (
+    CatalogueError,
+    install_recipe,
+    lock_from_record,
+    lock_record,
+    parse_recipe,
+    read_recipe_lock,
+)
+from gbserver.catalogue.channel_cache import ChannelCache
+from gbserver.catalogue.channel_pool import ChannelPool
+from gbserver.catalogue.channels_config import (
+    SpaceChannel,
+    parse_accepted_channels,
+)
+from gbserver.catalogue.recipe import lock_file_name
+from gbserver.catalogue.settings import override_catalogue_settings
+from gbserver.types.deployment import GBServerDeploymentSettings
+
+pytestmark = pytest.mark.standalone
+
+STEP = "eval/score"
+SPACE = "demo"
+
+
+# ── the channel fixtures of test_channel_pool, over major 2 ─────────────────
+
+
+def _step_repo(tmp_path: Path, versions=("2.3.0", "2.4.1")):
+    """A step repo whose every release carries a bash implementation."""
+    released = release_step(tmp_path, step=STEP, versions=())
+    for version in versions:
+        major = int(version.split(".")[0])
+        impl = released.work / STEP / f"bash-v{major}"
+        impl.mkdir(parents=True, exist_ok=True)
+        (impl / "step.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": STEP.rsplit("/", 1)[-1],
+                    "version": "v1",
+                    "type": "custom",
+                    "implements": f"{STEP}@{major}",
+                    "environment_configs": {"Bash": {}},
+                }
+            )
+        )
+        (impl / "marker.txt").write_text(f"{STEP}:{version}")
+        released.release(version)
+    return released
+
+
+def _publish(channel, step, spec):
+    """Publish an index distributing ``step`` with the step spec."""
+    return channel.publish(
+        channel.index([step.repository_entry(steps={STEP: spec})]),
+        keys={public_key_fingerprint(step.public_key.read_bytes()): step.public_key},
+    )
+
+
+def _accepted(channel, gate=None):
+    """The channel as an ``accepted_channels`` entry, parsed and checked."""
+    entry = {
+        "name": channel.name,
+        "uri": channel.uri,
+        "keys": [channel.fingerprint],
+    }
+    if gate is not None:
+        entry["gate"] = gate
+    return parse_accepted_channels([entry])[0]
+
+
+@pytest.fixture(name="subscribed")
+def _subscribed(tmp_path: Path):
+    """A channel offering 2.3.0 and 2.4.1, and a space subscribing to it.
+
+    Returns the step repo, the channel, the settings that accept it and
+    point the cache at the store, and the pool of the space.
+    """
+    step = _step_repo(tmp_path)
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["2.3.0", "2.4.1"]})
+    accepted = _accepted(channel, gate={"auto_admit": ">=2"})
+    cache = ChannelCache(tmp_path / "store")
+    cache.refresh(accepted, [accepted])
+    cache.update_space(SPACE, channel.name)
+    settings = GBServerDeploymentSettings(
+        catalogue_store_dir=str(tmp_path / "store"),
+        accepted_channels=[
+            {
+                "name": channel.name,
+                "uri": channel.uri,
+                "keys": [channel.fingerprint],
+                "gate": {"auto_admit": ">=2"},
+            }
+        ],
+    )
+    pool = ChannelPool(SPACE, [SpaceChannel(name=channel.name)], cache)
+    return step, channel, settings, pool
+
+
+@pytest.fixture(autouse=True)
+def _reset_space_uri():
+    yield
+    SpaceURI.set_channels(None)
+    SpaceURI.set_recipe_channels({}, {})
+    SpaceURI.set_baseuris(["file:"], {})
+
+
+def _resolve(uri: str, env: str = "Bash"):
+    """Resolve ``uri`` under an env class, as a build's targetstep does."""
+    with SpaceURI.with_current_env_class_name(env):
+        return URI.get_uri(uri)
+
+
+def _marker(resolved) -> str:
+    path = Path(urlparse(resolved.uri.geturl()).path)
+    return (path / "marker.txt").read_text()
+
+
+def _entry(pool, channel, version: str) -> LockEntry:
+    """The lock entry of one release, resolved fresh from the pool."""
+    hit = pool.lookup(channel.name, STEP, 2, f"=={version}")
+    return LockEntry(
+        version=hit.version,
+        commit=hit.commit,
+        content_hash=hit.content_hash,
+        repository=hit.repository,
+    )
+
+
+def _base(subscribed):
+    """The base_uris and channel pool in force, for a space URI resolution."""
+    _step, channel, _settings, pool = subscribed
+    base = channel.work.parent / "base"
+    base.mkdir(exist_ok=True)
+    SpaceURI.set_baseuris([base.as_uri()], {})
+    SpaceURI.set_channels(pool)
+    return channel
+
+
+# ── requirement parsing ──────────────────────────────────────────────────────
+
+
+def test_requirements_parse_and_default_to_empty():
+    recipe = parse_recipe(
+        {
+            "name": "eval-smoke",
+            "steps": {"acme:eval/score@2": ">=2.3,<3", "gb:train@1": "==1.0.0"},
+        }
+    )
+    assert recipe.requirements == {
+        "acme:eval/score@2": ">=2.3,<3",
+        "gb:train@1": "==1.0.0",
+    }
+    # A recipe without steps: no requirements, catalogue pins unchanged.
+    plain = parse_recipe({"name": "plain", "catalogues": []})
+    assert plain.requirements == {}
+    assert parse_recipe({"name": "plain"}).requirements == {}
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        {"eval/score@2": ">=2.3"},  # no channel namespace
+        {"acme:eval/score": ">=2.3"},  # no major
+        {"acme:eval/score@0": ">=2.3"},  # major below 1
+        {"acme:Eval/score@2": ">=2.3"},  # step segment not lowercased
+        {"acme:eval/score@2": "banana"},  # not a range
+        {"acme:eval/score@2": ""},  # empty range
+        {"acme:eval/score@2": 3},  # not text
+    ],
+)
+def test_invalid_requirements_are_refused(steps):
+    with pytest.raises(CatalogueError, match="recipe eval-smoke"):
+        parse_recipe({"name": "eval-smoke", "steps": steps})
+
+
+def test_steps_must_be_a_mapping():
+    with pytest.raises(CatalogueError, match="steps must be a mapping"):
+        parse_recipe({"name": "eval-smoke", "steps": ["acme:eval/score@2"]})
+
+
+# ── the requirement and lock reach the channel lookup ───────────────────────
+
+
+def test_the_requirement_narrows_the_resolution(subscribed):
+    channel = _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+    SpaceURI.set_recipe_channels({ref: ">=2.4"}, {})
+
+    resolved = _resolve(f"space://steps/{ref}")
+
+    # 2.3.0 is offered and admitted, but the requirement refuses it.
+    assert _marker(resolved) == f"{STEP}:2.4.1"
+    lineage = SpaceURI.catalogue_lineage(f"space://steps/{ref}")
+    assert lineage["resolution"] == "channel"
+    assert lineage["verified"] is True
+    assert lineage["locked"] is False
+
+
+def test_the_lock_pins_the_resolution(subscribed):
+    _step, channel, _settings, pool = subscribed
+    _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+    SpaceURI.set_recipe_channels({}, {ref: _entry(pool, channel, "2.3.0")})
+
+    resolved = _resolve(f"space://steps/{ref}")
+
+    # The lock pins 2.3.0 even though 2.4.1 is the newest candidate.
+    assert _marker(resolved) == f"{STEP}:2.3.0"
+    lineage = SpaceURI.catalogue_lineage(f"space://steps/{ref}")
+    assert lineage["locked"] is True
+    assert lineage["verified"] is True
+
+
+def test_the_lock_wins_over_a_contradictory_requirement(subscribed):
+    _step, channel, _settings, pool = subscribed
+    _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+    # The requirement asks for 2.4.1, the lock pins 2.3.0: the lock is
+    # checked against the candidates before the requirement filter.
+    SpaceURI.set_recipe_channels(
+        {ref: ">=2.4"}, {ref: _entry(pool, channel, "2.3.0")}
+    )
+
+    resolved = _resolve(f"space://steps/{ref}")
+
+    assert _marker(resolved) == f"{STEP}:2.3.0"
+
+
+def test_a_reference_the_recipe_does_not_name_resolves_freely(subscribed):
+    channel = _base(subscribed)
+    # A requirement for one reference does not narrow another.
+    SpaceURI.set_recipe_channels({f"{channel.name}:train/other@1": ">=2"}, {})
+
+    resolved = _resolve(f"space://steps/{channel.name}:{STEP}@2")
+
+    assert _marker(resolved) == f"{STEP}:2.4.1"
+
+
+# ── install_recipe: the requirements and the lock file ───────────────────────
+
+
+def _recipe_dir(tmp_path: Path, channel, lock: LockFile = None) -> Path:
+    """A build directory whose recipe uses one channel step reference."""
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    (build_dir / "recipe.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "chan-smoke",
+                "steps": {f"{channel.name}:{STEP}@2": ">=2.4"},
+            }
+        )
+    )
+    if lock is not None:
+        (build_dir / lock_file_name("chan-smoke")).write_text(dump_lock(lock))
+    return build_dir
+
+
+def test_install_recipe_reads_the_requirements_and_the_lock_file(
+    subscribed, tmp_path
+):
+    _step, channel, settings, pool = subscribed
+    _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+    # The lock file pins 2.3.0, the requirement asks for 2.4.1: the lock
+    # wins, as it does for a direct lookup.
+    build_dir = _recipe_dir(
+        tmp_path, channel, LockFile(steps={ref: _entry(pool, channel, "2.3.0")})
+    )
+
+    with override_catalogue_settings(settings):
+        recipe = install_recipe(build_dir)
+
+    assert recipe.requirements == {ref: ">=2.4"}
+    resolved = _resolve(f"space://steps/{ref}")
+    assert _marker(resolved) == f"{STEP}:2.3.0"
+    assert SpaceURI.catalogue_lineage(f"space://steps/{ref}")["locked"] is True
+
+
+def test_a_restart_serves_the_stored_lock_not_the_archives(subscribed, tmp_path):
+    """A restart uses the stored lock record, never the archive's file."""
+    _step, channel, settings, pool = subscribed
+    _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+    # The archive's lock file pins 2.3.0; the record the first run stored
+    # pins 2.4.1.  The stored record is served.
+    build_dir = _recipe_dir(
+        tmp_path, channel, LockFile(steps={ref: _entry(pool, channel, "2.3.0")})
+    )
+    stored = _entry(pool, channel, "2.4.1")
+    recorded = lock_record(LockFile(steps={ref: stored}))
+
+    with override_catalogue_settings(settings):
+        install_recipe(build_dir, recorded_lock=recorded)
+
+    resolved = _resolve(f"space://steps/{ref}")
+    assert _marker(resolved) == f"{STEP}:2.4.1"
+    # The record round-trips through the lock format.
+    assert lock_from_record(recorded).steps[ref] == stored
+
+
+def test_a_build_without_a_recipe_clears_the_channel_pins(subscribed, tmp_path):
+    channel = _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+    SpaceURI.set_recipe_channels({ref: ">=2.4"}, {})
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    with override_catalogue_settings(GBServerDeploymentSettings()):
+        assert install_recipe(empty) is None
+
+    assert SpaceURI.current_recipe_channels() == ({}, {})
+    # Without the requirement, the newest candidate wins again.
+    assert _marker(_resolve(f"space://steps/{ref}")) == f"{STEP}:2.4.1"
+
+
+def test_read_recipe_lock(tmp_path):
+    assert read_recipe_lock(tmp_path, "chan-smoke").steps == {}
+    entry = LockEntry(
+        version="2.3.0",
+        commit="a" * 40,
+        content_hash="sha256:" + "b" * 64,
+        repository="git+file:///repo",
+    )
+    path = tmp_path / lock_file_name("chan-smoke")
+    path.write_text(dump_lock(LockFile(steps={f"acme:{STEP}@2": entry})))
+    assert read_recipe_lock(tmp_path, "chan-smoke").steps == {f"acme:{STEP}@2": entry}
+    path.write_text("version: 7\nsteps: {}\n")
+    with pytest.raises(CatalogueError, match="recipe chan-smoke"):
+        read_recipe_lock(tmp_path, "chan-smoke")
+
+
+def test_a_malformed_lock_file_fails_the_build(subscribed, tmp_path):
+    _step, channel, settings, _pool = subscribed
+    _base(subscribed)
+    build_dir = _recipe_dir(tmp_path, channel)
+    (build_dir / lock_file_name("chan-smoke")).write_text("steps: {bad\n")
+
+    with override_catalogue_settings(settings):
+        with pytest.raises(CatalogueError, match="recipe chan-smoke"):
+            install_recipe(build_dir)
+
+
+# ── the endpoint ``gb recipe lock`` calls ────────────────────────────────────
+
+
+def _fake_request(login: str = "member") -> SimpleNamespace:
+    return SimpleNamespace(
+        state=SimpleNamespace(
+            data={"user": SimpleNamespace(login=login, email=f"{login}@example.com")}
+        )
+    )
+
+
+@pytest.fixture(name="as_member")
+def _as_member():
+    """Patch the endpoint module's access checks and storage to admit a member."""
+    storage = SimpleNamespace(
+        space_storage=SimpleNamespace(
+            get_by_name=lambda name: SimpleNamespace(name=name)
+        )
+    )
+    patchers = [
+        patch.object(channels_api, "is_super_admin", return_value=False),
+        patch.object(channels_api, "is_space_admin", return_value=False),
+        patch.object(channels_api, "space_access_check", return_value=True),
+        patch.object(channels_api, "get_admin_storage", return_value=storage),
+    ]
+    for patcher in patchers:
+        patcher.start()
+    yield
+    for patcher in patchers:
+        patcher.stop()
+
+
+def _request(channel, requirement: str = ">=2.4") -> channels_api.RecipeLockRequest:
+    return channels_api.RecipeLockRequest(
+        name="chan-smoke", steps={f"{channel.name}:{STEP}@2": requirement}
+    )
+
+
+def test_recipe_lock_endpoint_resolves_each_reference(subscribed, as_member):
+    step, channel, settings, _pool = subscribed
+    request = _fake_request()
+    with override_catalogue_settings(settings), patch.object(
+        channels_api,
+        "_space_subscriptions",
+        return_value=[SpaceChannel(name=channel.name)],
+    ):
+        result = channels_api.resolve_recipe_lock(
+            SPACE, _request(channel), request
+        )
+
+    assert result.space == SPACE
+    assert result.recipe == "chan-smoke"
+    (resolved,) = result.steps.values()
+    assert resolved.version == "2.4.1"
+    assert len(resolved.commit) == 40
+    assert resolved.content_hash.startswith("sha256:")
+    assert resolved.repository == step.uri
+
+
+def test_recipe_lock_endpoint_honours_the_requirement(subscribed, as_member):
+    _step, channel, settings, _pool = subscribed
+    with override_catalogue_settings(settings), patch.object(
+        channels_api,
+        "_space_subscriptions",
+        return_value=[SpaceChannel(name=channel.name)],
+    ):
+        result = channels_api.resolve_recipe_lock(
+            SPACE, _request(channel, requirement="==2.3.0"), _fake_request()
+        )
+
+    assert result.steps[f"{channel.name}:{STEP}@2"].version == "2.3.0"
+
+
+def test_recipe_lock_endpoint_refuses_an_unsubscribed_channel(
+    subscribed, as_member
+):
+    _step, channel, settings, _pool = subscribed
+    request = channels_api.RecipeLockRequest(
+        name="chan-smoke", steps={f"other:{STEP}@2": ">=2"}
+    )
+    with override_catalogue_settings(settings), patch.object(
+        channels_api,
+        "_space_subscriptions",
+        return_value=[SpaceChannel(name=channel.name)],
+    ):
+        with pytest.raises(HTTPException, match="subscribes to no channel"):
+            channels_api.resolve_recipe_lock(SPACE, request, _fake_request())
+
+
+def test_recipe_lock_endpoint_refuses_a_malformed_reference(
+    subscribed, as_member
+):
+    _step, _channel, settings, _pool = subscribed
+    request = channels_api.RecipeLockRequest(
+        name="chan-smoke", steps={f"{STEP}@2": ">=2"}
+    )
+    with override_catalogue_settings(settings), patch.object(
+        channels_api, "_space_subscriptions", return_value=[]
+    ):
+        with pytest.raises(HTTPException, match="must be"):
+            channels_api.resolve_recipe_lock(SPACE, request, _fake_request())
+
+
+def test_recipe_lock_endpoint_needs_a_member(subscribed):
+    _step, channel, settings, _pool = subscribed
+    storage = SimpleNamespace(
+        space_storage=SimpleNamespace(
+            get_by_name=lambda name: SimpleNamespace(name=name)
+        )
+    )
+    with override_catalogue_settings(settings), patch.object(
+        channels_api, "is_super_admin", return_value=False
+    ), patch.object(channels_api, "is_space_admin", return_value=False), patch.object(
+        channels_api, "space_access_check", return_value=False
+    ), patch.object(
+        channels_api, "get_admin_storage", return_value=storage
+    ):
+        with pytest.raises(HTTPException, match="Membership of space"):
+            channels_api.resolve_recipe_lock(
+                SPACE, _request(channel), _fake_request()
+            )
+
+
+def test_recipe_lock_endpoint_needs_an_existing_space(subscribed, as_member):
+    _step, channel, settings, _pool = subscribed
+    storage = SimpleNamespace(
+        space_storage=SimpleNamespace(get_by_name=lambda name: None)
+    )
+    with override_catalogue_settings(settings), patch.object(
+        channels_api, "get_admin_storage", return_value=storage
+    ):
+        with pytest.raises(HTTPException, match="not found"):
+            channels_api.resolve_recipe_lock(
+                "nosuch", _request(channel), _fake_request()
+            )
