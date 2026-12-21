@@ -1,23 +1,30 @@
 ---
-title: Channel content moves at release and refresh time; builds read the stored copy
+title: The server fetches channel content from internal mirrors at refresh time; builds read the stored copy
 ---
 flowchart TB
   key["<b>Signing key</b><br/>ECDSA key per repository<br/>Sigstore is follow-up work"]
   ci["<b>Step repository CI</b><br/>build tests on its clusters<br/>gb step release, record"]
-  chan["<b>Channel repository</b><br/>signed channel.yaml, keys<br/>also on OCI and PyPI"]
-  reg["<b>Container registries</b><br/>step images<br/>referenced by digest"]
-  git["<b>Git hosts</b><br/>step and channel repos<br/>release records"]
-  cl["<b>Clusters</b><br/>run step scripts<br/>no git access needed"]
-  srv["<b>gbserver, build runner</b><br/>refresh: fetch, verify<br/>gate, store verified trees<br/>validate, launch builds"]
-  cli["<b>CLI (users)</b><br/>gb channel, gb recipe<br/>lock, gb build"]
+  subgraph ext["Outside the organisation (any or all)"]
+    git["<b>Git hosts</b><br/>step and channel repos<br/>release records"]
+    oci["<b>OCI registries</b><br/>step images, release artifacts,<br/>channel index"]
+    pypi["<b>Package indexes</b><br/>release wheels, channel index"]
+  end
+  subgraph int["Inside the organisation"]
+    mir["<b>Internal mirrors</b><br/>git mirror, OCI registry, package index<br/>scanned and approved by the organisation"]
+    srv["<b>gbserver, build runner</b><br/>refresh: fetch, verify<br/>gate, store verified trees<br/>validate, launch builds"]
+    cl["<b>Clusters</b><br/>run step scripts<br/>no git access needed"]
+    cli["<b>CLI (users)</b><br/>gb channel, gb recipe<br/>lock, gb build"]
+  end
   ci -. sign .-> key
-  ci -. list .-> chan
-  ci -- "push images" --> reg
-  ci -- "push record" --> git
-  srv -- "fetch at refresh" --> git
-  srv -. "read signed index" .-> chan
+  ci -- "push record, list in channel" --> git
+  ci -- "push images, artifacts" --> oci
+  ci -- "publish wheels" --> pypi
+  git -- sync --> mir
+  oci -- sync --> mir
+  pypi -- sync --> mir
+  srv -. "fetch and verify at refresh" .-> mir
   cli -- API --> srv
   srv -- "step files" --> cl
-  cl -- "pull images" --> reg
+  cl -- "pull images by digest" --> mir
   classDef main fill:#e5edff,stroke:#0f62fe,stroke-width:2px
   class srv main

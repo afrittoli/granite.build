@@ -602,38 +602,46 @@ The largest shifts: config checking moves from run time to authoring and validat
 
 ```mermaid
 ---
-title: Channel content moves at release and refresh time; builds read the stored copy
+title: The server fetches channel content from internal mirrors at refresh time; builds read the stored copy
 ---
 flowchart TB
   key["<b>Signing key</b><br/>ECDSA key per repository<br/>Sigstore is follow-up work"]
   ci["<b>Step repository CI</b><br/>build tests on its clusters<br/>gb step release, record"]
-  chan["<b>Channel repository</b><br/>signed channel.yaml, keys<br/>also on OCI and PyPI"]
-  reg["<b>Container registries</b><br/>step images<br/>referenced by digest"]
-  git["<b>Git hosts</b><br/>step and channel repos<br/>release records"]
-  cl["<b>Clusters</b><br/>run step scripts<br/>no git access needed"]
-  srv["<b>gbserver, build runner</b><br/>refresh: fetch, verify<br/>gate, store verified trees<br/>validate, launch builds"]
-  cli["<b>CLI (users)</b><br/>gb channel, gb recipe<br/>lock, gb build"]
+  subgraph ext["Outside the organisation (any or all)"]
+    git["<b>Git hosts</b><br/>step and channel repos<br/>release records"]
+    oci["<b>OCI registries</b><br/>step images, release artifacts,<br/>channel index"]
+    pypi["<b>Package indexes</b><br/>release wheels, channel index"]
+  end
+  subgraph int["Inside the organisation"]
+    mir["<b>Internal mirrors</b><br/>git mirror, OCI registry, package index<br/>scanned and approved by the organisation"]
+    srv["<b>gbserver, build runner</b><br/>refresh: fetch, verify<br/>gate, store verified trees<br/>validate, launch builds"]
+    cl["<b>Clusters</b><br/>run step scripts<br/>no git access needed"]
+    cli["<b>CLI (users)</b><br/>gb channel, gb recipe<br/>lock, gb build"]
+  end
   ci -. sign .-> key
-  ci -. list .-> chan
-  ci -- "push images" --> reg
-  ci -- "push record" --> git
-  srv -- "fetch at refresh" --> git
-  srv -. "read signed index" .-> chan
+  ci -- "push record, list in channel" --> git
+  ci -- "push images, artifacts" --> oci
+  ci -- "publish wheels" --> pypi
+  git -- sync --> mir
+  oci -- sync --> mir
+  pypi -- sync --> mir
+  srv -. "fetch and verify at refresh" .-> mir
   cli -- API --> srv
   srv -- "step files" --> cl
-  cl -- "pull images" --> reg
+  cl -- "pull images by digest" --> mir
   classDef main fill:#e5edff,stroke:#0f62fe,stroke-width:2px
   class srv main
 ```
 
-<!-- SVG version: ![Channel content moves at release and refresh time; builds read the stored copy](diagrams/05-connectivity.svg) -->
+In production the server reaches no external host. It fetches channel indexes, release records, step trees and wheels from internal mirrors at refresh time, and the mirrors sync from git hosts, OCI registries and package indexes: any of them, all of them, or any combination. Every copy the server fetches is verified against the signed record and content hash, so a mirror changes where the bytes come from and nothing else. A development server may reach git hosts directly.
 
 | From | To | Today | With channels | When |
 | --- | --- | --- | --- | --- |
 | CLI | gbserver | Builds, validation, spaces | Also `gb channel refresh`, `approve`, `withdraw`, `status`, `gb space channels update`, `gb recipe lock`, `gb build lineage` | User or admin action |
 | CLI | Git hosts | `gb step list` reads repos with the user’s GitHub token | Not needed for resolution; `gb step check` and `gb step release` run on a local clone | Release time |
-| gbserver | Git hosts | Each space load clones the space repo and every git `base_uris` entry | The space repo as today. The channel repository, its step repositories and their records locations, only when a refresh runs; direct git step references at validation, on development servers where the `step_sources` policy is `any`; on a restricted network, the mirrors and distributions the admin configured | Refresh time; validation for direct references |
-| gbserver | OCI registries, package indexes | None | The distributions a channel’s definition lists, tried in order, every copy verified against the signed record and content hash | Refresh time |
+| gbserver | Internal mirrors (git, OCI registry, package index) | Each space load clones the space repo and every git `base_uris` entry from git hosts | The channel repository, its step repositories, records, OCI artifacts and wheels, only when a refresh runs, through the mirror rules the admin configures; every copy verified against the signed record and content hash | Refresh time |
+| gbserver | Git hosts, OCI registries, package indexes directly | Space repos and `base_uris` | Development servers only: direct git step references under `step_sources: any`, and channels a developer accepts without mirrors | Validation, refresh |
+| Internal mirrors | Git hosts, OCI registries, package indexes | Organisation-specific | Sync the channel and step repositories, artifacts and wheels the organisation approves | The organisation's own schedule |
 | gbserver | Signing service | None | None: verification is offline, against the public keys pinned in `accepted_channels` | None |
 | Step CI | Clusters | granite.build CI only | Every step repository that runs build tests, on the clusters it chooses | Each PR |
 | Step CI | Signing service | None | None in the MVP: the release workflow signs with the repository’s key (`gb step release --key`). Sigstore keyless signing, which would call an OIDC issuer, Fulcio and Rekor, is follow-up work | Each release |
