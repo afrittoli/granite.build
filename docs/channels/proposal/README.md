@@ -198,17 +198,15 @@ These follow from how resolution and publishing work today:
 
 Goals:
 
-- Anyone can release steps from a git repo they own, and recipes from any git repo, and have others use them by name with no change to granite.build.
-- Users find released steps through channels, with their contract, supported environments, version and maintainers.
-- Before a build runs, a user can tell whether a shared step or recipe fits their environment.
-- A server runs no shared step unless its admin has accepted the channel and admitted the version, and every build records which release of each step ran and that it verified.
-- On a development server, an author can change one step or many and run them in a build or a recipe without a release.
-- A deployment whose server cannot reach public git hosts or registries can still use shared steps, through mirrors of the same signed content.
-- A build names a step by an infrastructure-independent name, and gets the right implementation for the target’s environment and the space it runs in.
-- Each step has one written contract, and every implementation is checked against it.
-- A space states, in one file, which channels it subscribes to and what it takes from each.
-- A channel can live in any git repo, signed, with no copy into this repo. The server gets a release from that repo, from an internal mirror of it, from a Python package index, or from a registry that holds it as an OCI artifact.
-- Site values (partitions, accounts, paths, GPU model) stay in environments, rendered from parameter files (#879) and exposed to step configs as environment variables (#906), so one implementation and one fixture serve every cluster of its kind.
+- Teams across the organisation share steps and use each other's steps, without copying them into granite.build and without waiting for a granite.build release.
+- A change to one step reaches the builds that want it, and only those builds.
+- A build can be run again with exactly the same step code, and every build records which code it ran.
+- A breaking change to a step never reaches a build unannounced.
+- An organisation decides which shared step code runs on its infrastructure, and can withdraw code it no longer trusts.
+- Users find the steps others share, and can tell what each step does, what it needs and where it runs, before they use it.
+- One build definition runs on any environment its steps support.
+- Step authors try changes in real builds without releasing anything.
+- Sites without access to public git hosts or registries use shared steps as well.
 
 Non-goals:
 
@@ -833,21 +831,13 @@ Resolved by the channels work:
 
 Open questions:
 
-- [ ] Scan evidence: which referrer format attaches to release records, and which scanners produce it?
-- [ ] Sigstore keyless signing for the project channel: which workflow identity, and which transparency log?
-- [ ] **Does the internal registry support OCI referrers?** cosign stores a signature next to an OCI artifact in one of two layouts. With the referrers API (OCI 1.1), the signature is a separate artifact that points to the release artifact’s digest, and the registry lists it on request. On a registry without referrers, cosign pushes the signature under a tag named after the digest (`sha256-<digest>.sig`), which every registry accepts. The server can verify either. With the tag layout, a registry cleanup rule that deletes old tags can delete signature tags, and verification of that release then fails until the signature is copied again. The answer decides which layout the OCI distribution writes and reads. Supporting both is possible and adds work. I do not know which registry product and version the internal intake uses; referrers support differs between them.
 - [ ] **Can every environment type pull step images from an internal registry without a change to the image reference?** A release record names each image by its public reference and digest, for example `ghcr.io/acme/unitxt@sha256:…`. On a restricted network `ghcr.io` is unreachable, and the image has been copied to an internal registry. A Kubernetes cluster whose runtime is containerd or CRI-O can be configured to send pulls for `ghcr.io` to the internal mirror, and the digest makes sure it gets the same image. Environment types where something other than the cluster runtime pulls the image (for example VMs started by SkyPilot, or a Slurm cluster with a container plugin) may have no such setting. I have not checked each type. If some type has none, the server needs a map in server config from public registries to internal ones, and rewrites image references before launch. The digest does not change, so verification is unaffected, but the rewrite is new code in the launch path of every environment type that needs it.
-- [ ] **Should the gate’s checks also accept evidence organisations already produce?** PyPI attestations (PEP 740) state which repository and workflow built a package. That is the same fact the release signature states. It does not say that anyone in the organisation reviewed the package, so it cannot replace an admission. Artifactory and Nexus record when a package or image is promoted to an approved repository. That is an admission, but it lives in the registry, so the server would need a client for each product and credentials to read it, and the check would no longer work offline. My suggestion is to keep the gate as the only form in the MVP, and add a reader for promotion records when an organisation asks for one.
-- [ ] Do environments and asset stores move into channels too, or stay on `base_uris`?
-- [ ] How do the gb CLI commands (`gb build generate`, #825; `gb environment`, #824) show which implementation a build will get?
-- [ ] Do environment templates (`configurations/templates/environments`, #879) ship in channels, so a downstream space gets the template and its own parameter file from the same place?
-- [ ] Does #886’s GB home layout (`$GB_HOME/configurations/assets`) also hold the system cache of channel indexes and step trees, or does the cache live with server state?
-- [ ] Do recipes replace build templates (`gb template`, `gb build init --from-template`), or do both stay?
-- [ ] Can a recipe use another recipe? This proposal adds no way for one build to include another.
-- [ ] Should channels also distribute recipes, or are recipes found only through the repositories that hold them?
-- [ ] How does a user report a problem with a released step: issues on the step repository, or a field in the channel index?
-- [ ] Does a public marketplace list channels, steps, or both?
-- [ ] Which steps does the `gb` project channel distribute: only `hello` and the steps that quick starts and build tests use, or all of `steps/`?
+- [ ] **Does the internal registry support OCI referrers?** cosign stores a signature next to an OCI artifact either through the referrers API (OCI 1.1) or under a tag named after the digest (`sha256-<digest>.sig`), which every registry accepts. With the tag layout, a cleanup rule that deletes old tags can delete signature tags, and verification of that release fails until the signature is copied again. The answer decides which layout the OCI distribution writes and reads. I do not know which registry product and version the internal intake uses.
+- [ ] **Which steps does the `gb` project channel distribute:** only `hello` and the steps that quick starts and build tests use, or all of `steps/`?
+
+Decided for the MVP: the admission gate is the only form of admission. Evidence organisations already produce (PyPI attestations, Artifactory or Nexus promotion records) can be read by a gate check later, when an organisation asks for it.
+
+Future developments, outside this proposal: the referrer format and scanners for scan evidence; the workflow identity and transparency log for Sigstore keyless signing; distributing environments, environment templates (#879) and asset stores through channels; channels that distribute recipes, and recipes that include other recipes; whether recipes replace build templates (`gb template`); how `gb build generate` (#825) and `gb environment` (#824) show which implementation a build gets; where the channel cache sits in #886's GB home layout; how users report problems with a released step; what a public marketplace lists.
 
 ## Related
 
