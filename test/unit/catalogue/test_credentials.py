@@ -84,9 +84,10 @@ def _serve_locally(bare: Path, calls: List, monkeypatch) -> None:
 
     def fake(args, cwd, env):
         calls.append((list(args), dict(env)))
-        if args and args[0] == "fetch" and args[-2].startswith("https://"):
+        urls = [i for i, a in enumerate(args) if str(a).startswith("https://")]
+        if args and args[0] == "fetch" and urls:
             rewritten = list(args)
-            rewritten[-2] = f"file://{bare}"
+            rewritten[urls[0]] = f"file://{bare}"
             return real(rewritten, cwd, {})
         return real(args, cwd, env)
 
@@ -98,7 +99,7 @@ def _https_fetches(calls: List) -> List:
     return [
         (a, e)
         for a, e in calls
-        if a and a[0] == "fetch" and a[-2].startswith("https://")
+        if a and a[0] == "fetch" and any(str(x).startswith("https://") for x in a)
     ]
 
 
