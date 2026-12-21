@@ -152,6 +152,29 @@ The channel repository carries its public keys as `keys/<fingerprint>.pem`:
 the keys allowed to sign the `channel.yaml` itself, and every repository's
 step release signer named by the index.
 
+### Initialising a channel repository
+
+```shell
+gb channel init NAME [--dir DIR]
+```
+
+Initialises the channel `NAME`'s repository at `DIR` (default: the current
+directory). It refuses to overwrite an existing `channel.yaml`, then writes:
+
+- `channel.yaml`: the index skeleton — the channel name and an empty
+  `repositories` list — carrying the signing key's fingerprint in a comment.
+  It parses with `gb channel check` as it stands.
+- `.keys/NAME.pem`: a freshly generated ECDSA P-256 private signing key, mode
+  `0600`. A `.gitignore` excluding `.keys/` is written (or extended), so the
+  private key is never committed.
+- `keys/<fingerprint>.pem`: the matching public key, published with the index
+  as every channel repository does.
+- `README.md`: a skeleton explaining how to add a repository and release a
+  step.
+
+The command runs without a gbserver; it is what a channel maintainer starts
+from.
+
 ### Signing
 
 The signature covers the canonical JSON form of the parsed index, so a
