@@ -83,6 +83,7 @@ _SUBCOMMANDS = [
     ("template", "describe"),
     ("step", "list"),
     ("step", "describe"),
+    ("step", "init"),
     ("auth", "login"),
     ("secret", "list"),
     ("secret", "get"),
