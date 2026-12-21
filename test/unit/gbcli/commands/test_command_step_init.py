@@ -115,9 +115,13 @@ def test_with_workflow_writes_the_release_workflow(tmp_path: Path) -> None:
     run = "\n".join(step.get("run", "") for step in steps)
     assert f'gb step check "$GITHUB_WORKSPACE" "{_STEP}"' in run
     assert f'gb step release "$GITHUB_WORKSPACE" "{_STEP}"' in run
-    # Tags or manual dispatch.
-    assert "tags" in data[True]["push"]
+    # Marker tags or manual dispatch: the trigger is the plain v* form,
+    # never the <step>/v<version> release tags gb step release creates (a
+    # run on one of those would fail the check with "tag already exists").
+    assert data[True]["push"]["tags"] == ["v*"]
     assert "workflow_dispatch" in data[True]
+    assert "<step>/v<version>" in text
+    assert "marker tag" in text
     # No secret value in the file: only the secret's name is referenced.
     assert "${{ secrets.GB_STEP_RELEASE_KEY }}" in text
     for secret in ("BEGIN PRIVATE KEY", "BEGIN EC PRIVATE KEY", "-----BEGIN"):

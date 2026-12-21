@@ -97,11 +97,15 @@ current directory), ready to be filled in and released. It writes:
 
 With `--with-workflow` it also writes `.github/workflows/step-release.yml`
 under `DIR`, a GitHub Actions workflow that runs `gb step check` and
-`gb step release` when a tag is pushed or on manual dispatch, pushes the
-release tag the release creates and uploads the signed record as an
-artifact. The workflow holds no secret itself: it reads the PEM private
-key that signs the record from the repository's `GB_STEP_RELEASE_KEY`
-secret.
+`gb step release` when a `v*` marker tag is pushed (`v1`, `v2`, ...) or on
+manual dispatch, pushes the release tag the release creates and uploads
+the signed record as an artifact. The trigger is deliberately the plain
+`v*` form, never the release tags themselves: `gb step release` creates
+`<step>/v<version>` tags, and a run on one of those would fail
+`gb step check` with "tag already exists" (the check requires the release
+tag not to exist yet). The workflow holds no secret itself: it reads the
+PEM private key that signs the record from the repository's
+`GB_STEP_RELEASE_KEY` secret.
 
 The command refuses to overwrite anything that already exists, and runs
 without a gbserver.
