@@ -349,7 +349,7 @@ def fetch_step_release(
             store.fetch(
                 repo_uri,
                 checked.commit,
-                locations=_candidates(repository.uri, mirrors),
+                locations=[fetch_uri(c) for c in _candidates(repository.uri, mirrors)],
             )
             record = verify_step_release(
                 record_json,
