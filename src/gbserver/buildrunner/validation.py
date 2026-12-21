@@ -14,6 +14,7 @@ from pathlib import Path
 import yaml
 from git import List, Optional
 
+from gbcommon.uri.space import SpaceURI
 from gbserver.build.build import Build
 from gbserver.build.buildrun import BuildRun
 from gbserver.build.space import Space
@@ -184,50 +185,55 @@ class BuildValidation:
         """
         dry_run = validation_type is BuildValidateRequestType.DYNAMIC
         errors = GBValidationErrors()
-        try:
-            if space_or_name:
-                assert (
-                    space_uri == ""
-                ), "Only one of 'space_or_name' or 'space_uri' can be specified"
-            if isinstance(space_or_name, Space):
-                space = space_or_name
-            else:
-                if (
-                    space_or_name
-                ):  # A space name at this point, so get the space URI from the db.
-                    space_storage: IStoredSpaceStorage = (
-                        get_admin_storage().space_storage
-                    )
-
-                    stored_space = space_storage.get_by_name(space_or_name)
-                    if stored_space is None:
-                        raise ValueError(
-                            f"Space '{space_or_name}' not found in space storage"
-                        )
-                    space = create_space(stored_space, username=username)
+        # The recipe the build this validation creates installs applies to
+        # that build only: the scope removes it when the validation is done,
+        # so nothing that later resolves a channel step on this thread
+        # inherits it.
+        with SpaceURI.build_recipe_scope():
+            try:
+                if space_or_name:
+                    assert (
+                        space_uri == ""
+                    ), "Only one of 'space_or_name' or 'space_uri' can be specified"
+                if isinstance(space_or_name, Space):
+                    space = space_or_name
                 else:
-                    space = Space(uri=space_uri, username=username)
-            logger.info("using Space with uri: %s", space.uristr)
-            BuildValidation.__create_space_and_build(
-                build_archive=build_archive,
-                space=space,
-                username=username,
-                targets=targets,
-                force_fetch=True,
-                dry_run=dry_run,
-            )
-        except GBValidationErrorsException as gbe:
-            gbe_errors = gbe.errors
-            assert isinstance(gbe_errors, GBValidationErrors)
-            errors.add(err=gbe_errors)
-        except Exception as e:
-            curr_val_err = gather_val_errors_from_exception(e)
-            if curr_val_err is None:
-                logger.error("%s", traceback.format_exc())
-                logger.error("failed to validate the build, error: %s", e)
-                errors.add(err=e)
-            else:
-                errors.add(err=curr_val_err)
+                    if (
+                        space_or_name
+                    ):  # A space name at this point, so get the space URI from the db.
+                        space_storage: IStoredSpaceStorage = (
+                            get_admin_storage().space_storage
+                        )
+
+                        stored_space = space_storage.get_by_name(space_or_name)
+                        if stored_space is None:
+                            raise ValueError(
+                                f"Space '{space_or_name}' not found in space storage"
+                            )
+                        space = create_space(stored_space, username=username)
+                    else:
+                        space = Space(uri=space_uri, username=username)
+                logger.info("using Space with uri: %s", space.uristr)
+                BuildValidation.__create_space_and_build(
+                    build_archive=build_archive,
+                    space=space,
+                    username=username,
+                    targets=targets,
+                    force_fetch=True,
+                    dry_run=dry_run,
+                )
+            except GBValidationErrorsException as gbe:
+                gbe_errors = gbe.errors
+                assert isinstance(gbe_errors, GBValidationErrors)
+                errors.add(err=gbe_errors)
+            except Exception as e:
+                curr_val_err = gather_val_errors_from_exception(e)
+                if curr_val_err is None:
+                    logger.error("%s", traceback.format_exc())
+                    logger.error("failed to validate the build, error: %s", e)
+                    errors.add(err=e)
+                else:
+                    errors.add(err=curr_val_err)
         return errors
 
     @staticmethod

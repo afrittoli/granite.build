@@ -21,9 +21,7 @@ a redirect to public PyPI.
 | `public-git` | `github.com` | <http://127.0.0.1:3001/> | 3000 | `demo-admin` (password in `.state/forgejo-admin-password`) |
 | `internal-git` | an internal git host | <http://127.0.0.1:3002/> | 3000 | `demo-admin` (same password) |
 | `public-pypi` | PyPI | <http://127.0.0.1:8081/simple/> | 8080 | `demo:demo` |
-| `internal-pypi` | an internal Python index | <http://127.0.0.1:8082/simple/> | 8080 | `demo:demo` |
 | `public-oci` | a public OCI registry | <http://127.0.0.1:5001/v2/> | 5000 | anonymous |
-| `internal-oci` | an internal OCI registry | <http://127.0.0.1:5002/v2/> | 5000 | anonymous |
 
 Both git hosts use Forgejo 11 with SQLite, `INSTALL_LOCK`, registration and
 Actions disabled, and no mailer. Their `ROOT_URL` is
@@ -53,16 +51,14 @@ Generated state lives in `.state/` (git-ignored):
 
 - `forgejo-admin-password`: the `demo-admin` password, shared by both hosts.
 - `public-git.token`, `internal-git.token`: API tokens for `demo-admin`.
-- `public-pypi/`, `internal-pypi/`: bind-mounted `/data` for each index,
+- `public-pypi/`: bind-mounted `/data` for the index,
   including its `.htpasswd` and `packages/` directory.
-- `keys/`: EC P-256 signing keys (`acme-ci`, `granite-ci`, `org-security`,
-  `mallory`), each `<name>.key` (PKCS#8 PEM, mode 0600) and `<name>.pub`
-  (SPKI PEM).
+- `keys/`: EC P-256 signing keys (`acme-ci`, `granite-ci`), each `<name>.key`
+  (PKCS#8 PEM, mode 0600) and `<name>.pub` (SPKI PEM).
 
 Organisations created by `demo-up`:
 
-- `public-git`: `acme`, `granite`, `community`
-- `internal-git`: `mirrors`, `security`, `platform`
+- `public-git`: `acme`, `granite`
 
 ## Step release and channels
 

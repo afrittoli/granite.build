@@ -65,17 +65,12 @@ class Recipe:
             (``<channel>:<step>@<major>``).
         sha256: The hex digest of the ``recipe.yaml`` bytes the server read;
             empty for a recipe no file backs (a test fixture).
-        source: Where the recipe came from, ``local`` (a ``recipe.yaml``
-            submitted with the build) or ``pinned`` (a recipe pinned from a
-            repository); lineage and the ``catalogue_local_recipes`` setting
-            read it.
     """
 
     name: str
     description: str
     requirements: Dict[str, str] = field(default_factory=dict)
     sha256: str = ""
-    source: str = "local"
 
 
 def _parse_requirements(recipe: str, raw: Any) -> Dict[str, str]:
@@ -304,9 +299,9 @@ def local_recipe_refusal(recipe: Recipe) -> Optional[str]:
     """The refusal for a local recipe under ``refuse``, or None.
 
     ``catalogue_local_recipes: refuse`` turns local recipes off: a
-    ``recipe.yaml`` submitted with the build is unpinned content, so a build
-    that carries one is refused when it is validated.  A recipe pinned from a
-    repository and a build without a recipe are not affected.
+    ``recipe.yaml`` is content the build's client submits with the build
+    archive, so a build that carries one is refused when it is validated.
+    A build without a recipe is not affected.
 
     Args:
         recipe: The build's recipe.
@@ -318,10 +313,8 @@ def local_recipe_refusal(recipe: Recipe) -> Optional[str]:
 
     if catalogue_settings().catalogue_local_recipes != "refuse":
         return None
-    if recipe.source != "local":
-        return None
     return (
         f"recipe {recipe.name}: local recipes are turned off on this server "
-        "(catalogue_local_recipes: refuse); use a recipe pinned from a "
-        "repository"
+        "(catalogue_local_recipes: refuse); submit the build without a "
+        "recipe.yaml"
     )

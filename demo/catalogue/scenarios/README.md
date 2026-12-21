@@ -16,12 +16,9 @@ recipe locked to the channel's releases.
 - A demo gbserver. The scripts start it with `bin/demo-server start` when it is
   not running. It listens on `127.0.0.1:8091`, keeps its home, data and
   catalogue store under `.state/server`, and never touches another gbserver.
-  Its settings trust the demo keys `acme-ci` and `granite-ci`, read release
-  records from the records repositories, allow catalogues from `localhost`
-  only, and fail a build whose catalogue does not verify. It is a development
-  server (`development_server: true`), and it accepts the acme channel with a
-  gate that auto-admits the 1.x releases and holds every new major for an
-  approval.
+  Its settings accept the acme channel, with a gate that auto-admits the 1.x
+  releases and holds every new major for an approval; the legacy space-steps
+  path and local recipes stay allowed.
 - The CLI of this checkout (`bin/gb`) with its own config dir, `.state/cli`.
   Set `GB_PYTHON` to a Python that has the project installed, or keep a
   `.venv` at the repository root.

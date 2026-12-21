@@ -471,6 +471,65 @@ def test_recipe_then_space_setup_keeps_the_lock(subscribed, tmp_path):
     assert "test withdrawal: the major is held back" in str(refused.value)
 
 
+# ── the build scope: a recipe must not outlive its build ─────────────────────
+
+
+def test_the_build_scope_starts_with_no_recipe(subscribed):
+    """The scope clears whatever a previous build left on the thread."""
+    channel = _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+    SpaceURI.set_recipe_channels({ref: "==2.3.0"}, {})
+
+    with SpaceURI.build_recipe_scope():
+        assert SpaceURI.current_recipe_channels() == ({}, {})
+
+
+def test_the_build_scope_clears_the_recipe_when_the_build_ends(subscribed):
+    """A resolution after the scope cannot inherit the finished build's recipe.
+
+    ``set_baseuris`` must not clear the recipe (a space set up after the
+    recipe is a live build's, see the recipe-then-space test above), so the
+    guard is the scope the server's build entry points run in: when the
+    build is done, the scope removes its recipe, and code that later
+    resolves a channel step on the same thread (a future endpoint outside
+    a Build) resolves freely instead of silently applying the finished
+    build's requirement or lock.
+    """
+    channel = _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+
+    with SpaceURI.build_recipe_scope():
+        SpaceURI.set_recipe_channels({ref: "==2.3.0"}, {})
+        assert _marker(_resolve(f"space://steps/{ref}")) == f"{STEP}:2.3.0"
+
+    assert SpaceURI.current_recipe_channels() == ({}, {})
+    # Without the recipe, the newest candidate wins again.
+    assert _marker(_resolve(f"space://steps/{ref}")) == f"{STEP}:2.4.1"
+
+
+def test_the_build_scope_covers_the_recipe_then_space_order(subscribed, tmp_path):
+    """Inside the scope, a space set up after the recipe keeps its lock.
+
+    The scope ends with the build, not with the space: a second Space
+    constructed mid-build (set_baseuris) still leaves the build's lock in
+    force, and the withdrawal it pins is still named.
+    """
+    _step, channel, settings, _pool = subscribed
+    build_dir, ref = _withdrawn_lock_build(subscribed, tmp_path)
+
+    with override_catalogue_settings(settings):
+        with SpaceURI.build_recipe_scope():
+            install_recipe(build_dir)
+            # The space is set up only now, after the recipe was installed.
+            _base(subscribed)
+            with pytest.raises(
+                ValueError, match=r"the locked eval/score 2\.3\.0 is withdrawn"
+            ):
+                _resolve(f"space://steps/{ref}")
+
+    assert SpaceURI.current_recipe_channels() == ({}, {})
+
+
 # ── the endpoint ``gb recipe lock`` calls ────────────────────────────────────
 
 

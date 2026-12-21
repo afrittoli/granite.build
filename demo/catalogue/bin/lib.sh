@@ -26,9 +26,7 @@ gb_cli() {
 PUBLIC_GIT_URL='http://127.0.0.1:3001'
 INTERNAL_GIT_URL='http://127.0.0.1:3002'
 PUBLIC_PYPI_URL='http://127.0.0.1:8081'
-INTERNAL_PYPI_URL='http://127.0.0.1:8082'
 PUBLIC_OCI_URL='http://127.0.0.1:5001'
-INTERNAL_OCI_URL='http://127.0.0.1:5002'
 
 log() { printf '[demo] %s\n' "$*" >&2; }
 
@@ -40,9 +38,7 @@ service_url() {
     public-git)    printf '%s\n' "$PUBLIC_GIT_URL" ;;
     internal-git)  printf '%s\n' "$INTERNAL_GIT_URL" ;;
     public-pypi)   printf '%s\n' "$PUBLIC_PYPI_URL" ;;
-    internal-pypi) printf '%s\n' "$INTERNAL_PYPI_URL" ;;
     public-oci)    printf '%s\n' "$PUBLIC_OCI_URL" ;;
-    internal-oci)  printf '%s\n' "$INTERNAL_OCI_URL" ;;
     *)
       printf '[demo] error: unknown service %s\n' "${1:-}" >&2
       return 1
@@ -137,23 +133,6 @@ import sys
 from pathlib import Path
 
 print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())
-PY
-}
-
-# catalogue_field ROOT FIELD -- print a field (name, version) of catalogue.yaml.
-# Uses the catalogue loader so the value is validated exactly as releases see it.
-catalogue_field() {
-  local root=${1:?catalogue root required}
-  local field=${2:?field required}
-
-  gb_python - "$root" "$field" <<'PY'
-import sys
-from pathlib import Path
-
-from gbcommon.catalogue.release import load_catalogue
-
-manifest = load_catalogue(Path(sys.argv[1]))
-print(getattr(manifest, sys.argv[2]))
 PY
 }
 

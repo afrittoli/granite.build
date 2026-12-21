@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional, Self, Union
 
+from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
 from gbcommon.uri.utils import get_artifact_type
 from gbserver.build.build import Build
@@ -392,103 +393,114 @@ class BuildRunner(AbstractBuildRunner):
 
         event_q: Queue[Event] = Queue()
 
-        try:
-
+        # The recipe the build installs applies to this build only: the
+        # scope removes it when the build is done, so nothing that later
+        # resolves a channel step on this thread inherits it.
+        with SpaceURI.build_recipe_scope():
             try:
-                space = self.__get_build_space(stored_build)
-            except ValueError as e:
+                try:
+                    space = self.__get_build_space(stored_build)
+                except ValueError as e:
+                    err_stack = traceback.format_exc()
+                    logger.error("build %s invalid: %s", build_id, e)
+                    logger.debug("%s", err_stack)
+                    self.__update_stored_build_status(
+                        status=Status.INVALID, failure_reason=str(e)
+                    )
+                    self.build_message_logger.error(
+                        markdown=f"build `{build_id}` status `{self.stored_build.status}`, error: {e}"
+                    )
+                    return
+
+                workspace_dir = self.workspace_dir / WORKSPACE_BUILDS_DIR
+                workspace_dir.mkdir(
+                    mode=DEFAULT_DIR_PERMS, parents=True, exist_ok=True
+                )
+
+                if not self.__setup(space):  # type: ignore[arg-type]
+                    return  # Log messages were issued.
+
+                build_dir = Path(tempfile.mkdtemp()) / build_id
+                if not self.__extract_build_archive(stored_build, build_dir):
+                    return  # Marked INVALID; log messages were issued.
+
+                build = Build(
+                    build_dir=build_dir,
+                    space=space,
+                    build_id=build_id,
+                    username=stored_build.username,
+                    workspace_dir=workspace_dir,
+                    event_q=event_q,
+                    targets=stored_build.targets,  # re-run all targets of the build
+                    force_fetch=True,
+                    target_already_run_fn=(
+                        self.__is_target_already_run
+                        if self.stored_build.get_build_config().retries.target_reuse_enabled
+                        and self.__has_reusable_prior_runs()
+                        else None
+                    ),
+                    # A restart serves the recipe's lock entries its first run
+                    # read from the archive, the same way: from server-side
+                    # storage, never from the client-controlled archive again.
+                    recorded_lock=self.stored_build.recipe_lock or None,
+                )
+
+                if build.val_errors and not build.val_errors.is_valid(
+                    check_warnings=True
+                ):
+                    self.build_message_logger.warning(str(build.val_errors))
+
+                self.__record_recipe_lock(build_dir)
+
+                lineage_body = STARTING_BUILD_MESSAGE.format(
+                    build_status_link=get_build_status_link(build_id)
+                )
+                self.build_message_logger.info(lineage_body)
+
+                build_run = BuildRun(build=build, event_q=event_q)
+                assert build_run.id == build_id
+                self.build_run = build_run
+                logger.info("starting the build: %s", build_id)
+                build_task = asyncio.create_task(build_run.run_and_wait())
+
+                # Create the monitoring task after the build_run to allow it to make
+                # enough progress so that event monitoring, cancellation checking all work.
+                event_monitoring_task = asyncio.create_task(
+                    self.__worker_task(event_q=event_q, build_id=build_id)
+                )
+
+                try:
+                    await build_task
+                except asyncio.CancelledError:
+                    pass
+
+                self.build_run = None
+
+                self.stop_event.set()
+                await event_monitoring_task
+
+                logger.info("Build %s finished", build_id)
+
+            except Exception as e:
                 err_stack = traceback.format_exc()
-                logger.error("build %s invalid: %s", build_id, e)
+                # Concise reason at ERROR; full traceback (which otherwise reads like
+                # an uncaught crash) at DEBUG. PR keeps the stack in its <details>.
+                reason = format_failure_reason(e)
+                logger.error("build %s failed: %s", build_id, reason)
                 logger.debug("%s", err_stack)
-                self.__update_stored_build_status(
-                    status=Status.INVALID, failure_reason=str(e)
+                if not stored_build.status.is_finished():
+                    logger.info(
+                        "updating build status to failed for build %s",
+                        stored_build.uuid,
+                    )
+                    self.__update_stored_build_status(
+                        status=Status.FAILED, failure_reason=reason
+                    )
+                markdown = (
+                    f"build `{build_id}` status `{self.stored_build.status}`, "
+                    f"error: {reason}"
                 )
-                self.build_message_logger.error(
-                    markdown=f"build `{build_id}` status `{self.stored_build.status}`, error: {e}"
-                )
-                return
-
-            workspace_dir = self.workspace_dir / WORKSPACE_BUILDS_DIR
-            workspace_dir.mkdir(mode=DEFAULT_DIR_PERMS, parents=True, exist_ok=True)
-
-            if not self.__setup(space):  # type: ignore[arg-type]
-                return  # Log messages were issued.
-
-            build_dir = Path(tempfile.mkdtemp()) / build_id
-            if not self.__extract_build_archive(stored_build, build_dir):
-                return  # Marked INVALID; log messages were issued.
-
-            build = Build(
-                build_dir=build_dir,
-                space=space,
-                build_id=build_id,
-                username=stored_build.username,
-                workspace_dir=workspace_dir,
-                event_q=event_q,
-                targets=stored_build.targets,  # re-run all targets of the build
-                force_fetch=True,
-                target_already_run_fn=(
-                    self.__is_target_already_run
-                    if self.stored_build.get_build_config().retries.target_reuse_enabled
-                    and self.__has_reusable_prior_runs()
-                    else None
-                ),
-                # A restart serves the recipe's lock entries its first run
-                # read from the archive, the same way: from server-side
-                # storage, never from the client-controlled archive again.
-                recorded_lock=self.stored_build.recipe_lock or None,
-            )
-
-            if build.val_errors and not build.val_errors.is_valid(check_warnings=True):
-                self.build_message_logger.warning(str(build.val_errors))
-
-            self.__record_recipe_lock(build_dir)
-
-            lineage_body = STARTING_BUILD_MESSAGE.format(
-                build_status_link=get_build_status_link(build_id)
-            )
-            self.build_message_logger.info(lineage_body)
-
-            build_run = BuildRun(build=build, event_q=event_q)
-            assert build_run.id == build_id
-            self.build_run = build_run
-            logger.info("starting the build: %s", build_id)
-            build_task = asyncio.create_task(build_run.run_and_wait())
-
-            # Create the monitoring task after the build_run to allow it to make
-            # enough progress so that event monitoring, cancellation checking all work.
-            event_monitoring_task = asyncio.create_task(
-                self.__worker_task(event_q=event_q, build_id=build_id)
-            )
-
-            try:
-                await build_task
-            except asyncio.CancelledError:
-                pass
-
-            self.build_run = None
-
-            self.stop_event.set()
-            await event_monitoring_task
-
-            logger.info("Build %s finished", build_id)
-
-        except Exception as e:
-            err_stack = traceback.format_exc()
-            # Concise reason at ERROR; full traceback (which otherwise reads like
-            # an uncaught crash) at DEBUG. PR keeps the stack in its <details>.
-            reason = format_failure_reason(e)
-            logger.error("build %s failed: %s", build_id, reason)
-            logger.debug("%s", err_stack)
-            if not stored_build.status.is_finished():
-                logger.info(
-                    "updating build status to failed for build %s", stored_build.uuid
-                )
-                self.__update_stored_build_status(
-                    status=Status.FAILED, failure_reason=reason
-                )
-            markdown = f"build `{build_id}` status `{self.stored_build.status}`, error: {reason}"
-            self.build_message_logger.error(markdown=markdown)
+                self.build_message_logger.error(markdown=markdown)
 
     def __setup(self: Self, space: Space):
         """Do any setup prior to actually running the build.  This includes

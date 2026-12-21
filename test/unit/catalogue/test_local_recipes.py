@@ -4,15 +4,13 @@
 
 """Local recipes can be turned off on a server (RCP-L).
 
-A ``recipe.yaml`` submitted with the build archive is unpinned content, so
-two different local recipes of one name look the same in lineage; lineage
-now carries the sha256 of the recipe's bytes, and the
-``catalogue_local_recipes`` setting lets a server refuse a local recipe
-while a recipe pinned from a repository and a build without a recipe stay
-allowed.
+A ``recipe.yaml`` submitted with the build archive is content the build's
+client controls, so two different local recipes of one name look the same
+in lineage; lineage now carries the sha256 of the recipe's bytes, and the
+``catalogue_local_recipes`` setting lets a server refuse a local recipe,
+while a build without a recipe stays allowed.
 """
 
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -32,7 +30,7 @@ pytestmark = pytest.mark.standalone
 
 REFUSAL = (
     "recipe eval-smoke: local recipes are turned off on this server "
-    "(catalogue_local_recipes: refuse); use a recipe pinned from a repository"
+    "(catalogue_local_recipes: refuse); submit the build without a recipe.yaml"
 )
 
 
@@ -55,19 +53,11 @@ def _recipe_doc() -> dict:
 
 
 def test_refuse_rejects_a_local_recipe():
-    """Under refuse, a local recipe gets the pin-it-from-a-repository error."""
+    """Under refuse, a local recipe gets the refusal."""
     recipe = parse_recipe(_recipe_doc())
     settings = GBServerDeploymentSettings(catalogue_local_recipes="refuse")
     with override_catalogue_settings(settings):
         assert local_recipe_refusal(recipe) == REFUSAL
-
-
-def test_refuse_allows_a_recipe_pinned_from_a_repository():
-    """Under refuse, a recipe pinned from a repository is not refused."""
-    recipe = replace(parse_recipe(_recipe_doc()), source="pinned")
-    settings = GBServerDeploymentSettings(catalogue_local_recipes="refuse")
-    with override_catalogue_settings(settings):
-        assert local_recipe_refusal(recipe) is None
 
 
 def test_allow_keeps_local_recipes():

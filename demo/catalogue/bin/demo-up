@@ -23,7 +23,6 @@ main() {
 
   ensure_state_dirs
   ensure_htpasswd public-pypi
-  ensure_htpasswd internal-pypi
 
   log "starting containers"
   "${COMPOSE[@]}" up -d
@@ -36,8 +35,7 @@ main() {
   ensure_token public-git
   ensure_token internal-git
 
-  ensure_orgs public-git acme granite community
-  ensure_orgs internal-git mirrors security platform
+  ensure_orgs public-git acme granite
 
   ensure_signing_keys
 
@@ -49,7 +47,7 @@ ensure_state_dirs() {
   chmod 0700 "$STATE_DIR" "$STATE_DIR/keys"
 
   local svc
-  for svc in public-pypi internal-pypi; do
+  for svc in public-pypi; do
     mkdir -p "$STATE_DIR/$svc/packages"
     chmod 0755 "$STATE_DIR/$svc"
     # The container may run as an unprivileged user; uploads land here.
@@ -221,7 +219,7 @@ ensure_key() {
 
 ensure_signing_keys() {
   local name
-  for name in acme-ci granite-ci org-security mallory; do
+  for name in acme-ci granite-ci; do
     ensure_key "$name"
   done
 }
@@ -233,11 +231,9 @@ wait_for_services() {
 
   log "waiting for pypiserver (up to 120s each)"
   wait_http "http://$DEMO_USER:$DEMO_PASSWORD@${PUBLIC_PYPI_URL#*://}/simple/" 120
-  wait_http "http://$DEMO_USER:$DEMO_PASSWORD@${INTERNAL_PYPI_URL#*://}/simple/" 120
 
   log "waiting for zot (up to 120s each)"
   wait_http "$(service_url public-oci)/v2/" 120
-  wait_http "$(service_url internal-oci)/v2/" 120
 }
 
 print_summary() {
@@ -246,9 +242,7 @@ print_summary() {
   printf '%-14s %-30s %s\n' 'public-git' "$PUBLIC_GIT_URL/" 'github.com'
   printf '%-14s %-30s %s\n' 'internal-git' "$INTERNAL_GIT_URL/" 'internal git host'
   printf '%-14s %-30s %s\n' 'public-pypi' "$PUBLIC_PYPI_URL/simple/" 'PyPI'
-  printf '%-14s %-30s %s\n' 'internal-pypi' "$INTERNAL_PYPI_URL/simple/" 'internal Python index'
   printf '%-14s %-30s %s\n' 'public-oci' "$PUBLIC_OCI_URL/v2/" 'public OCI registry'
-  printf '%-14s %-30s %s\n' 'internal-oci' "$INTERNAL_OCI_URL/v2/" 'internal OCI registry'
   printf '\n'
   printf 'Forgejo admin:    %s (password: %s/forgejo-admin-password)\n' \
     "$FORGEJO_ADMIN" "$STATE_DIR"

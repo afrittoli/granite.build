@@ -1,22 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# demo-server start|stop|status|restart|store-dir|clear-store -- a standalone
-# gbserver for the catalogue scenarios, on its own port and with its own home
+# demo-server start|stop|status|restart|url|space-dir|store-dir|clear-store -- a standalone
+# gbserver for the channel scenarios, on its own port and with its own home
 # and data dirs, so it never touches a gbserver you run for other work.
 #
-# The server trusts the demo CI keys (acme-ci, granite-ci), reads release
-# records from the records repos, and allows catalogues from localhost only.
-# Catalogues are fetched over git+file from bare mirrors of the public demo git
-# host (kept under .state/git by the scenarios): the demo git host speaks plain
-# HTTP, and the server fetches git over https, ssh or file.
-#
-# DEMO_SERVER_PROFILE selects a server under .state: "development" (the
-# default) accepts file:// catalogues, branch pins and --with-step overrides;
-# "production" sets development_server: false and refuses them, and turns the
-# space-steps path off too (catalogue_space_steps: refuse), so every step of a
-# build comes from a pinned catalogue or the builtins. Each profile has its
-# own port, home, data, store and space.
+# The server accepts the acme channel and fetches its index over git+file
+# from the git repository the scenarios publish under .state/git (the demo
+# git host speaks plain HTTP, and the server fetches git over https, ssh or
+# file). The legacy space-steps path and local recipes stay allowed: the
+# scenarios build with a qualified channel reference and a recipe.
 #
 # Everything it writes is under .state (git-ignored).
 set -euo pipefail
@@ -24,96 +17,28 @@ set -euo pipefail
 # shellcheck source=lib.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 
-SERVER_PROFILE=${DEMO_SERVER_PROFILE:-development}
-case "$SERVER_PROFILE" in
-  development)
-    SERVER_PORT=${DEMO_SERVER_PORT:-8091}
-    SERVER_DIR="$STATE_DIR/server"
-    DEVELOPMENT_SERVER=true
-    CATALOGUE_REQUIRE_APPROVAL=false
-    CATALOGUE_SPACE_STEPS=allow
-    CATALOGUE_LOCAL_RECIPES=allow
-    ;;
-  production)
-    SERVER_PORT=${DEMO_SERVER_PORT_PRODUCTION:-8092}
-    SERVER_DIR="$STATE_DIR/server-production"
-    DEVELOPMENT_SERVER=false
-    CATALOGUE_REQUIRE_APPROVAL=true
-    # Only the production profile refuses the space-steps path: every step of
-    # a build must name a pinned catalogue (qualified reference) or be a
-    # builtin.
-    CATALOGUE_SPACE_STEPS=refuse
-    # Both profiles allow local recipes: a recipe.yaml submitted with the
-    # build archive (the demo recipe repo is seeded but not read yet).
-    CATALOGUE_LOCAL_RECIPES=allow
-    ;;
-  *)
-    die "unknown DEMO_SERVER_PROFILE: $SERVER_PROFILE (development or production)"
-    ;;
-esac
+SERVER_PORT=${DEMO_SERVER_PORT:-8091}
+SERVER_DIR="$STATE_DIR/server"
 SERVER_URL="http://127.0.0.1:$SERVER_PORT"
 PID_FILE="$SERVER_DIR/gbserver.pid"
 LOG_FILE="$SERVER_DIR/gbserver.log"
 SPACE_DIR="$SERVER_DIR/space"
 DEPLOYMENT="$SERVER_DIR/deployment.yaml"
 
-# write_deployment -- the server's catalogue settings.  Paths are written at
+# write_deployment -- the server's channel settings.  Paths are written at
 # run time under .state, never committed.
-# Each signer is trusted only for releases whose signed source is one of its
-# sources (the repos on the public demo git host that release-job releases
-# from).  The community entry is a copy of acme's steps. The server expects its
-# releases to be signed by acme-ci; scenario 5 signs one with the mallory key,
-# which no signer entry trusts for that source.
-#
-# Only the production profile lists catalogue_mirrors: their locations are the
-# internal git host over git+http (accepted because 127.0.0.1 is loopback),
-# where bin/seed-repos and bin/promote mirror the public repos (the community
-# repo exists only as a local bare mirror under .state, so it is not mirrored).
-# The plain-http approvals and mirrors are demo-only: loopback, no transport
-# authentication.
-# The development profile fetches the git+file bare mirrors under .state
-# directly: a file: mirror location is refused at configuration time.
-# The approval sources follow the same split: the production profile reads
-# security/approvals from the internal git host over git+http (where bin/promote
-# records approvals; the repository is public, so the server needs no credential
-# to read it), the development profile from the git+file bare mirror under
-# .state.
-#
-# Both profiles accept the acme channel: its index is the copy
+# The server accepts the acme channel: its index is the copy
 # bin/step-release-job signs into .state/channels/acme, which the scenarios
 # publish as the git repository at .state/git/channels/acme.git (carrying the
 # channel's public keys) before they refresh it.  The signing key is the acme
-# CI key, so the accepted fingerprint is computed from it here.  The gate
-# auto-admits the 1.x releases and holds every new major for an approval
-# (gb channel approve), the story scenario 22 shows.
-#
-# The production profile also accepts acme/eval-steps pinned by its public
-# source URI (git+http, loopback only), the form scenario 06 pins: the mirrors
-# match such a pin by source, but the signers' and approvers' catalogues and the
-# record sources match the pin's uri exactly, so they list the public URI too.
-# The pin's own host is never fetched - a mirrored pin is served from its
-# catalogue_mirrors locations only - and it is loopback like the internal host
-# (both 127.0.0.1), so it stays in catalogue_allowed_hosts.
-#
-# Scenario 06 also pins the same catalogue through the internal PyPI and OCI
-# mirrors (steps d and e).  A pypi or oci pin's identity uri is its uri without
-# the ==version or @digest, so the signers' and approvers' catalogues list the
-# mirror URIs in that form.  The wheel carries its own signed release record
-# and the OCI artifact serves record and approval from its referrers (both
-# pushed by bin/promote), so no record sources are configured for them; but a
-# pypi pin has no referrers, so its identity uri lists the approval sources
-# the git entries use (the internal approvals repo).
+# CI key bin/demo-up generates per run, so the accepted fingerprint is
+# computed from it here.  The gate auto-admits the 1.x releases and holds
+# every new major for an approval (gb channel approve), the story scenario 22
+# shows.
 write_deployment() {
   local out=${1:-$DEPLOYMENT}
   mkdir -p "$SERVER_DIR"
   local git="$STATE_DIR/git"
-  local internal="${INTERNAL_GIT_URL#*://}"
-  local public_acme="git+http://${PUBLIC_GIT_URL#*://}/acme/eval-steps.git"
-  local allowed_hosts="[localhost]"
-  local approvals="git+file://$git/security/approvals.git"
-  local mirrors=""
-  local prod_scopes=""
-  local public_records=""
   # The fingerprint of the acme CI public key: the key allowed to sign the
   # acme channel index (bin/demo-up generates the pair per run).
   local acme_fingerprint
@@ -126,119 +51,8 @@ from gbcommon.catalogue.signing import public_key_fingerprint
 print(public_key_fingerprint(Path(sys.argv[1]).read_bytes()))
 PY
   )
-  if [[ "$SERVER_PROFILE" == "production" ]]; then
-    allowed_hosts="[localhost, 127.0.0.1]"
-    approvals="git+http://$internal/security/approvals.git"
-    # The identity uris of the internal PyPI package and OCI repository
-    # scenario 06 pins in steps d and e: the pin's uri without its ==version
-    # or @digest, the form signers, approvers and record sources match.
-    local public_pypi="pypi+$INTERNAL_PYPI_URL/simple/gb-catalogue-acme-eval"
-    local public_oci="oci://${INTERNAL_OCI_URL#*://}/mirrors/acme-eval-steps"
-    prod_scopes=$(cat <<EOF
-      - $public_acme
-      - $public_pypi
-      - $public_oci
-EOF
-)
-    mirrors=$(cat <<EOF
-catalogue_mirrors:
-  - source: $PUBLIC_GIT_URL/acme/eval-steps
-    locations:
-      - git+http://$internal/mirrors/acme-eval-steps.git
-  - source: $PUBLIC_GIT_URL/granite/core
-    locations:
-      - git+http://$internal/mirrors/granite-core.git
-EOF
-)
-    public_records=$(cat <<EOF
-  - uri: $public_acme
-    sources:
-      - kind: git
-        uri: git+file://$git/acme/eval-steps-releases.git
-    approval_sources:
-      - kind: git
-        uri: $approvals
-        path: approvals
-  - uri: $public_pypi
-    approval_sources:
-      - kind: git
-        uri: $approvals
-        path: approvals
-EOF
-)
-  fi
   cat >"$out" <<EOF
-catalogues_enabled: true
 catalogue_store_dir: $SERVER_DIR/store
-catalogue_allowed_hosts: $allowed_hosts
-catalogue_policy: fail
-catalogue_space_steps: $CATALOGUE_SPACE_STEPS
-catalogue_local_recipes: $CATALOGUE_LOCAL_RECIPES
-development_server: $DEVELOPMENT_SERVER
-catalogue_require_approval: $CATALOGUE_REQUIRE_APPROVAL
-catalogue_trusted_signers:
-  - name: acme-ci
-    public_key_file: $STATE_DIR/keys/acme-ci.pub
-    catalogues:
-      - git+file://$git/acme/eval-steps.git
-$prod_scopes
-      - git+file://$git/community/eval-steps.git
-    sources:
-      - $PUBLIC_GIT_URL/acme/eval-steps
-      - $PUBLIC_GIT_URL/community/eval-steps
-  - name: org-security
-    public_key_file: $STATE_DIR/keys/org-security.pub
-    catalogues:
-      - git+file://$git/acme/eval-steps.git
-$prod_scopes
-      - git+file://$git/community/eval-steps.git
-      - git+file://$git/granite/core.git
-    sources:
-      - $PUBLIC_GIT_URL/acme/eval-steps
-      - $PUBLIC_GIT_URL/community/eval-steps
-      - $PUBLIC_GIT_URL/granite/core
-# The production profile requires an approval of every release.  bin/promote
-# signs approvals with the org-security key, so org-security is the approver
-# (its key differs from the release signer's, which approval verification
-# requires), scoped like its trusted-signer entry.
-catalogue_approvers:
-  - name: org-security
-    public_key_file: $STATE_DIR/keys/org-security.pub
-    catalogues:
-      - git+file://$git/acme/eval-steps.git
-$prod_scopes
-      - git+file://$git/community/eval-steps.git
-      - git+file://$git/granite/core.git
-    sources:
-      - $PUBLIC_GIT_URL/acme/eval-steps
-      - $PUBLIC_GIT_URL/community/eval-steps
-      - $PUBLIC_GIT_URL/granite/core
-catalogue_record_sources:
-  - uri: git+file://$git/acme/eval-steps.git
-    sources:
-      - kind: git
-        uri: git+file://$git/acme/eval-steps-releases.git
-    approval_sources:
-      - kind: git
-        uri: $approvals
-        path: approvals
-$public_records
-  - uri: git+file://$git/granite/core.git
-    sources:
-      - kind: git
-        uri: git+file://$git/granite/core-releases.git
-    approval_sources:
-      - kind: git
-        uri: $approvals
-        path: approvals
-  - uri: git+file://$git/community/eval-steps.git
-    sources:
-      - kind: git
-        uri: git+file://$git/community/eval-steps-releases.git
-    approval_sources:
-      - kind: git
-        uri: $approvals
-        path: approvals
 accepted_channels:
   - name: acme
     uri: git+file://$git/channels/acme.git
@@ -247,15 +61,13 @@ accepted_channels:
     gate:
       auto_admit: ">=1,<2"
       manual_approval: true
-$mirrors
 EOF
 }
 
-# ensure_space -- the space the scenarios pin catalogues and subscribe to
-# channels in.  The scenarios rewrite its catalogues: list with bin/demo-pin.
+# ensure_space -- the space the scenarios subscribe to channels in.
 # The standalone server registers its space directory under the name "public"
 # (with the aliases "standalone" and "local"), and a build's channel pool keys
-# the space's subscription state by the name its space.yaml carries — so the
+# the space's subscription state by the name its space.yaml carries, so the
 # yaml must say "public" for gb space channels update and gb recipe lock (which
 # name the space by its registered name) and the builds to agree on one space.
 ensure_space() {
@@ -266,10 +78,9 @@ name: public
 secret_manager:
   type: local
   config: {}
-# Environments and monitors only: the toy steps come from catalogues.
+# Environments and monitors only: the toy steps come from the channel.
 base_uris:
   - file://$REPO_ROOT/configurations/assets
-catalogues: []
 EOF
     return 0
   fi
@@ -311,7 +122,7 @@ start() {
   write_deployment
   ensure_space
   mkdir -p "$SERVER_DIR/home" "$SERVER_DIR/data"
-  log "starting demo gbserver ($SERVER_PROFILE) at $SERVER_URL (log: $LOG_FILE)"
+  log "starting demo gbserver at $SERVER_URL (log: $LOG_FILE)"
   (
     cd "$REPO_ROOT"
     GB_HOME_DIR="$SERVER_DIR/home" \
@@ -352,11 +163,10 @@ case "${1:-}" in
   space-dir) echo "$SPACE_DIR" ;;
   store-dir) echo "$SERVER_DIR/store" ;;
   clear-store)
-    # Empty the profile's catalogue store: a tree left there by an earlier
-    # run is served with no fetch (and so no mirror location), and the
-    # scenarios assert where a pin was fetched from.  Only this directory is
-    # removed - never anything else under .state - and the server opens the
-    # store per request, so it needs no stop/start around it.
+    # Empty the server's channel store: a step tree left there by an earlier
+    # run is served with no fetch.  Only this directory is removed - never
+    # anything else under .state - and the server opens the store per
+    # request, so it needs no stop/start around it.
     rm -rf "$SERVER_DIR/store"
     log "cleared the catalogue store at $SERVER_DIR/store"
     ;;

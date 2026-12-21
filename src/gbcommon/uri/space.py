@@ -186,7 +186,11 @@ class SpaceURI(URI):
         pool, at the versions the index the space accepted offers, narrowed
         by the requirement the build's recipe states for the reference and
         pinned by its lock entry when it holds one (see
-        :meth:`set_recipe_channels`).
+        :meth:`set_recipe_channels`).  The recipe it reads is the one the
+        build that runs this resolution installed: every server path here
+        resolves inside a Build, and the entry points that run builds wrap
+        their work in :meth:`build_recipe_scope`, so a resolution outside a
+        build inherits no previous build's recipe.
 
         Args:
             uri_suffix: The scheme-stripped ``steps/...`` suffix.
@@ -604,6 +608,32 @@ class SpaceURI(URI):
             dict(getattr(cls._thread_local, "recipe_requirements", None) or {}),
             dict(getattr(cls._thread_local, "recipe_lock", None) or {}),
         )
+
+    @classmethod
+    @contextmanager
+    def build_recipe_scope(cls) -> Iterator[None]:
+        """Scope a build's recipe channel state to the build's lifetime.
+
+        Every server path that resolves a channel step runs inside a
+        :class:`~gbserver.build.build.Build`, whose creation installs the
+        build's recipe (or clears the state when it has none) before any
+        step resolves, and :meth:`set_baseuris` leaves the state alone so a
+        space (re)constructed after the recipe (the recipe-then-space
+        order) does not wipe a live build's lock.  The price is that the
+        state can outlive its build on a reused server thread: code that
+        resolved a qualified channel step outside a Build would silently
+        inherit the previous build's requirements and lock.  This scope
+        closes that gap: it clears the state on entry and on exit, so a
+        recipe is gone once the build that installed it is done.  The
+        server's build entry points (the build runner and build
+        validation) wrap their work in it; a future endpoint that resolves
+        channel steps without a Build must do the same.
+        """
+        cls.set_recipe_channels({}, {})
+        try:
+            yield
+        finally:
+            cls.set_recipe_channels({}, {})
 
     @classmethod
     def catalogue_lineage(cls, uristr: str) -> Optional[Dict]:
@@ -1696,7 +1726,9 @@ class SpaceURI(URI):
         # reported as a plain "no candidate" instead of naming the
         # withdrawal.  Only ``install_recipe``, which every build runs, sets
         # or clears them (a build without a recipe clears what a previous
-        # build left).
+        # build left), and ``build_recipe_scope`` removes them when the
+        # build is done, so the state cannot outlive its build on a reused
+        # server thread.
         cls._thread_local.channels = None
         cls._thread_local.catalogue_lineage = {}
         cls._thread_local.catalogue_step_dirs = {}
