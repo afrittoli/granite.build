@@ -117,9 +117,12 @@ _TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
 _REPOSITORY_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _SEMVER_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 _WHEEL_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
-#: Names never packaged from a channel repository's root: git metadata and
-#: the maintainer's private keys (``.keys/`` is gitignored, not absent).
-_CHANNEL_ROOT_EXCLUDED = frozenset({".git", ".keys"})
+#: Names never packaged from a channel repository's root: git metadata, the
+#: maintainer's private keys (``.keys/`` is gitignored, not absent), and the
+#: server's offered-versions state — an ``offered.json`` at a channel root is
+#: server state a refresh keeps outside the fetched tree and ignores there,
+#: so it is never published either.
+_CHANNEL_ROOT_EXCLUDED = frozenset({".git", ".keys", "offered.json"})
 
 
 class DistributionError(ValueError):
@@ -1158,8 +1161,9 @@ def build_channel_wheel(
     """Build a wheel that carries a channel index.
 
     The tree is the channel repository's — ``channel.yaml``, its signature
-    and the ``keys/`` it carries — minus git metadata and the maintainer's
-    private ``.keys/``, so the server unpacks it and verifies the index
+    and the ``keys/`` it carries — minus git metadata, the maintainer's
+    private ``.keys/`` and any ``offered.json`` (the server's own state,
+    never published), so the server unpacks it and verifies the index
     exactly as it does a git checkout.
 
     Args:
@@ -1874,9 +1878,9 @@ def build_channel_oci_layout(
     """Write an OCI image layout holding a channel index.
 
     The manifest has a config blob naming the channel and version and one
-    layer: the channel repository's tree (minus git metadata and the
-    maintainer's private ``.keys/``), whose ``channel.yaml.sig`` the server
-    verifies as usual.
+    layer: the channel repository's tree (minus git metadata, the
+    maintainer's private ``.keys/`` and any ``offered.json``, the server's
+    own state), whose ``channel.yaml.sig`` the server verifies as usual.
 
     Args:
         channel_root: The channel repository's root directory.

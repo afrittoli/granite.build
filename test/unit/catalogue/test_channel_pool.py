@@ -246,16 +246,16 @@ def test_a_range_entry_is_pinned_to_the_accepted_index(tmp_path: Path) -> None:
 def test_a_range_entry_without_a_pinned_list_fails_closed(tmp_path: Path) -> None:
     """A ``range:`` entry no pinned list backs is refused, never re-resolved.
 
-    An index tree cached without ``offered.json`` (a refresh by an older
-    server) must not fall back to resolving the range against the step
-    repository's live tags at lookup time.
+    An index identity cached without its offered-versions state (a refresh
+    by an older server) must not fall back to resolving the range against
+    the step repository's live tags at lookup time.
     """
     step = _step_repo(tmp_path, versions=("1.0.0",))
     pool, channel, _accepted_channel, cache = _pool(
         tmp_path, step, {"range": ">=1,<2"}, gate={"auto_admit": ">=1,<2"}
     )
     commit = cache.space_commit(SPACE, channel.name)
-    (cache.index_tree(channel.name, commit) / "offered.json").unlink()
+    cache._offered_path(channel.name, commit).unlink()
 
     with patch.object(
         channel_cache, "list_git_tags", side_effect=AssertionError("live tags")

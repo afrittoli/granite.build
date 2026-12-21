@@ -9,7 +9,7 @@ A space subscribes to the channels its space.yaml ``channels:`` lists; the
 server's :class:`~gbserver.catalogue.channel_cache.ChannelCache`.  A lookup
 offers the versions the channel's index carried at the index commit the
 space accepted — the entry's exact ``versions`` list, or the ``range:``
-resolution a refresh of that commit pinned beside the tree — that the
+resolution a refresh of that commit pinned as server state — that the
 channel's gate admitted and nobody withdrew, within the narrowing of the
 space's subscription; the requested major and the recipe's requirement
 (CH-4) narrow the choice further, and a lock entry
@@ -31,7 +31,6 @@ from gbserver.catalogue.channel_cache import (
     WITHDRAWN,
     ChannelCache,
     _carried_keys,
-    pinned_offered_versions,
 )
 from gbserver.catalogue.channel_fetch import (
     StepReleaseFetchError,
@@ -308,22 +307,26 @@ class ChannelPool:
     ) -> List[str]:
         """The versions the index offers for ``step``, ascending.
 
-        The list is read from the accepted index tree alone — the exact
-        ``versions`` of the index, or the ``range:`` resolution a refresh of
-        that commit pinned beside it — so a lookup never contacts the step
-        repository.  A repository the index does not distribute ``step``
-        from offers nothing; the lookup then reports no candidate.
+        The list is read from the server's pinned state for the accepted
+        index identity — the exact ``versions`` of the index, or the
+        ``range:`` resolution a refresh of that commit recorded as server
+        state — so a lookup never contacts the step repository and never
+        trusts a file inside the fetched tree.  A repository the index does
+        not distribute ``step`` from offers nothing; the lookup then
+        reports no candidate.
 
         Raises:
             CatalogueError: When a ``range:`` entry's resolution is not
-                pinned beside the accepted tree (a tree cached by an older
-                server): fail closed, never fall back to live tags.
+                pinned for the accepted index identity (an identity cached
+                by an older server): fail closed, never fall back to live
+                tags.
         """
         try:
             repository, entry = index.step(step)
         except KeyError:
             return []
-        pinned = pinned_offered_versions(index_tree)
+        commit = self.cache.space_commit(self.space, channel)
+        pinned = self.cache.pinned_offered(channel, commit)
         if step in pinned:
             return pinned[step]
         if entry.versions:

@@ -396,6 +396,36 @@ def test_channel_wheel_requires_a_semver_version(tmp_path: Path) -> None:
         build_channel_wheel(root, _CHANNEL, "latest", tmp_path / "dist")
 
 
+def test_channel_packaging_excludes_the_offered_state(tmp_path: Path) -> None:
+    """An ``offered.json`` at the channel root is never published.
+
+    The offered-versions list is server state a refresh keeps outside the
+    fetched index tree and ignores there, so a packaged index (wheel or OCI
+    artifact) carries no copy of it either.
+    """
+    root = _channel_repo(tmp_path)
+    (root / "offered.json").write_text('{"eval/toy": ["9.9.9"]}', encoding="utf-8")
+
+    wheel = build_channel_wheel(root, _CHANNEL, "1.0.0", tmp_path / "dist")
+    with zipfile.ZipFile(wheel) as archive:
+        assert not any(name.endswith("/offered.json") for name in archive.namelist())
+    tree = unpack_channel_wheel(wheel, tmp_path / "unpacked")
+    assert not (tree / "offered.json").exists()
+
+    layout = build_channel_oci_layout(root, _CHANNEL, "1.0.0", tmp_path / "layout")
+    manifest = _layout_manifest(layout)
+    tree_digest = manifest["layers"][0]["digest"]
+    with tarfile.open(
+        fileobj=io.BytesIO(
+            (layout / "blobs" / "sha256" / tree_digest[7:]).read_bytes()
+        ),
+        mode="r:gz",
+    ) as archive:
+        assert not any(
+            member.name == "offered.json" for member in archive.getmembers()
+        )
+
+
 # ---------------------------------------------------------------------------
 # Publishing and fetching wheels
 

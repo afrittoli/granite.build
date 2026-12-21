@@ -467,10 +467,15 @@ admission state and commit. The verified step trees land in the shared
 catalogue store, where step resolution finds them.
 
 A `range:` step entry is resolved to a concrete version list once, at the
-refresh of the index commit it belongs to: the list is pinned beside that
-commit's cached index tree (`offered.json`) and a later refresh of the same
-commit keeps it, so a tag pushed after the channel published the index
-changes nothing until the channel publishes a new one. A space's step
+refresh of the index commit it belongs to: the list is pinned as server
+state keyed by that commit (`offered/<commit>.json` under the channel's
+cache directory, outside the fetched index tree) and a later refresh of the
+same commit keeps it, so a tag pushed after the channel published the index
+changes nothing until the channel publishes a new one. An `offered.json`
+inside a fetched index tree — a git checkout, an OCI artifact or a wheel —
+is ignored (and excluded when a channel is packaged): the pinned list is
+the server's own record of what it resolved against the signed index, not
+something a repository or mirror supplies. A space's step
 resolution reads the pinned list of the index commit the space accepted and
 never contacts the step repository to list tags.
 

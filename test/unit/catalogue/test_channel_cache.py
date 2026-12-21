@@ -10,6 +10,7 @@ the channel repo carries its own key and its repositories' signer keys as
 ``keys/<fingerprint>.pem``, as the cache expects.
 """
 
+import json
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -555,6 +556,44 @@ def test_a_records_uri_is_fetched_through_its_git_transport(
     result = cache.refresh(accepted, [accepted])
 
     assert result.versions == {STEP: {"1.0.0": ADMITTED}}
+
+
+def test_an_offered_list_inside_the_fetched_tree_is_ignored(
+    tmp_path: Path,
+) -> None:
+    """The pinned offered list is server state, never read from the tree.
+
+    A hostile mirror or index publisher can ship the genuine signed
+    ``channel.yaml`` together with an ``offered.json`` of its own; the
+    refresh must resolve and pin the offered versions itself (here: both
+    versions the signed index offers, not the planted list's one) and keep
+    the pinned list outside the fetched tree.
+    """
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    channel = release_channel(tmp_path)
+    # A planted list the fetched tree carries: a hostile suppression of one
+    # of the two versions the signed index offers.
+    planted = json.dumps({STEP: ["1.1.0"]})
+    (channel.work / "offered.json").write_text(planted, encoding="utf-8")
+    commit = _publish(channel, step, {"versions": ["1.0.0", "1.1.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+
+    result = cache.refresh(accepted, [accepted])
+
+    # Both index versions were offered and admitted, the planted list none
+    # of its own: the tree's file changed nothing.
+    assert result.versions == {STEP: {"1.0.0": ADMITTED, "1.1.0": ADMITTED}}
+    tree = cache.index_tree(channel.name, commit)
+    # The planted file is still in the fetched tree, ignored, and the
+    # server's pinned state lives outside it.
+    assert (tree / "offered.json").read_text(encoding="utf-8") == planted
+    assert not (tree / "offered.json").samefile(
+        cache._offered_path(channel.name, commit)
+    )
+    assert cache.pinned_offered(channel.name, commit) == {
+        STEP: ["1.0.0", "1.1.0"]
+    }
 
 
 def test_refresh_writes_the_index_before_the_admission_state(
