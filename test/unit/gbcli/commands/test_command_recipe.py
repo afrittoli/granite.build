@@ -139,10 +139,10 @@ def test_lock_check_exits_1_when_the_lock_file_would_change(tmp_path, token) -> 
     assert "would change" in result.stderr
     assert not (recipe_dir / "eval-smoke.lock.yaml").exists()
 
-    # A stale lock file would change too.
+    # A stale (but in-range) lock file would change too.
     recipe_dir = _recipe_dir(
         tmp_path,
-        lock=LockFile(steps={REF: LockEntry(**dict(_STEP, version="2.3.0"))}),
+        lock=LockFile(steps={REF: LockEntry(**dict(_STEP, version="2.4.0"))}),
         name="recipe-stale",
     )
     with patch.object(
@@ -155,7 +155,69 @@ def test_lock_check_exits_1_when_the_lock_file_would_change(tmp_path, token) -> 
     lock = parse_lock(
         yaml.safe_load((recipe_dir / "eval-smoke.lock.yaml").read_text())
     )
-    assert lock.steps[REF].version == "2.3.0"
+    assert lock.steps[REF].version == "2.4.0"
+
+
+def test_lock_check_refuses_a_lock_outside_the_requirement(
+    tmp_path, token
+) -> None:
+    # The lock pins 2.3.0, the recipe requires >=2.4: --check refuses it
+    # naming the requirement, before any server call.
+    recipe_dir = _recipe_dir(
+        tmp_path, lock=LockFile(steps={REF: LockEntry(**dict(_STEP, version="2.3.0"))})
+    )
+    with patch.object(
+        gbserver_client, "recipe_lock_resolve", return_value=_server_response()
+    ) as resolve:
+        result = _invoke(["lock", recipe_dir, "--space", "demo", "--check"])
+
+    assert result.exit_code == 1
+    assert "outside the recipe's requirement" in result.stderr
+    assert "update the lock" in result.stderr
+    resolve.assert_not_called()
+
+
+def test_lock_updates_a_stale_lock_outside_the_requirement(
+    tmp_path, token
+) -> None:
+    # Without --check the same stale lock is re-resolved and rewritten,
+    # which is how an out-of-range entry is fixed.
+    recipe_dir = _recipe_dir(
+        tmp_path, lock=LockFile(steps={REF: LockEntry(**dict(_STEP, version="2.3.0"))})
+    )
+    with patch.object(
+        gbserver_client, "recipe_lock_resolve", return_value=_server_response()
+    ):
+        result = _invoke(["lock", recipe_dir, "--space", "demo"])
+
+    assert result.exit_code == 0, result.stderr
+    lock = parse_lock(
+        yaml.safe_load((recipe_dir / "eval-smoke.lock.yaml").read_text())
+    )
+    assert lock.steps[REF].version == "2.4.1"
+
+
+def test_lock_refuses_an_entry_the_recipe_does_not_name(tmp_path, token) -> None:
+    # The lock holds an entry for OTHER; the recipe's steps: names REF
+    # only.  Both modes refuse it — the command would otherwise carry it
+    # into the lock it writes.
+    recipe_dir = _recipe_dir(
+        tmp_path, lock=LockFile(steps={REF: LockEntry(**_STEP), OTHER: _other_entry()})
+    )
+    for args in (
+        ["lock", recipe_dir, "--space", "demo"],
+        ["lock", recipe_dir, "--space", "demo", "--check"],
+    ):
+        with patch.object(
+            gbserver_client, "recipe_lock_resolve", return_value=_server_response()
+        ) as resolve:
+            result = _invoke(args)
+
+        assert result.exit_code == 1
+        assert "does not name" in result.stderr
+        assert OTHER in result.stderr
+        assert "update the lock" in result.stderr
+        resolve.assert_not_called()
 
 
 def test_lock_check_exits_0_when_the_lock_file_is_up_to_date(

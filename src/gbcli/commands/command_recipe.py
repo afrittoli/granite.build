@@ -100,6 +100,23 @@ def _hits(resolved: Dict[str, dict]):
     ]
 
 
+def _check_lock_entries(recipe, lock, check: bool):
+    """Refuse lock entries the recipe's ``steps:`` does not admit.
+
+    An entry for a reference the recipe's ``steps:`` does not name is
+    refused in both modes — the command would otherwise carry it into the
+    lock it writes, and the server refuses it when the build runs.  With
+    ``check``, an entry whose version is outside the requirement is refused
+    too; without it the command re-resolves and replaces the entry.
+    """
+    from gbserver.catalogue import CatalogueError, check_recipe_lock
+
+    try:
+        check_recipe_lock(recipe, lock, ranges=check)
+    except CatalogueError as exc:
+        _fail(exc)
+
+
 @click.group("recipe")
 def cli():
     """Recipe commands."""
@@ -126,7 +143,9 @@ def lock(recipe_dir, space, check):
     requirements name, in SPACE, then writes/updates
     ``<recipe-name>.lock.yaml`` next to the recipe.  With ``--check``,
     nothing is written and the exit code is 1 when the lock file would
-    change.
+    change; in both modes an entry the recipe's ``steps:`` does not admit
+    (a reference it does not name, or with ``--check`` a version outside
+    its requirement) is refused.
     """
     from gbcli.utils.gbcredentials import get_user_token
 
@@ -137,6 +156,7 @@ def lock(recipe_dir, space, check):
         return
 
     lock = _read_lock(recipe_dir, recipe.name)
+    _check_lock_entries(recipe, lock, check)
     resolved = _resolve_steps(get_user_token(), space, recipe)
     if set(resolved) != set(recipe.requirements):
         _fail(

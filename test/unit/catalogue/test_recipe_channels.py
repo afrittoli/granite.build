@@ -241,17 +241,33 @@ def test_the_lock_pins_the_resolution(subscribed):
     assert lineage["verified"] is True
 
 
-def test_the_lock_wins_over_a_contradictory_requirement(subscribed):
+def test_the_lock_pins_the_resolution_inside_the_requirement(subscribed):
     _step, channel, _settings, pool = subscribed
     _base(subscribed)
     ref = f"{channel.name}:{STEP}@2"
-    # The requirement asks for 2.4.1, the lock pins 2.3.0: the lock is
-    # checked against the candidates before the requirement filter.
-    SpaceURI.set_recipe_channels({ref: ">=2.4"}, {ref: _entry(pool, channel, "2.3.0")})
+    # The requirement admits both candidates; the lock pins 2.3.0.
+    SpaceURI.set_recipe_channels({ref: ">=2.3,<3"}, {ref: _entry(pool, channel, "2.3.0")})
 
     resolved = _resolve(f"space://steps/{ref}")
 
     assert _marker(resolved) == f"{STEP}:2.3.0"
+    assert SpaceURI.catalogue_lineage(f"space://steps/{ref}")["locked"] is True
+
+
+def test_a_lock_outside_the_requirement_is_refused(subscribed):
+    _step, channel, _settings, pool = subscribed
+    _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+    # The requirement asks for 2.4.1, the lock pins 2.3.0: the lock no
+    # longer wins over a contradictory requirement — it is refused, or it
+    # would dodge the recipe's requirement.
+    SpaceURI.set_recipe_channels({ref: ">=2.4"}, {ref: _entry(pool, channel, "2.3.0")})
+
+    with pytest.raises(ValueError, match="outside the recipe's requirement") as refused:
+        _resolve(f"space://steps/{ref}")
+    assert "2.3.0" in str(refused.value)
+    assert ">=2.4" in str(refused.value)
+    assert "update the lock" in str(refused.value)
 
 
 def test_a_reference_the_recipe_does_not_name_resolves_freely(subscribed):
@@ -302,7 +318,9 @@ def test_a_reference_without_a_major_cannot_dodge_the_lock(subscribed):
 # ── install_recipe: the requirements and the lock file ───────────────────────
 
 
-def _recipe_dir(tmp_path: Path, channel, lock: LockFile = None) -> Path:
+def _recipe_dir(
+    tmp_path: Path, channel, lock: LockFile = None, requirement: str = ">=2.3"
+) -> Path:
     """A build directory whose recipe uses one channel step reference."""
     build_dir = tmp_path / "build"
     build_dir.mkdir()
@@ -310,7 +328,7 @@ def _recipe_dir(tmp_path: Path, channel, lock: LockFile = None) -> Path:
         yaml.safe_dump(
             {
                 "name": "chan-smoke",
-                "steps": {f"{channel.name}:{STEP}@2": ">=2.4"},
+                "steps": {f"{channel.name}:{STEP}@2": requirement},
             }
         )
     )
@@ -323,8 +341,8 @@ def test_install_recipe_reads_the_requirements_and_the_lock_file(subscribed, tmp
     _step, channel, settings, pool = subscribed
     _base(subscribed)
     ref = f"{channel.name}:{STEP}@2"
-    # The lock file pins 2.3.0, the requirement asks for 2.4.1: the lock
-    # wins, as it does for a direct lookup.
+    # The lock file pins 2.3.0, which the requirement admits: the lock
+    # wins over the newer 2.4.1, as it does for a direct lookup.
     build_dir = _recipe_dir(
         tmp_path, channel, LockFile(steps={ref: _entry(pool, channel, "2.3.0")})
     )
@@ -332,7 +350,7 @@ def test_install_recipe_reads_the_requirements_and_the_lock_file(subscribed, tmp
     with override_catalogue_settings(settings):
         recipe = install_recipe(build_dir)
 
-    assert recipe.requirements == {ref: ">=2.4"}
+    assert recipe.requirements == {ref: ">=2.3"}
     resolved = _resolve(f"space://steps/{ref}")
     assert _marker(resolved) == f"{STEP}:2.3.0"
     assert SpaceURI.catalogue_lineage(f"space://steps/{ref}")["locked"] is True
@@ -400,6 +418,60 @@ def test_a_malformed_lock_file_fails_the_build(subscribed, tmp_path):
     with override_catalogue_settings(settings):
         with pytest.raises(CatalogueError, match="recipe chan-smoke"):
             install_recipe(build_dir)
+
+
+def test_a_lock_outside_the_requirement_fails_the_build(subscribed, tmp_path):
+    _step, channel, settings, pool = subscribed
+    _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+    # The requirement asks for 2.4.1, the lock file pins 2.3.0: the build
+    # is refused, or its lock would dodge the recipe's requirement.
+    build_dir = _recipe_dir(
+        tmp_path,
+        channel,
+        LockFile(steps={ref: _entry(pool, channel, "2.3.0")}),
+        requirement=">=2.4",
+    )
+
+    with override_catalogue_settings(settings):
+        with pytest.raises(
+            CatalogueError, match="outside the recipe's requirement"
+        ) as refused:
+            install_recipe(build_dir)
+    assert "update the lock" in str(refused.value)
+
+
+def test_a_lock_entry_the_recipe_does_not_name_fails_the_build(
+    subscribed, tmp_path
+):
+    _step, channel, settings, pool = subscribed
+    _base(subscribed)
+    ref = f"{channel.name}:{STEP}@2"
+    stranger = f"{channel.name}:train/other@1"
+    # The lock pins a reference the recipe's steps: does not name: the
+    # build is refused — the recipe has a steps: section, so its lock may
+    # pin only the references it names.
+    build_dir = _recipe_dir(
+        tmp_path,
+        channel,
+        LockFile(
+            steps={
+                ref: _entry(pool, channel, "2.4.1"),
+                stranger: LockEntry(
+                    version="1.0.0",
+                    commit="0" * 40,
+                    content_hash="sha256:" + "0" * 64,
+                    repository=_step.uri,
+                ),
+            }
+        ),
+    )
+
+    with override_catalogue_settings(settings):
+        with pytest.raises(CatalogueError, match="does not name") as refused:
+            install_recipe(build_dir)
+    assert stranger in str(refused.value)
+    assert "update the lock" in str(refused.value)
 
 
 # ── the order of the calls: the space and the build's recipe ─────────────────

@@ -304,6 +304,36 @@ def test_a_locked_version_is_used_when_still_a_candidate(tmp_path: Path) -> None
     assert (hit.path / "bash-v1" / "marker.txt").read_text() == f"{STEP}:1.0.0"
 
 
+def test_a_locked_version_outside_the_requirement_is_refused(
+    tmp_path: Path,
+) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0", "1.1.0"))
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0", "1.1.0"]}, gate={"auto_admit": ">=1"}
+    )
+
+    fresh = pool.lookup(channel.name, STEP, 1, "<1.1")
+    locked = LockEntry(
+        version=fresh.version,
+        commit=fresh.commit,
+        content_hash=fresh.content_hash,
+        repository=fresh.repository,
+    )
+    # Inside the requirement the lock still pins 1.0.0, not the newest
+    # in-range candidate.
+    hit = pool.lookup(channel.name, STEP, 1, ">=1.0,<1.1", locked)
+    assert hit.version == "1.0.0"
+    # Outside it: refused, or the lock would dodge the requirement.
+    with pytest.raises(
+        CatalogueError, match="outside the recipe's requirement"
+    ) as refused:
+        pool.lookup(channel.name, STEP, 1, ">=1.1", locked)
+    message = str(refused.value)
+    assert f"the lock pins {STEP} 1.0.0" in message
+    assert ">=1.1" in message
+    assert "update the lock" in message
+
+
 def test_a_locked_withdrawn_version_errors_naming_the_withdrawal(
     tmp_path: Path,
 ) -> None:

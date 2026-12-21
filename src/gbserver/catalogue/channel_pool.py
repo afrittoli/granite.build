@@ -13,9 +13,10 @@ resolution a refresh of that commit pinned beside the tree — that the
 channel's gate admitted and nobody withdrew, within the narrowing of the
 space's subscription; the requested major and the recipe's requirement
 (CH-4) narrow the choice further, and a lock entry
-(:class:`~gbcommon.catalogue.lockfile.LockEntry`) pins it exactly.  The
-step tree of the release a lookup picks is fetched and its content hash
-verified before the hit is returned.
+(:class:`~gbcommon.catalogue.lockfile.LockEntry`) pins it exactly — at a
+version the requirement, when the recipe states one for the reference,
+still admits.  The step tree of the release a lookup picks is fetched and
+its content hash verified before the hit is returned.
 """
 
 from dataclasses import dataclass
@@ -48,6 +49,21 @@ from gbserver.catalogue.store import (
     fetch_git_record,
     fetch_uri,
 )
+
+
+def _requirement_range(channel: str, requirement: str) -> Range:
+    """Parse a requirement range, or refuse it naming the channel.
+
+    Raises:
+        CatalogueError: When ``requirement`` is not a version range the
+            parser accepts.
+    """
+    try:
+        return parse_range(requirement)
+    except ValueError as exc:
+        raise CatalogueError(
+            channel, f"invalid requirement {requirement!r}: {exc}"
+        ) from exc
 
 
 @dataclass(frozen=True)
@@ -166,8 +182,8 @@ class ChannelPool:
         and nobody withdrew, within the narrowing of the space's
         subscription.  The major of the reference and the requirement range
         narrow them further; the newest survivor wins.  A locked entry pins
-        the version exactly, when it is still a candidate and its content
-        hash still matches the release record.
+        the version exactly, when it is still a candidate, inside the
+        requirement and its content hash still matches the release record.
 
         Args:
             channel: The channel's name (the namespace of the reference).
@@ -206,18 +222,20 @@ class ChannelPool:
                 for version in candidates
                 if parse_version(version)[0] == major
             ]
-        if locked is not None:
-            return self._locked(
-                channel, index, index_tree, step, locked, offered, candidates
-            )
         range_: Optional[Range] = None
         if requirement is not None:
-            try:
-                range_ = parse_range(requirement)
-            except ValueError as exc:
-                raise CatalogueError(
-                    channel, f"invalid requirement {requirement!r}: {exc}"
-                ) from exc
+            range_ = _requirement_range(channel, requirement)
+        if locked is not None:
+            return self._locked(
+                channel,
+                index,
+                index_tree,
+                step,
+                locked,
+                offered,
+                candidates,
+                requirement,
+            )
         matched = [
             version
             for version in candidates
@@ -336,18 +354,21 @@ class ChannelPool:
         locked: LockEntry,
         offered: List[str],
         candidates: List[str],
+        requirement: Optional[str] = None,
     ) -> ChannelHit:
         """Resolve through a lock entry: exactly its version, or an error.
 
         The locked version must still be a candidate before the requirement
         filter (the index the space accepted offers it, the gate admitted it
-        and nobody withdrew it, the narrowing admits it), and its content
-        digest must match the release record.
+        and nobody withdrew it, the narrowing admits it), inside the
+        requirement the recipe states for the reference, when it states one,
+        and its content digest must match the release record.
 
         Raises:
             CatalogueError: Naming the withdrawal when the locked version
                 was withdrawn; naming the lock when it no longer matches
-                what the channel offers the space, or its content hash
+                what the channel offers the space, when its version is
+                outside the recipe's requirement, or its content hash
                 differs from the release record's.
         """
         version = locked.version
@@ -369,6 +390,14 @@ class ChannelPool:
                 "longer offers this space as an admitted version; update "
                 "the lock or approve with: gb space channels update / "
                 "gb channel approve",
+            )
+        if requirement is not None and not _requirement_range(
+            channel, requirement
+        ).matches(version):
+            raise CatalogueError(
+                channel,
+                f"the lock pins {step} {version}, outside the recipe's "
+                f"requirement {requirement}; update the lock",
             )
         record = self._release(channel, index, index_tree, step, version)
         if record.content_hash != locked.content_hash:

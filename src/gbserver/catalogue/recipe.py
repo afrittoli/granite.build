@@ -249,6 +249,47 @@ def lock_record(lock: LockFile) -> Dict[str, Dict[str, str]]:
     }
 
 
+def check_recipe_lock(
+    recipe: Recipe, lock: LockFile, ranges: bool = True
+) -> None:
+    """Refuse lock entries the recipe's ``steps:`` does not admit.
+
+    A lock entry must pin a reference the recipe's ``steps:`` names, at a
+    version inside the requirement it states for it — otherwise the lock
+    would dodge the recipe.  A recipe without a ``steps:`` section (no
+    requirements) names nothing, so none of its lock entries is refused.
+
+    Args:
+        recipe: The recipe the lock belongs to.
+        lock: The recipe's lock.
+        ranges: Whether to check the pinned versions against the
+            requirements; False checks the references alone (the caller
+            re-resolves the versions itself, as ``gb recipe lock`` does
+            without ``--check``).
+
+    Raises:
+        CatalogueError: Naming the lock entry refused.
+    """
+    for ref in sorted(lock.steps):
+        entry = lock.steps[ref]
+        requirement = recipe.requirements.get(ref)
+        if requirement is None:
+            if recipe.requirements:
+                raise CatalogueError(
+                    "recipe",
+                    f"recipe {recipe.name}: the lock pins {ref}, which the "
+                    "recipe's steps: does not name; update the lock",
+                )
+            continue
+        if ranges and not parse_range(requirement).matches(entry.version):
+            raise CatalogueError(
+                "recipe",
+                f"recipe {recipe.name}: the lock pins {ref} {entry.version}, "
+                f"outside the recipe's requirement {requirement}; update "
+                "the lock",
+            )
+
+
 def install_recipe(
     build_dir: Path,
     recorded_lock: Optional[Dict[str, Dict[str, str]]] = None,
@@ -257,8 +298,9 @@ def install_recipe(
 
     The recipe's channel requirements and lock entries are set for the
     channel step lookups of this build
-    (:meth:`SpaceURI.set_recipe_channels`).  A build without a recipe
-    removes one a previous build on the thread left.
+    (:meth:`SpaceURI.set_recipe_channels`); the lock entries are checked
+    against the requirements first (:func:`check_recipe_lock`).  A build
+    without a recipe removes one a previous build on the thread left.
 
     Args:
         build_dir: The build's directory.
@@ -272,8 +314,10 @@ def install_recipe(
 
     Raises:
         CatalogueError: If the recipe is malformed, a local recipe is
-            refused on this server, or its lock file (or the recorded lock)
-            does not follow the lock format.
+            refused on this server, its lock file (or the recorded lock)
+            does not follow the lock format, or a lock entry pins a
+            reference the recipe's ``steps:`` does not name, at a version
+            outside its requirement.
     """
     from gbcommon.uri.space import SpaceURI
 
@@ -291,6 +335,7 @@ def install_recipe(
         if recorded_lock
         else read_recipe_lock(build_dir, recipe.name)
     )
+    check_recipe_lock(recipe, lock)
     SpaceURI.set_recipe_channels(recipe.requirements, lock.steps)
     return recipe
 

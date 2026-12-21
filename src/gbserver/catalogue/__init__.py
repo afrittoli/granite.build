@@ -17,6 +17,7 @@ from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.recipe import (
     RECIPE_FILE,
     Recipe,
+    check_recipe_lock,
     install_recipe,
     local_recipe_refusal,
     lock_file_name,
@@ -34,6 +35,7 @@ from gbserver.catalogue.settings import (
 __all__ = [
     "RECIPE_FILE",
     "Recipe",
+    "check_recipe_lock",
     "install_recipe",
     "local_recipe_refusal",
     "lock_file_name",
