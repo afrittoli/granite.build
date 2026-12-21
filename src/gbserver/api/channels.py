@@ -321,16 +321,23 @@ def refresh_channel(name: str, request: Request) -> dict:
         "versions": {
             step: dict(states) for step, states in result.versions.items()
         },
+        "held": {
+            step: dict(reasons) for step, reasons in result.held.items()
+        },
     }
 
 
 @channels_api.post("/{name}/approve")
 def approve_version(name: str, body: VersionRequest, request: Request) -> dict:
-    """Approve a pending version of a channel's step (admin only)."""
+    """Approve a pending (or held) version of a channel's step (admin only).
+
+    A held version is re-verified first; the approval refuses while its
+    release record still does not verify.
+    """
     _require_super_admin(request)
-    _accepted(name)
+    accepted = _accepted(name)
     try:
-        ChannelCache.from_settings().approve(name, body.step, body.version)
+        ChannelCache.from_settings().approve(accepted, body.step, body.version)
     except ChannelCacheError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -361,10 +368,18 @@ def withdraw_version(name: str, body: WithdrawRequest, request: Request) -> dict
 
 @channels_api.get("/{name}/status")
 def channel_status(name: str, request: Request) -> dict:
-    """The channel's cached index commit and admission state (admin only)."""
+    """The channel's cached index commit and admission state (admin only).
+
+    The response also says whether the deployment pinned a signer for the
+    channel: a channel accepted without one (a development server only)
+    reports ``signer_pinned: false``, which ``gb channel status`` shows as
+    "signer not pinned".
+    """
     _require_super_admin(request)
-    _accepted(name)
-    return ChannelCache.from_settings().status(name)
+    accepted = _accepted(name)
+    result = ChannelCache.from_settings().status(name)
+    result["signer_pinned"] = bool(accepted.keys)
+    return result
 
 
 @channels_api.get("/{name}/withdrawn")
