@@ -542,6 +542,46 @@ def test_fetch_wheel_refuses_an_unknown_project(tmp_path: Path) -> None:
             fetch_wheel(index.simple_url, "acme-eval-toy", "1.2.0", tmp_path / "d")
 
 
+def test_a_simple_page_larger_than_the_cap_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A simple page over :data:`SIMPLE_PAGE_LIMIT` is refused, streamed.
+
+    The page is read before any wheel hash is known, so a hostile or
+    compromised index must not be able to exhaust the process with an
+    unbounded page: the fetch stops once the body passes the cap, instead
+    of buffering whatever the index serves.
+    """
+    monkeypatch.setattr(distribution, "SIMPLE_PAGE_LIMIT", 64)
+    # The project page is 256 bytes of body, over the patched cap.
+    with PyPIServer(
+        tmp_path / "dist", extra_files={"/simple/acme-eval-toy/": b"x" * 256}
+    ) as index:
+        with pytest.raises(DistributionError, match="larger than 64"):
+            fetch_wheel(index.simple_url, "acme-eval-toy", "1.2.0", tmp_path / "d")
+        with pytest.raises(DistributionError, match="larger than 64"):
+            fetch_latest_wheel(index.simple_url, "acme-eval-toy", tmp_path / "d")
+
+
+def test_a_wheel_larger_than_the_cap_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A wheel over :data:`WHEEL_LIMIT` is refused before its hash is read.
+
+    The download happens before the fragment or pinned sha256 is checked,
+    so an unbounded response would let a hostile index or mirror exhaust
+    the process (and the scratch disk) with bytes no hash ever verifies.
+    """
+    repo = _step_repo(tmp_path)
+    _record, record_json, signature, _public = _release(repo, tmp_path)
+    build_step_wheel(repo, record_json, signature, _CHANNEL, tmp_path / "dist")
+    monkeypatch.setattr(distribution, "WHEEL_LIMIT", 64)
+
+    with PyPIServer(tmp_path / "dist") as index:
+        with pytest.raises(DistributionError, match="larger than 64"):
+            fetch_wheel(index.simple_url, "acme-eval-toy", "1.2.0", tmp_path / "d")
+
+
 def test_publishing_to_public_services_is_refused(tmp_path: Path) -> None:
     repo = _step_repo(tmp_path)
     _record, record_json, signature, _public = _release(repo, tmp_path)
@@ -715,6 +755,74 @@ def test_pull_step_oci_rejects_a_wrong_layer_shape(
     registry.manifests[("acme/eval-toy", "1.2.0")] = manifest_bytes.encode()
 
     with pytest.raises(DistributionError, match="must have 3 layers"):
+        pull_step_oci(
+            "https://registry.example", "acme/eval-toy", "1.2.0", tmp_path / "pull"
+        )
+
+
+def test_a_blob_larger_than_the_cap_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An OCI blob over :data:`BLOB_LIMIT` is refused while streaming.
+
+    Blobs are read before the record signature or the tree content hash
+    is checked, so a registry that streams an arbitrarily large body must
+    be refused by the absolute cap, not buffered until the process dies.
+    """
+    repo = _step_repo(tmp_path)
+    _record, record_json, signature, _public = _release(repo, tmp_path)
+    layout = build_step_oci_layout(
+        repo, record_json, signature, _CHANNEL, tmp_path / "layout"
+    )
+    registry = FakeRegistry()
+    serve(monkeypatch, registry)
+    push_oci(layout, "https://registry.example", "acme/eval-toy", "1.2.0")
+    # Every blob of the artifact (the config included) is larger than the
+    # patched cap, so the first fetch refuses.
+    monkeypatch.setattr(distribution, "BLOB_LIMIT", 64)
+
+    with pytest.raises(DistributionError, match="larger than 64"):
+        pull_step_oci(
+            "https://registry.example", "acme/eval-toy", "1.2.0", tmp_path / "pull"
+        )
+
+
+def test_a_blob_size_the_registry_declares_cannot_bound_the_buffer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A blob fetch is capped at the lesser of its size and the limit.
+
+    The manifest's descriptor size is the registry's own claim: a registry
+    that declares a huge layer and streams data must hit the absolute cap,
+    not be believed until the process dies buffering the layer.
+    """
+    repo = _step_repo(tmp_path)
+    _record, record_json, signature, _public = _release(repo, tmp_path)
+    layout = build_step_oci_layout(
+        repo, record_json, signature, _CHANNEL, tmp_path / "layout"
+    )
+    registry = FakeRegistry()
+    serve(monkeypatch, registry)
+    push_oci(layout, "https://registry.example", "acme/eval-toy", "1.2.0")
+    # The served manifest declares the tree layer at 1 GiB while the
+    # registry streams 4 KiB for it: over the patched cap either way, but
+    # only the cap (not the declared size) may bound the read.
+    manifest = _layout_manifest(layout)
+    tree_digest = manifest["layers"][0]["digest"]
+    registry.blobs[tree_digest] = b"x" * 4096
+    manifest["layers"][0]["size"] = 1024**3
+    manifest_bytes = json.dumps(
+        manifest, sort_keys=True, separators=(",", ":")
+    ).encode()
+    registry.blobs["sha256:" + hashlib.sha256(manifest_bytes).hexdigest()] = (
+        manifest_bytes
+    )
+    registry.manifests[("acme/eval-toy", "1.2.0")] = manifest_bytes
+    monkeypatch.setattr(distribution, "BLOB_LIMIT", 1024)
+
+    # "larger than 1024" (the cap refusing mid-stream), not "size
+    # mismatch" (the whole body having been buffered first).
+    with pytest.raises(DistributionError, match="larger than 1024"):
         pull_step_oci(
             "https://registry.example", "acme/eval-toy", "1.2.0", tmp_path / "pull"
         )
