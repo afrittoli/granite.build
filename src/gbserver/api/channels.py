@@ -248,13 +248,24 @@ def update_space_channels(
 ) -> SpaceUpdateResponse:
     """Move a space's channel subscriptions to freshly cached indexes.
 
-    With ``name``, only that channel; without it, every subscribed channel
-    whose schedule is due.  Each channel is refreshed first: a space only
-    moves to an index the refresh verified.
+    With ``name``, only that channel — one the space's space.yaml
+    subscribes to, so a space never holds subscription state for a channel
+    it does not subscribe to; without it, every subscribed channel whose
+    schedule is due.  Each channel is refreshed first: a space only moves
+    to an index the refresh verified.
     """
     _require_space_admin(request, space_name)
     cache = ChannelCache.from_settings()
     if body.name:
+        subscriptions = _space_subscriptions(space_name)
+        if not any(subscription.name == body.name for subscription in subscriptions):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=(
+                    f"Space '{space_name}' subscribes to no channel "
+                    f"'{body.name}'"
+                ),
+            )
         updated = [_refresh_and_update(cache, space_name, _accepted(body.name))]
         return SpaceUpdateResponse(space=space_name, channels=updated)
     updated = []

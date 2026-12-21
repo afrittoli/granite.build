@@ -224,11 +224,13 @@ def test_parse_records_and_default_steps() -> None:
         "https://records.example.com/acme",
         "http://localhost:8080/records",
         "ssh://git@records.example.com/acme",
-        "git://records.example.com/acme",
         "file:///records/acme",
     ],
 )
 def test_parse_accepts_records_uri_schemes(records: str) -> None:
+    # Only the human-facing forms of the transports the server's fetch
+    # layer policy knows: it prefixes them with git+ and applies its own
+    # rules (plain-HTTP git stays loopback-only).
     index = parse_channel_index(
         _index(
             repositories=[{"uri": _URI, "signer": _SIGNER, "records": records}]
@@ -241,6 +243,8 @@ def test_parse_accepts_records_uri_schemes(records: str) -> None:
     "records",
     [
         "ftp://records.example.com/acme",  # not a scheme a source may use
+        "git://records.example.com/acme",  # the native git protocol has no
+        # transport the server's fetch policy allows
         "javascript:alert(1)",  # no :// at all
         "records.example.com/acme",
         "https://records.example.com/ac me",  # whitespace

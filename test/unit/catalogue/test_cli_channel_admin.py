@@ -173,6 +173,20 @@ def test_channel_commands_refuse_a_malformed_version(published) -> None:
     assert "VERSION must be MAJOR.MINOR.PATCH" in result.stderr
 
 
+def test_channel_commands_refuse_a_version_with_leading_zeros(published) -> None:
+    # "01.2.3" would be a different admission key from "1.2.3": refusing
+    # the non-canonical spelling keeps a withdrawal from silently missing
+    # the version it meant to pull.
+    result = _invoke(
+        channel_cli, ["withdraw", "acme", STEP, "01.2.3", "--reason", "x"]
+    )
+    assert result.exit_code == 1
+    assert "VERSION must be MAJOR.MINOR.PATCH" in result.stderr
+    result = _invoke(channel_cli, ["approve", "acme", STEP, "00.1.0"])
+    assert result.exit_code == 1
+    assert "VERSION must be MAJOR.MINOR.PATCH" in result.stderr
+
+
 def test_channel_status_prints_versions_and_states(published, token) -> None:
     with patch.object(
         gbserver_client,
@@ -331,7 +345,11 @@ def test_space_update_endpoint_moves_only_after_a_successful_refresh(
 
 def test_space_update_endpoint_updates_a_named_channel(published, as_admin) -> None:
     _step, channel, commit, settings = published
-    with override_catalogue_settings(settings):
+    with override_catalogue_settings(settings), patch.object(
+        channels_api,
+        "_space_subscriptions",
+        return_value=[SpaceChannel(name=channel.name)],
+    ):
         updated = channels_api.update_space_channels(
             "demo",
             channels_api.SpaceUpdateRequest(name=channel.name),
@@ -340,3 +358,24 @@ def test_space_update_endpoint_updates_a_named_channel(published, as_admin) -> N
     assert updated.channels[0].accepted_index_commit == commit
     cache = ChannelCache(Path(settings.catalogue_store_dir))
     assert cache.space_commit("demo", channel.name) == commit
+
+
+def test_space_update_endpoint_refuses_a_channel_the_space_does_not_subscribe_to(
+    published, as_admin
+) -> None:
+    _step, channel, _commit, settings = published
+    request = _fake_request()
+    # The channel is accepted by the server, but the space's space.yaml
+    # subscribes to no channel of that name: the update is refused, so no
+    # orphan subscription state is written for it.
+    with override_catalogue_settings(settings), patch.object(
+        channels_api, "_space_subscriptions", return_value=[]
+    ):
+        with pytest.raises(HTTPException, match="subscribes to no channel"):
+            channels_api.update_space_channels(
+                "demo",
+                channels_api.SpaceUpdateRequest(name=channel.name),
+                request,
+            )
+    cache = ChannelCache(Path(settings.catalogue_store_dir))
+    assert cache.space_commit("demo", channel.name) == ""

@@ -10,18 +10,25 @@ the channel repo carries its own key and its repositories' signer keys as
 ``keys/<fingerprint>.pem``, as the cache expects.
 """
 
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+import yaml
 from libgbtest.catalogue import (
+    git,
     new_keypair,
     release_channel,
     release_step,
+    step_definition,
 )
 
 from gbcommon.catalogue.channel import load_channel_index, sign_channel_index
-from gbcommon.catalogue.signing import public_key_fingerprint
+from gbcommon.catalogue.signing import public_key_fingerprint, sign_blob
+from gbcommon.catalogue.steprelease import build_step_release_record
+from gbserver.catalogue import channel_cache, store
 from gbserver.catalogue.channel_cache import (
     ADMITTED,
     PENDING,
@@ -34,6 +41,7 @@ from gbserver.catalogue.channels_config import (
     SpaceChannel,
     parse_accepted_channels,
 )
+from gbserver.catalogue.store import FetchError
 
 pytestmark = pytest.mark.standalone
 
@@ -282,3 +290,212 @@ def test_due_reads_the_schedule(tmp_path: Path) -> None:
     # silently never (or always) run.
     with pytest.raises(ChannelCacheError, match="unsupported schedule"):
         due(SpaceChannel(name="acme", schedule="0 6 * * *"), None, now)
+
+
+# ── security regressions ─────────────────────────────────────────────────────
+
+
+def test_a_release_record_of_another_step_or_version_is_refused(
+    tmp_path: Path,
+) -> None:
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+
+    # A valid, signed record of eval/score 9.9.9 planted at the 1.9.0 slot,
+    # and one of eval/judge 9.9.9 — cut in this very repo, so the commit it
+    # names fetches — planted at the 2.0.0 slot.  Without the record being
+    # bound to the (step, version) being admitted, the refresh would admit
+    # both slots on the planted records' content.
+    step.release("9.9.9")
+    (step.work / STEP / "1.9.0.json").write_bytes(
+        (step.work / STEP / "9.9.9.json").read_bytes()
+    )
+    (step.work / STEP / "1.9.0.sig").write_text(
+        (step.work / STEP / "9.9.9.sig").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    judge = step.work / "eval" / "judge"
+    judge.mkdir(parents=True)
+    (judge / "definition.yaml").write_text(
+        yaml.safe_dump(step_definition("eval/judge", "9.9.9")), encoding="utf-8"
+    )
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "release eval/judge 9.9.9")
+    judge_commit = git(step.work, "rev-parse", "HEAD")
+    judge_record = build_step_release_record(
+        step.work, "eval/judge", judge_commit, source=step.uri
+    )
+    (step.work / STEP / "2.0.0.json").write_bytes(judge_record.to_canonical_json())
+    (step.work / STEP / "2.0.0.sig").write_text(
+        sign_blob(judge_record.to_canonical_json(), step.private_key.read_bytes()),
+        encoding="utf-8",
+    )
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "plant mismatched records")
+
+    _publish(channel, step, {"versions": ["1.0.0", "1.9.0", "2.0.0"]})
+    result = cache.refresh(accepted, [accepted])
+
+    # Only the version whose record names it is admitted.
+    assert result.versions == {STEP: {"1.0.0": ADMITTED}}
+
+
+def test_a_head_commit_that_is_not_hex_is_refused(tmp_path: Path) -> None:
+    channel = release_channel(tmp_path)
+    accepted = _accepted(channel)
+    cache = ChannelCache(tmp_path / "store")
+
+    # The channel repo is fetched before its index signature is verified,
+    # so its ls-remote output is untrusted: a 40-character head that is not
+    # hex (a git option, or a path escape) is refused, never passed to git
+    # or used as a cache path.
+    for head in ("--upload-pack=" + "x" * 26, "../" * 13 + "x"):
+        with patch.object(store, "_run_git", return_value=f"{head}\tHEAD\n".encode()):
+            with pytest.raises(FetchError, match="is not a commit id"):
+                store.resolve_head(channel.uri)
+            with pytest.raises(ChannelCacheError, match="cannot fetch"):
+                cache.refresh(accepted, [accepted])
+    assert not (cache.root / "channels" / channel.name).exists()
+
+
+def test_a_step_moving_to_another_repository_is_reverified(tmp_path: Path) -> None:
+    first = release_step(
+        tmp_path, step=STEP, versions=("1.0.0",), key_stem="score-a"
+    )
+    second = release_step(
+        tmp_path, step=STEP, versions=("1.0.0",), key_stem="score-b"
+    )
+    channel = release_channel(tmp_path)
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+
+    _publish(channel, first, {"versions": ["1.0.0"]})
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": ADMITTED}}
+
+    # The channel moves the step to a second repository whose release
+    # record does not verify (a stale signature): the admitted state
+    # decided under the first repository must not carry over.
+    (second.work / STEP / "1.0.0.sig").write_text(
+        "not a signature", encoding="utf-8"
+    )
+    git(second.work, "add", "-A")
+    git(second.work, "commit", "-q", "-m", "stale signature")
+    _publish(channel, second, {"versions": ["1.0.0"]})
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {}
+
+
+def test_approve_and_withdraw_wait_for_the_channel_lock(tmp_path: Path) -> None:
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(
+        channel, gate={"auto_admit": ">=2", "manual_approval": True}
+    )
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": PENDING}}
+
+    # While the channel's lock is held, an approval waits: the
+    # read-modify-write of the admission state is serialised per channel,
+    # so a concurrent admin call is never overwritten by a stale copy.
+    with cache._channel_lock(channel.name):
+        approver = threading.Thread(
+            target=cache.approve, args=(channel.name, STEP, "1.0.0")
+        )
+        approver.start()
+        approver.join(1.0)
+        assert approver.is_alive(), "approve must wait for the channel lock"
+    approver.join(30)
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": ADMITTED}}
+
+    # A withdrawal waits the same way, and stays withdrawn.
+    with cache._channel_lock(channel.name):
+        withdrawer = threading.Thread(
+            target=cache.withdraw,
+            args=(channel.name, STEP, "1.0.0", "broken upstream"),
+        )
+        withdrawer.start()
+        withdrawer.join(1.0)
+        assert withdrawer.is_alive(), "withdraw must wait for the channel lock"
+    withdrawer.join(30)
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": WITHDRAWN}}
+
+
+def test_withdraw_refuses_a_version_the_channel_never_offered(
+    tmp_path: Path,
+) -> None:
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+
+    # A leading-zero spelling and a version the channel never offered:
+    # both refused, so an intended withdrawal cannot silently miss the
+    # version that keeps resolving.
+    with pytest.raises(ChannelCacheError, match="canonical"):
+        cache.withdraw(channel.name, STEP, "01.2.3", "typoed spelling")
+    with pytest.raises(ChannelCacheError, match="never offered"):
+        cache.withdraw(channel.name, STEP, "9.9.9", "never distributed")
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": ADMITTED}}
+    assert cache.reasons(channel.name) == {}
+
+
+def test_a_records_uri_is_fetched_through_its_git_transport(
+    tmp_path: Path,
+) -> None:
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    # A records URI in the human-facing file form, one the index parser
+    # accepts: the refresh fetches it through the git+file transport, as
+    # the store's fetch policy requires, instead of leaving the version
+    # silently out of every refresh.
+    entry = step.repository_entry(
+        steps={STEP: {"versions": ["1.0.0"]}}, records=f"file://{step.work}"
+    )
+    channel.publish(
+        channel.index([entry]),
+        keys={public_key_fingerprint(step.public_key.read_bytes()): step.public_key},
+    )
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+
+    result = cache.refresh(accepted, [accepted])
+
+    assert result.versions == {STEP: {"1.0.0": ADMITTED}}
+
+
+def test_refresh_writes_the_index_before_the_admission_state(
+    tmp_path: Path,
+) -> None:
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    first = _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+
+    # A crash between the two state writes leaves the admission state
+    # lagging the recorded index, never ahead of it.
+    step.release("1.1.0")
+    second = _publish(channel, step, {"versions": ["1.0.0", "1.1.0"]})
+    written = []
+    original = channel_cache._atomic_write
+
+    def fail_on_the_admission(target: Path, data: bytes) -> None:
+        written.append(target.name)
+        if target.name == "admission.json":
+            raise OSError("crash between the state writes")
+        original(target, data)
+
+    with patch.object(channel_cache, "_atomic_write", new=fail_on_the_admission):
+        with pytest.raises(OSError, match="crash between the state writes"):
+            cache.refresh(accepted, [accepted])
+    assert written.index("index.json") < written.index("admission.json")
+    assert cache.index_commit(channel.name) == second
+    assert second != first
