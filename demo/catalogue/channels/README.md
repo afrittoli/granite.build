@@ -21,3 +21,10 @@ the signed index and its `channel.yaml.sig` next to it in `.state`. Nothing in
 this checkout is written to. `test/unit/catalogue/test_demo_channels.py`
 parses both indexes and checks every step they name exists in the demo
 repository it points at, at a version the entry distributes.
+
+The demo server accepts the `acme` channel (`accepted_channels` in the
+settings `bin/demo-server` writes): the scenarios publish the signed index
+the release job leaves in `.state/channels/acme` as the git repository the
+server fetches (`.state/git/channels/acme.git`, carrying the channel's
+public key as `keys/<fingerprint>.pem`) with the `publish_channel` helper of
+`scenarios/lib.sh`, before `gb channel refresh` reads it.

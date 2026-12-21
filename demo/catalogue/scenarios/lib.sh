@@ -208,6 +208,103 @@ print(text.replace(sys.argv[2], ".state"))
 PY
 }
 
+# publish_channel CHANNEL ORG -- publish the signed channel index
+# bin/step-release-job leaves in .state/channels/<channel> as the git
+# repository the server fetches: a working clone under .state/work/channels/
+# pushed to the bare repository .state/git/channels/<channel>.git (the uri the
+# demo server's accepted_channels names).  A channel repository carries the
+# keys it vouches for, so the org's CI public key is copied in as
+# keys/<fingerprint>.pem.  Idempotent: nothing is committed or pushed when the
+# index and the key did not change.
+publish_channel() {
+  local channel=${1:?channel name required}
+  local org=${2:?organisation required}
+  local signed="$STATE_DIR/channels/$channel"
+  local work="$WORK/channels/$channel"
+  local bare="$GIT_MIRRORS/channels/$channel.git"
+  local pub="$STATE_DIR/keys/$org-ci.pub"
+  local fingerprint
+
+  require_file "$signed/channel.yaml"
+  require_file "$signed/channel.yaml.sig"
+  require_file "$pub"
+
+  fingerprint=$(gb_python - "$pub" <<'PY'
+import sys
+from pathlib import Path
+
+from gbcommon.catalogue.signing import public_key_fingerprint
+
+print(public_key_fingerprint(Path(sys.argv[1]).read_bytes()))
+PY
+)
+
+  if [[ ! -d "$work/.git" ]]; then
+    rm -rf "$work"
+    mkdir -p "$work"
+    git -C "$work" init -q -b main
+  fi
+  set_git_remote "$work" origin "$bare"
+  # Follow the published history when there is one, so a working clone lost
+  # between runs is rebuilt on top of the repository instead of diverging.
+  if [[ -d "$bare" ]]; then
+    git -C "$work" fetch -q origin >/dev/null 2>&1 || true
+    if git -C "$work" rev-parse -q --verify origin/main >/dev/null 2>&1; then
+      git -C "$work" reset -q --hard origin/main
+    fi
+  fi
+
+  cp "$signed/channel.yaml" "$signed/channel.yaml.sig" "$work/"
+  mkdir -p "$work/keys"
+  cp "$pub" "$work/keys/$fingerprint.pem"
+  if [[ -n "$(git -C "$work" status --porcelain)" ]]; then
+    git -C "$work" add -A
+    git_commit_as "$work" "Demo Channel Maintainer" "channel@demo.localhost" \
+      "publish the $channel channel index"
+  fi
+  if [[ ! -d "$bare" ]]; then
+    mkdir -p "$GIT_MIRRORS/channels"
+    git init -q --bare -b main "$bare"
+  fi
+  git -C "$work" push -q origin main \
+    || die "cannot publish the $channel channel repository at $bare"
+}
+
+# subscribe_channels NAME... -- set the space's channels: list to the named
+# channels (a bare subscription each: no priority, schedule or narrowing).
+# The catalogue pins are untouched.
+subscribe_channels() {
+  local space="${PIN_SPACE:-$(bash "$DEMO_BIN/demo-server" space-dir)/space.yaml}"
+  [[ $# -gt 0 ]] || die "subscribe_channels needs a channel name"
+  gb_python - "$space" "$@" <<'PY'
+import sys
+
+import yaml
+
+path = sys.argv[1]
+space = yaml.safe_load(open(path)) or {}
+space["channels"] = [{"name": name} for name in sys.argv[2:]]
+with open(path, "w") as handle:
+    handle.write(yaml.safe_dump(space, sort_keys=False))
+PY
+}
+
+# show_channels -- print the space's channels: list, paths shortened.
+show_channels() {
+  local space
+  space="$(bash "$DEMO_BIN/demo-server" space-dir)/space.yaml"
+  show "cat space.yaml   # channels:"
+  gb_python - "$space" "$STATE_DIR" <<'PY'
+import sys
+
+import yaml
+
+space = yaml.safe_load(open(sys.argv[1]))
+text = yaml.safe_dump({"channels": space.get("channels", [])}, sort_keys=False)
+print(text.replace(sys.argv[2], ".state"))
+PY
+}
+
 # build_file NAME CONFIG_YAML [STEP_URI] -- write a one-target build running
 # eval/toy-accuracy@1 with CONFIG_YAML (an inline YAML mapping); prints the
 # path.  STEP_URI defaults to the qualified catalogue reference; pass an

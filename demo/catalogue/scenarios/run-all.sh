@@ -5,7 +5,7 @@
 # Scenario 3 releases a new version on each run; the others use the latest.
 set -uo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-order=(03-release 01-contracts 02-dev-pins 04-pin-and-run 05-refused 06-restricted 11-shared-code)
+order=(03-release 01-contracts 02-dev-pins 04-pin-and-run 05-refused 06-restricted 11-shared-code 21-step-release 22-accept-and-gate 23-recipe-lock)
 results=()
 status=0
 for name in "${order[@]}"; do

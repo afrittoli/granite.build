@@ -90,7 +90,43 @@ running a dry-run `gb catalogue release` (scratch copy, throwaway key)
 changes the content hash of both steps, so both ship in the next catalogue
 release under one version.
 
-`run-all.sh` runs them in the order 3, 1, 2, 4, 5, 11 and prints a summary.
+**21. Step release** (`21-step-release.sh`). A step author tightens
+eval/toy-accuracy's contract and bumps its version: `gb step check` refuses
+a patch bump for a breaking contract change, the major bump the change
+requires passes. The maintainer merges the bump, and `bin/step-release-job`
+releases the step — a signed record in the records repository, an annotated
+tag in the catalogue repository — and signs the acme channel index (the copy
+under `.state/channels/acme`, verified with the acme public key). Each run
+releases a new major: the previous release's major plus one, with the limit
+minimum raised onto it (always a breaking change).
+
+**22. Accept and gate** (`22-accept-and-gate.sh`). The demo server's
+settings accept the acme channel (the index scenario 21 signed, published
+as a git repository under `.state/git/channels/acme.git`), with a gate that
+auto-admits the 1.x releases and holds every new major for an approval.
+`gb channel refresh` caches it, `gb channel status` shows admitted and
+pending per the gate, `gb channel approve` admits the pending major, and
+`gb channel withdraw` withdraws it (a withdrawn version never comes back).
+The space subscribes in its `space.yaml`, `gb space channels update` moves
+it to the channel's index, and a build naming
+`space://steps/acme:eval/toy-accuracy@1` runs. A recipe that locked the
+withdrawn major is refused at validation with the withdrawal named. Run
+scenario 21 first: each run of this scenario consumes the release the last
+run of scenario 21 cut.
+
+**23. Recipe lock** (`23-recipe-lock.sh`). acme-recipes carries the
+eval-channel recipe: a `steps:` requirement naming
+`acme:eval/toy-accuracy@1` with the range its resolution must satisfy. The
+scenario syncs the recipe into the seeded working clone, `gb recipe lock`
+resolves the reference through the space's subscription and writes
+`eval-channel.lock.yaml`, and `--check` passes. A build of the recipe
+carries its recipe and lock in the archive and runs the locked release;
+`gb build lineage` records the channel, the version and the lock
+(`resolution=channel channel=acme ... locked=True`). Needs scenarios 21
+and 22.
+
+`run-all.sh` runs them in the order 3, 1, 2, 4, 5, 6, 11, 21, 22, 23 and
+prints a summary.
 
 ## Results
 

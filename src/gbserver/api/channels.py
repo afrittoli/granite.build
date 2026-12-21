@@ -17,7 +17,9 @@ recipe lock endpoint is read-only, so a member of the space may call it too.
 """
 
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from urllib.parse import unquote, urlparse
 
 import yaml
 from fastapi import FastAPI, HTTPException, Request, status
@@ -149,6 +151,38 @@ def _accepted(name: str) -> AcceptedChannel:
     )
 
 
+def _space_config_data(uri: str) -> Dict[str, Any]:
+    """The parsed ``space.yaml`` a space's config URI names.
+
+    A ``file://`` URI names the space's directory (or the file itself) on
+    this server — the standalone space — so its ``space.yaml`` is read from
+    disk.  Any other URI is a git repository, read at the tip of its
+    default branch.
+
+    Args:
+        uri: The space's config URI, as ``get_space_config_uri`` returns it.
+
+    Returns:
+        The parsed document, {} when it is empty or not a mapping.
+
+    Raises:
+        FetchError: If a git-served space.yaml cannot be fetched.
+        OSError: If a file-served space.yaml cannot be read.
+        UnicodeDecodeError: If the bytes are not UTF-8.
+        yaml.YAMLError: If the document does not parse.
+    """
+    if uri.startswith("file:"):
+        path = Path(unquote(urlparse(uri).path))
+        if path.is_dir():
+            path = path / "space.yaml"
+        text = path.read_text(encoding="utf-8")
+    else:
+        blob, = fetch_git_files(uri, ["space.yaml"])
+        text = blob.decode("utf-8")
+    data = yaml.safe_load(text)
+    return data if isinstance(data, dict) else {}
+
+
 def _space_subscriptions(space_name: str) -> List[SpaceChannel]:
     """The space's channel subscriptions, read from its space.yaml.
 
@@ -163,9 +197,8 @@ def _space_subscriptions(space_name: str) -> List[SpaceChannel]:
             detail=f"Space '{space_name}' not found",
         )
     try:
-        blob, = fetch_git_files(get_space_config_uri(stored), ["space.yaml"])
-        data = yaml.safe_load(blob.decode("utf-8")) or {}
-    except (FetchError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        data = _space_config_data(get_space_config_uri(stored))
+    except (FetchError, OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -174,10 +207,7 @@ def _space_subscriptions(space_name: str) -> List[SpaceChannel]:
             ),
         ) from exc
     try:
-        return parse_space_channels(
-            data.get("channels") if isinstance(data, dict) else None,
-            accepted_channels(),
-        )
+        return parse_space_channels(data.get("channels"), accepted_channels())
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
