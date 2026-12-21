@@ -484,7 +484,7 @@ def test_the_project_channel_namespace_resolves_before_the_reserved_refusal(
 
 
 def test_an_unsubscribed_channel_keeps_the_catalogue_path(tmp_path: Path) -> None:
-    """A namespace no subscribed channel claims falls back to catalogues."""
+    """An unqualified reference still resolves the space's own steps."""
     step = _step_repo(tmp_path, versions=("1.0.0",))
     pool, channel, _accepted_channel, _cache = _pool(
         tmp_path, step, {"versions": ["1.0.0"]}, gate={"auto_admit": ">=1"}

@@ -602,11 +602,11 @@ steps:
 | `retry_enabled`, `retry_transparently` | Step-level retry behavior. |
 
 A `space://steps/<step>` reference is unqualified and resolves the space's own steps (legacy
-resolution, unverified): the space's own `steps/`, its `base_uris`, and the builtins. A step from a
-pinned catalogue is named `space://steps/<catalogue>:<step>@<major>`, with the catalogue's record
-name, for example `space://steps/acme-eval:eval/toy-accuracy@1`. See
-[Step namespaces](../configuration/deployment.md#step-namespaces) for aliases, mappings, turning
-space steps off, and the archive files a build carries.
+resolution, unverified): the space's own `steps/`, its `base_uris`, and the builtins. A step
+distributed by a channel is named `space://steps/<channel>:<step>@<major>`, with the channel's
+name as its namespace, for example `space://steps/acme:eval/toy-accuracy@1`. See
+[Step namespaces](../configuration/deployment.md#step-namespaces) for the qualified form and for
+turning space steps off.
 
 **Using the target's inputs:** A step accesses the target's inputs in one of two ways, depending
 on the step implementation. It can take them through its `config`, with the bound paths or values
@@ -808,36 +808,26 @@ converted to another type. Write a placeholder for a number or a boolean without
 value ends with `the value is the string "20"; remove the quotes around the parameter in
 build.yaml`.
 
-#### Recipe pins (`recipe.yaml`)
+#### Recipes (`recipe.yaml`)
 
 A recipe directory may hold a `recipe.yaml` next to `build.yaml` and `parameters.yaml`. It is
-never rendered. It pins the catalogue steps the recipe uses to the releases it was tested with:
+never rendered. Its top-level `steps:` mapping names, by channel-qualified reference
+(`<channel>:<step>@<major>`), the steps the recipe takes from the channels its space subscribes
+to, each with the version range its resolution must satisfy:
 
 ```yaml
 name: eval-smoke
 description: Quick accuracy and latency check of one model.
-catalogues:
-  - name: acme-eval
-    uri: git+https://host/acme/eval-steps.git
-    version: 1.0.0
-    commit: <40 hex>
-    steps: [eval/toy-accuracy@1, eval/toy-latency@1]
 steps:
   acme:eval/score@2: ">=2.3"
 ```
 
-When the build archive carries a `recipe.yaml`, gbserver resolves each listed step from the
-pinned release, at the pinned major, and every other step through the space. The space must list
-each pinned `uri` in its `catalogues:`; the server verifies the pinned release as it would verify
-the space's own pin of that URI. A `step_uri` asking another major of a pinned step, or a pinned
-release that lacks the step, fails the build. Without `recipe.yaml` nothing changes. See
-[Recipe pins](../configuration/deployment.md#recipe-pins) for the server side.
+When the build archive carries a `recipe.yaml`, a `space://steps/<channel>:<step>@<major>` step
+of that build resolves through the channel at the newest version that is admitted, offered by
+the index the space accepted and satisfies the range. A step the recipe constrains must be asked
+for by one of the majors its references name. Without `recipe.yaml` nothing changes. See
+[Recipes](../configuration/deployment.md#recipes) for the server side.
 
-The top-level `steps:` mapping names, by channel-qualified reference
-(`<channel>:<step>@<major>`), the steps the recipe takes from the channels its space subscribes
-to, each with the version range its resolution must satisfy. A
-`space://steps/<channel>:<step>@<major>` step of that build resolves through the channel at the
-newest version that admits, is offered by the index the space accepted and satisfies the range.
 When the recipe directory also holds `<recipe-name>.lock.yaml` (written by
 `gb recipe lock`, see [Step releases and channels](../channels/README.md#lock-files)), its
 entries pin those references exactly: the locked version must still be one the channel offers

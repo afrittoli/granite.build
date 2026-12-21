@@ -1,5 +1,0 @@
-# eval-smoke: defaults; a user overrides them with --param-file.
-LIMIT: 20
-THRESHOLD: 0.7
-REQUESTS: 10
-RESULTS_URI: "env:///tmp/gb-demo-eval-smoke"

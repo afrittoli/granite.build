@@ -126,9 +126,8 @@ class GBServerDeploymentSettings(BaseModel):
 
     catalogue_local_recipes: CatalogueLocalRecipes = "allow"
     """``allow``: a build may carry a local recipe (a ``recipe.yaml``
-    submitted with the build archive, unpinned); ``refuse``: a build that
-    carries one is refused when it is validated, so every recipe comes
-    pinned from a repository."""
+    submitted with the build archive); ``refuse``: a build that carries one
+    is refused when it is validated."""
 
     catalogue_config_coercion: CatalogueConfigCoercion = "literal"
     """``literal``: before a channel step's config is checked against its

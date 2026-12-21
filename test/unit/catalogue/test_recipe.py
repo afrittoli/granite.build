@@ -30,7 +30,6 @@ def test_valid_recipe():
     assert recipe.description.startswith("Quick")
     assert recipe.requirements == {"acme:eval/score@2": ">=2.3,<3"}
     assert recipe.sha256 == "f00d"
-    assert recipe.source == "local"
 
 
 def test_recipe_without_steps_has_no_requirements():

@@ -80,24 +80,6 @@ services:
     ports:
       - "127.0.0.1:8081:8080"
 
-  internal-pypi:
-    image: docker.io/pypiserver/pypiserver:latest
-    restart: unless-stopped
-    command:
-      - "run"
-      - "-p"
-      - "8080"
-      - "-a"
-      - "update"
-      - "-P"
-      - "/data/.htpasswd"
-      - "--disable-fallback"
-      - "/data/packages"
-    volumes:
-      - ./.state/internal-pypi:/data:z
-    ports:
-      - "127.0.0.1:8082:8080"
-
   # ----------------------------------------------------------- OCI registries
   public-oci:
     image: ghcr.io/project-zot/zot-minimal:latest
@@ -108,17 +90,7 @@ services:
     ports:
       - "127.0.0.1:5001:5000"
 
-  internal-oci:
-    image: ghcr.io/project-zot/zot-minimal:latest
-    restart: unless-stopped
-    volumes:
-      - ./zot/config.json:/etc/zot/config.json:ro,z
-      - internal-oci-data:/var/lib/registry
-    ports:
-      - "127.0.0.1:5002:5000"
-
 volumes:
   public-git-data:
   internal-git-data:
   public-oci-data:
-  internal-oci-data:

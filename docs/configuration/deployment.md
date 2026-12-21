@@ -38,7 +38,7 @@ Nothing deployment-specific is built into the code: a shared server sets its own
 | `catalogue_store_dir` | `GBSERVER_CATALOGUE_STORE_DIR` | `$GBSERVER_DATA_DIR/catalogues` (`~/.gbserver/catalogues`) | Where the channel cache keeps fetched channel indexes and step trees. |
 | `accepted_channels` | (YAML only) | none | Channels this server accepts steps from: each entry holds a channel's `name` (its namespace), `uri` (its repository), `keys` (the public key fingerprints allowed to sign its `channel.yaml`) and `gate` (how its new versions are admitted). See [Channels](../channels/README.md). |
 | `catalogue_space_steps` | `GBSERVER_CATALOGUE_SPACE_STEPS` | `allow` | `allow`: an unqualified `space://steps/<step>` resolves the space's own steps (legacy, unverified); `refuse`: a build using one for a step that is not a builtin is refused. See [Step namespaces](#step-namespaces). |
-| `catalogue_local_recipes` | `GBSERVER_CATALOGUE_LOCAL_RECIPES` | `allow` | `allow`: a build may carry a local recipe (a `recipe.yaml` submitted with the build archive, unpinned); `refuse`: a build that carries one is refused when it is validated, so every recipe comes pinned from a repository. A build without a recipe is not affected. |
+| `catalogue_local_recipes` | `GBSERVER_CATALOGUE_LOCAL_RECIPES` | `allow` | `allow`: a build may carry a local recipe (a `recipe.yaml` submitted with the build archive); `refuse`: a build that carries one is refused when it is validated. A build without a recipe is not affected. |
 | `catalogue_config_coercion` | `GBSERVER_CATALOGUE_CONFIG_COERCION` | `literal` | `literal`: before a channel step's config is checked against its definition schema, a string is converted when the field's declared type is integer, number or boolean and the string is exactly a literal of that type (`"20"` to 20, `"0.7"` to 0.7, `"true"` to true); `off`: no conversion happens and the string fails the check. A migration aid: the default will change to `off` and the setting will later be removed, so unquoted typed placeholders are the recommended form. |
 | `build_update` / `build_events` | `GBSERVER_BUILD_UPDATE` / `GBSERVER_BUILD_EVENTS` | `true` / `true` | Capabilities advertised to clients. |
 | `public_space_lh_subnamespace` | (YAML only) | `public` | Lakehouse namespace of the public space (removed with Lakehouse). |
@@ -73,7 +73,7 @@ need no separate configuration.
 ## Recipes
 
 A build may carry a `recipe.yaml` (see
-[Recipe pins](../builds/build-yaml-specification.md#recipe-pins-recipeyaml)) next to its `build.yaml`.
+[Recipes](../builds/build-yaml-specification.md#recipes-recipeyaml)) next to its `build.yaml`.
 Its `steps:` mapping names, by channel-qualified reference
 (`<channel>:<step>@<major>`), the steps the build takes from the channels its space subscribes to,
 each with the version range the resolution must satisfy. A `<recipe-name>.lock.yaml` beside it pins
@@ -82,9 +82,8 @@ the build serves the lock copy the server stored on the first run, never one rea
 again. `gb recipe lock` resolves and writes the lock. See
 [Lock files](../channels/README.md#lock-files).
 
-A server can turn local recipes off with `catalogue_local_recipes: refuse`: a build that carries an
-unpinned `recipe.yaml` is refused when it is validated, with a message that asks for a recipe pinned
-from a repository. A build without a recipe is not affected.
+A server can turn local recipes off with `catalogue_local_recipes: refuse`: a build that carries a
+`recipe.yaml` is refused when it is validated. A build without a recipe is not affected.
 
 ## Step namespaces
 
