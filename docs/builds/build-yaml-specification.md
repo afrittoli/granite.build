@@ -822,6 +822,8 @@ catalogues:
     version: 1.0.0
     commit: <40 hex>
     steps: [eval/toy-accuracy@1, eval/toy-latency@1]
+steps:
+  acme:eval/score@2: ">=2.3"
 ```
 
 When the build archive carries a `recipe.yaml`, gbserver resolves each listed step from the
@@ -830,6 +832,19 @@ each pinned `uri` in its `catalogues:`; the server verifies the pinned release a
 the space's own pin of that URI. A `step_uri` asking another major of a pinned step, or a pinned
 release that lacks the step, fails the build. Without `recipe.yaml` nothing changes. See
 [Recipe pins](../configuration/deployment.md#recipe-pins) for the server side.
+
+The top-level `steps:` mapping names, by channel-qualified reference
+(`<channel>:<step>@<major>`), the steps the recipe takes from the channels its space subscribes
+to, each with the version range its resolution must satisfy. A
+`space://steps/<channel>:<step>@<major>` step of that build resolves through the channel at the
+newest version that admits, is offered by the index the space accepted and satisfies the range.
+When the recipe directory also holds `<recipe-name>.lock.yaml` (written by
+`gb recipe lock`, see [Step releases and channels](../channels/README.md#lock-files)), its
+entries pin those references exactly: the locked version must still be one the channel offers
+the space, and its content hash must still match the release record. The lock file travels with
+the build archive; a restart of the build serves the copy the server stored on its first run.
+Lineage records a channel step's resolution with its channel, version, commit, content hash,
+and whether a lock entry pinned it.
 
 #### Jinja templates (`{{ … }}`)
 

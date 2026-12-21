@@ -86,6 +86,23 @@ _UNRELEASED_RECORD = {
     "resolution": "catalogue",
 }
 
+# A step resolved from a channel (``ChannelHit.lineage``): the channel,
+# version, commit, content hash, that it verified, and whether a lock entry
+# pinned the release.
+_CHANNEL_RECORD = {
+    "resolution": "channel",
+    "channel": "acme",
+    "step": "eval/score",
+    "major": 2,
+    "version": "2.4.1",
+    "commit": "a" * 40,
+    "content_hash": "sha256:" + "b" * 64,
+    "repository": "https://git.example.com/acme/eval-steps.git",
+    "dir": "eval/score",
+    "verified": True,
+    "locked": True,
+}
+
 
 def _steps_facet(*records_by_key) -> dict:
     """A ``job_input_params`` facet: one step per (metadata key, record) pair.
@@ -224,6 +241,26 @@ def test_format_step_lineage_resolution_records():
         format_step_lineage({"step": "builtin://monitor", "resolution": "builtin"})
         == "builtin://monitor: resolution=builtin"
     )
+
+
+def test_format_step_lineage_channel_record():
+    # A channel step prints its label and the channel, version, commit,
+    # short content hash (the ``sha256:`` prefix dropped), that it verified
+    # and whether a lock entry pinned it.
+    assert format_step_lineage(_CHANNEL_RECORD) == (
+        "eval/score@2: resolution=channel channel=acme version=2.4.1 "
+        f"commit={'a' * 40} content_hash=bbbbbbbb verified=True locked=True"
+    )
+    # Without a lock entry, the fresh resolution says so.
+    fresh = {**_CHANNEL_RECORD, "locked": False}
+    assert format_step_lineage(fresh).endswith("verified=True locked=False")
+
+
+def test_step_lineage_lines_print_channel_records():
+    # A channel record rides the ``catalogue`` metadata key, so it parses
+    # out of a facet and prints like any other step record.
+    rows = [{"job_id": "job-1", "step_lineage": [_CHANNEL_RECORD]}]
+    assert step_lineage_lines(rows) == [format_step_lineage(_CHANNEL_RECORD)]
 
 
 def test_step_lineage_lines_print_each_step_once_per_job():
@@ -369,6 +406,18 @@ def test_lineage_command_full_format_prints_step_lineage_section():
     assert "Build Lineage" in result.output
     assert "Step lineage:" in result.output
     assert format_step_lineage(_RELEASED_RECORD) in result.output
+
+
+def test_lineage_command_prints_channel_step_lineage():
+    payload = _lineage_payload(
+        _steps_facet(("catalogue", _CHANNEL_RECORD)),
+    )
+
+    result = _invoke_lineage(payload, ["--quiet"])
+
+    assert result.exit_code == 0, result.output
+    assert "Step lineage:" in result.output
+    assert format_step_lineage(_CHANNEL_RECORD) in result.output
 
 
 def test_lineage_command_json_carries_step_lineage():

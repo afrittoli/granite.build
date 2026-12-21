@@ -613,7 +613,11 @@ class TargetStepRun(Run):
         A catalogue step's record (catalogue name, uri, version, commit,
         step name, major, content hash, signer or ``unreleased``, and
         ``resolution: catalogue``) rides the same event as any step metadata,
-        so it lands in the step's lineage next to its config.  A step that
+        so it lands in the step's lineage next to its config.  A channel
+        step's record is the same kind: ``resolution: channel`` with the
+        channel, version, commit, content hash, ``verified: true`` and
+        whether a lock entry pinned the release (``ChannelHit.lineage``).
+        A step that
         did not come from a catalogue records how it resolved instead, under
         the ``resolution`` key: ``{"resolution": "space", "verified": false}``
         for the space's own steps (legacy resolution),

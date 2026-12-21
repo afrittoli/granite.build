@@ -4,6 +4,7 @@
 
 import re
 import threading
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +14,7 @@ from urllib.parse import ParseResult, unquote, urlparse
 
 import yaml
 
+from gbcommon.catalogue.lockfile import LockEntry
 from gbcommon.catalogue.mappings import RESERVED_CATALOGUE_NAME
 from gbcommon.catalogue.steptemplate import (
     STEP_TEMPLATE_FILE_NAME,
@@ -339,7 +341,10 @@ class SpaceURI(URI):
 
         The namespace names a channel the space subscribes to; the step
         resolves through the channel's pool, at the versions the index the
-        space accepted offers.  The longest step name is tried first; a
+        space accepted offers, narrowed by the requirement the build's
+        recipe states for the reference and pinned by its lock entry when
+        it holds one (see :meth:`set_recipe_channels`).  The longest step
+        name is tried first; a
         shorter one is tried only when the channel serves no step of the
         longer name (the remainder is then a sub-asset path inside the
         step).  A channel reference never falls back to ``base_uris``.
@@ -362,8 +367,9 @@ class SpaceURI(URI):
         """
         failure: Optional[ValueError] = None
         for name, major, rest in SpaceURI._iter_step_name_major_rest(after, uristr):
+            requirement, locked = SpaceURI._recipe_channel_pin(channel, name, major)
             try:
-                hit = pool.lookup(channel, name, major, None, None)
+                hit = pool.lookup(channel, name, major, requirement, locked)
             except ValueError as exc:
                 # CatalogueError is already a ValueError; remember the
                 # longest name's failure for when every candidate misses.
@@ -374,6 +380,35 @@ class SpaceURI(URI):
         if failure is not None:
             raise failure
         raise ValueError(f"Unresolvable space uri : {uristr}")
+
+    @staticmethod
+    def _recipe_channel_pin(
+        channel: str, step: str, major: Optional[int]
+    ) -> Tuple[Optional[str], Optional["LockEntry"]]:
+        """The recipe's requirement and lock entry for a channel reference.
+
+        Reads what :meth:`set_recipe_channels` installed for this build:
+        the version range its ``recipe.yaml`` states for
+        ``<channel>:<step>@<major>``, and the entry its lock file pins for
+        that reference.  A reference without a major (or one the recipe
+        does not name) gets neither — the lookup then resolves freely.
+
+        Args:
+            channel: The channel's name (the namespace of the reference).
+            step: The step's name.
+            major: The major the reference asks for, or None.
+
+        Returns:
+            ``(requirement, locked)`` — the version range string and the
+            lock entry, either possibly None.
+        """
+        tl = SpaceURI._thread_local
+        requirements = getattr(tl, "recipe_requirements", None) or {}
+        locked = getattr(tl, "recipe_lock", None) or {}
+        if major is None or (not requirements and not locked):
+            return None, None
+        ref = f"{channel}:{step}@{major}"
+        return requirements.get(ref), locked.get(ref)
 
     @staticmethod
     def _channel_hit_uri(hit, rest: str, uristr: str) -> URI:
@@ -741,6 +776,46 @@ class SpaceURI(URI):
     def current_channels(cls):
         """The ``ChannelPool`` in force on this thread, or None."""
         return getattr(cls._thread_local, "channels", None)
+
+    @classmethod
+    def set_recipe_channels(
+        cls,
+        requirements: Optional[Dict[str, str]],
+        locked: Optional[Mapping[str, "LockEntry"]],
+    ) -> None:
+        """Set the build's recipe for channel step lookups, or empty.
+
+        A recipe may state a version range for each channel-qualified
+        reference it uses (``recipe.yaml`` ``steps:``, keyed
+        ``<channel>:<step>@<major>``) and carry a lock file
+        (``<recipe-name>.lock.yaml``) that pins references exactly.  A
+        channel step lookup of a reference the recipe names passes the
+        requirement and, when the lock holds an entry for it, the locked
+        entry to the channel pool.  A build without a recipe passes empty
+        values, removing what a previous build on the thread left.
+
+        Args:
+            requirements: The recipe's requirements, by reference.
+            locked: The lock file's entries, by reference.
+        """
+        cls._thread_local.recipe_requirements = dict(requirements or {})
+        cls._thread_local.recipe_lock = dict(locked or {})
+
+    @classmethod
+    def current_recipe_channels(
+        cls,
+    ) -> Tuple[Dict[str, str], Dict[str, "LockEntry"]]:
+        """The recipe's channel requirements and lock entries on this thread.
+
+        Returns:
+            ``(requirements, locked)`` — the mapping
+            ``<channel>:<step>@<major>`` to version range, and to lock
+            entry; both empty when no build recipe is in force.
+        """
+        return (
+            dict(getattr(cls._thread_local, "recipe_requirements", None) or {}),
+            dict(getattr(cls._thread_local, "recipe_lock", None) or {}),
+        )
 
     @classmethod
     def catalogue_lineage(cls, uristr: str) -> Optional[Dict]:
@@ -1825,9 +1900,12 @@ class SpaceURI(URI):
         cls._thread_local.space_secrets = space_secrets
         cls._thread_local.base_uris = base_uris
         # A new space starts with no catalogues; set_catalogues adds them,
-        # and with no channel subscriptions; set_channels adds those.
+        # with no channel subscriptions; set_channels adds those, and with
+        # no build recipe for channel lookups; set_recipe_channels adds one.
         cls._thread_local.catalogues = None
         cls._thread_local.channels = None
+        cls._thread_local.recipe_requirements = {}
+        cls._thread_local.recipe_lock = {}
         cls._thread_local.catalogue_lineage = {}
         cls._thread_local.catalogue_step_dirs = {}
         cls._thread_local.catalogue_step_templates = {}

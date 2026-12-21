@@ -94,7 +94,11 @@ def _step_resolution(step_uri: str, resolved: URI) -> str:
         space's own ``steps/``, its ``base_uris``), and ``"file"`` when it
         was written as anything else (a ``file://`` or bare-path reference,
         or a direct git URI), resolved outside the space.  Neither a
-        ``space`` nor a ``file`` step is verified.
+        ``space`` nor a ``file`` step is verified.  A catalogue or channel
+        step never reaches this: it carries a catalogue record instead
+        (``resolution: catalogue`` or ``channel``, the latter with the
+        channel, version, commit, content hash and ``verified: true`` —
+        see ``ChannelHit.lineage``).
     """
     try:
         path = Path(urlparse(str(resolved)).path).resolve()
