@@ -364,7 +364,6 @@ A space subscribes to accepted channels with a `channels:` list in its `space.ya
 ```yaml
 channels:                           # a space.yaml
   - name: acme
-    priority: 10
     schedule: "@daily"
     narrow:
       steps: [eval/score, eval/judge]
@@ -374,7 +373,6 @@ channels:                           # a space.yaml
 
 Each subscription names an accepted channel and may hold:
 
-- `priority`: an integer, unique among the space’s subscriptions.
 - `schedule`: when the subscription is due for `gb space channels update`; running updates on a schedule comes after the MVP. Without a cron library only the `@hourly`, `@daily` and `@weekly` names are understood; any other schedule is refused. A subscription without a schedule is always due.
 - `narrow`: what the space takes from the channel. `steps` lists the step names subscribed to; `caps` maps a step to a version range cap, and a resolution above the cap is refused, whatever the gate admitted. Without `narrow` the subscription takes the whole channel.
 
@@ -584,7 +582,7 @@ Channels move work between authoring, release, distribution, admission, subscrip
 | Distribute | List and sign a channel | Not modelled | Channel maintainer; `channel.yaml`, `gb channel sign`, published with the channel’s public keys |
 | Admit | Accept a channel | Not modelled: any repo the space repo lists in `base_uris` | System admin; `accepted_channels` in deployment settings, with pinned keys and a gate |
 | Admit | Refresh and gate | Not modelled | System admin; `gb channel refresh`, `approve`, `withdraw`, `status`, with a super-admin token |
-| Subscribe | Add a channel to a space | Space repo writer edits `base_uris` in `space.yaml` | Space admin; `channels:` in `space.yaml`, with priority, schedule and narrowing |
+| Subscribe | Add a channel to a space | Space repo writer edits `base_uris` in `space.yaml` | Space admin; `channels:` in `space.yaml`, with schedule and narrowing |
 | Subscribe | Take newer versions | Implicit: the next space load gets the branch head of each git `base_uris` entry | `gb space channels update` moves the space to the server’s verified index when a space admin runs it; a subscription’s schedule picks which subscriptions it moves |
 | Subscribe | Use a shared recipe | User runs a recipe by path from a clone of its repo. It uses whichever steps the space resolves at that time | A recipe lives in any git repo, private or public; a build from it resolves each reference through the space’s subscriptions and runs the releases the lock file pins |
 | Subscribe | Bring a step for one build | Space member puts the step directory beside `build.yaml`. The CLI sends it in the build archive, and a relative `file:` `step_uri` resolves inside it. Only that build sees the step | The same, where the `step_sources` policy admits it. The step is not shared with the space, and has no version or signature; a step shared with a space is released and distributed through a channel |
@@ -729,7 +727,7 @@ The MVP demonstrates the design; it does not run in production as it is. Once th
 | 2. Channels and trust | The `channel.yaml` format with `gb channel check`, `sign` and `verify`; the `accepted_channels` setting with pinned keys, and a pinned signer required outside development servers; `gb channel refresh` (index verification, record verification, tree checks, conflict checks); the range pinning (`offered.json`); the recheck of admitted versions against the current trusted keys on every refresh | A dev system accepts a demo channel and refreshes it, and a version whose signer is no longer trusted is held | Done in the MVP |
 | 3. Admission gate and withdrawal | The gate rules and admission states; `gb channel approve`, `withdraw` and `status`; withdrawal that lists the builds that used a version, through a lineage search | A dev system gates a version, and a withdrawal names the builds that used the version | Done in the MVP |
 | 4. Distribution | OCI and PyPI distributions, ported from the earlier distribution code; mirror rules for air-gapped sites; every copy verified against the signed record | A system accepts a channel from an OCI distribution and from a package index, each copy verified against the same record | Done in the MVP |
-| 5. Spaces and resolution | `channels:` in `space.yaml`, with priority, schedule and narrowing; `gb space channels update`; the `step_sources` policy; resolution as offered ∩ admitted ∩ narrowed, reading only cached trees; the missing-version error | A dev space subscribes, narrows and updates, a build resolves a channel step, and a production server refuses a `file://` step | Done in the MVP |
+| 5. Spaces and resolution | `channels:` in `space.yaml`, with schedule and narrowing; `gb space channels update`; the `step_sources` policy; resolution as offered ∩ admitted ∩ narrowed, reading only cached trees; the missing-version error | A dev space subscribes, narrows and updates, a build resolves a channel step, and a production server refuses a `file://` step | Done in the MVP |
 | 6. Recipes, locks and lineage | `recipe.yaml` requirements; `gb recipe lock` with `--check`; lock entries checked against the range; the lock file format with its deterministic serialisation; the read-only resolve endpoint; recipe builds carrying the recipe and lock in the archive; the lineage fields, `gb build lineage` and `--show-withdrawn` | A recipe with two channel steps runs from a lock file, a lock entry pins it across runs, and lineage prints channel, version, commit, content hash, verified, locked and policy | Done in the MVP |
 | 7. Framework steps and prod | A definition with a version for each of the 35 framework steps and a drift unit test; selective CI by content hash; the framework steps the `gb` channel distributes (see Open questions) released through it; prod switched to it, then the `configurations/assets` copies removed | Prod resolves the framework steps from the `gb` channel, and `make publish-step` is gone | Not started |
 | 8. Wider distribution | `gb step init` (bash) and `gb channel init`; both run without a gbserver | The stubs written by both commands pass `gb step check` and `gb channel check` | Done in the MVP |
