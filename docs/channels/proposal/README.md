@@ -1,4 +1,4 @@
-<!-- Exported from the Claude Doc on 2026-12-21 (rev 287). Suggestions not yet accepted are not included. Diagrams: mermaid versions written from the doc diagrams; SVGs rendered from the doc are in diagrams/. -->
+<!-- Exported from the Claude Doc on 2026-12-21 (rev 287). Suggestions not yet accepted are not included. Diagrams: mermaid versions written from the doc diagrams; SVGs for diagrams 01, 02 and 04 are in diagrams/; diagrams 03 and 05 are mermaid only. -->
 
 # Proposal: versioned steps distributed through channels
 
@@ -30,13 +30,14 @@ flowchart LR
   repo["<b>Step repository</b><br/>definition with its version<br/>implementations per environment<br/>one repo, many steps"]
   rel["<b>gb step release</b><br/>checks the bump for the diff<br/>record: commit, content hash<br/>signed; tag eval/unitxt/v2.3.0"]
   chan["<b>Channel repository</b><br/>signed channel.yaml<br/>repos, offered versions<br/>public keys, withdrawals"]
-  build["<b>Build</b><br/>names channel, step, major:<br/>space://steps/acme:eval/score@2"]
+  build["<b>Build</b><br/>names channel, step, major:<br/>space://steps/acme:eval/score@2<br/>recipe lock pins the release"]
   srv["<b>gbserver (system admin)</b><br/>accepts channels, pins keys<br/>refresh verifies index, records<br/>admission gate admits versions<br/>resolves from cached trees"]
-  space["<b>Space</b><br/>subscribes to channels<br/>narrows steps, caps versions<br/>recipe lock pins the release"]
+  space["<b>Space</b><br/>subscribes to channels<br/>narrows steps, caps versions"]
   lin["Lineage: channel, version, commit, content hash, verified, locked, policy"]
   repo --> rel --> chan
-  rel -- "refresh: index, records" --> srv
-  chan -- subscribes --> space
+  chan -- "refresh: index" --> srv
+  rel -- "records" --> srv
+  space -- subscribes --> chan
   build --> srv
   space --> srv
   srv --> lin
@@ -46,7 +47,7 @@ flowchart LR
 
 <!-- SVG version: ![A build runs only steps a channel offers, the system admitted and the space takes](diagrams/01-overview.svg) -->
 
-An author’s repo holds many steps, each with a definition and its implementations. The author releases a step with `gb step release`, which checks the version bump the contract change requires and writes a signed record of one commit and the step’s content hash; the release is identified in the repo by an annotated tag such as `eval/unitxt/v2.3.0`. A channel maintainer lists the repo and the versions the channel offers in a `channel.yaml`, signs it and publishes it in a channel repository that carries the channel’s public keys. A system admin accepts the channel with the key fingerprints to trust and the admission gate, and runs `gb channel refresh`, which verifies the index and every new version’s record and runs the gate. A space admin subscribes the space and may narrow what it takes from the channel. At build time the server resolves a reference from the cached, verified step trees, and a lock file next to a recipe pins the exact release. Signatures and conflicts are checked when a channel is accepted, refreshed or subscribed to, never at build time.
+An author’s repo holds many steps, each with a definition and its implementations. The author releases a step with `gb step release`, which checks the version bump the contract change requires and writes a signed record of one commit and the step’s content hash; the release is identified in the repo by an annotated tag such as `eval/unitxt/v2.3.0`. A channel maintainer lists the repo and the versions the channel offers in a `channel.yaml`, signs it and publishes it in a channel repository that carries the channel’s public keys. A system admin accepts the channel with the key fingerprints to trust and the admission gate, and runs `gb channel refresh`, which verifies the index and every new version’s record and runs the gate. A space admin subscribes the space and may narrow what it takes from the channel. At build time the server resolves a reference from the cached, verified step trees, and a lock file next to a recipe pins the exact release. Signatures and conflicts are checked when a channel is accepted or refreshed, never at build time.
 
 - **Step release**: one step, one version, one commit, one content hash, signed. [Step definition](#step-definition), [Versioning and releases](#versioning-and-releases)
 - **Channel**: a signed index of repositories and versions, maintained independently of any deployed system. [Channel](#channel)
@@ -79,13 +80,13 @@ flowchart LR
 
 A contributor opens one PR with the change and the step’s new version in its definition. The release tooling diffs the contract with the previous release of the same step and enforces the minimum bump: a breaking change needs a major, a compatible addition a minor, anything else a patch. A release covers one step; the other steps in the repo keep their versions and their test results. The channel lists the new version, exactly or through a range it already carries. The gate admits it under its rules, and spaces take it when their subscriptions update. A security fix is a patch release of the one step with nothing else in it. A bad version is withdrawn, which blocks the new builds and restarts that would use it.
 
-None of this slows down development. On a development server a build may name a step by a `file://` path or a direct git URI with a commit pin, and a build can replace any step of a recipe with a local copy, so an author changes and runs as many steps as they need without releasing anything. The `step_sources` policy keeps this off shared and production servers. Detail: [Developing without a release](#developing-without-a-release), [Contract changes](#contract-changes-capture-check-convey-break), [Change scenarios](#change-scenarios).
+None of this slows down development. On a development server a build may name a step by a `file://` path or a direct git URI with a commit pin, and, after the MVP, a build can replace any step of a recipe with a local copy, so an author changes and runs as many steps as they need without releasing anything. The `step_sources` policy keeps this off shared and production servers. Detail: [Developing without a release](#developing-without-a-release), [Contract changes](#contract-changes-capture-check-convey-break), [Change scenarios](#change-scenarios).
 
 ## What changes for whom
 
 | Who | Today | With channels |
 | --- | --- | --- |
-| Build authors | Name steps as `space://steps/<name>`; run recipes by path from a clone | The same names with a channel and a major (`acme:eval/score@2`, the `gb` channel implied when none is named); recipes by name, each step a reference with a range, a lock file pinning the release; validation errors name the step, the requirement, what is offered and which channel to update |
+| Build authors | Name steps as `space://steps/<name>`; run recipes by path from a clone | The same names with a channel and a major (`acme:eval/score@2`, the `gb` channel implied when none is named); recipes from any git repo, each step a reference with a range, a lock file pinning the release; validation errors name the step, the requirement, what is offered and which channel to update |
 | Step and recipe authors | A PR to granite.build, `make publish-step`, copies and drift checks | A PR to any step repo: definition, implementations, tests, version. `gb step release` checks the bump and signs the record; `gb step init` writes a stub that passes `gb step check` |
 | Channel maintainers | No role | Maintain and sign a `channel.yaml`, publish it with the channel’s public keys; `gb channel init` starts a channel repository |
 | System admins | A `base_uris` chain; builds do not record which commit a step came from | Accept channels with pinned keys and a gate; run `gb channel refresh`, `approve`, `withdraw` and `status`; the system cache of admitted indexes and step trees |
@@ -98,15 +99,14 @@ None of this slows down development. On a development server a build may name a 
 2. **The release tooling enforces the bump.** A breaking contract change requires a major, a compatible addition a minor, anything else a patch. Why: a version that must go up on every change is a rule every contributor meets on every PR and every reviewer checks; the contract diff decides. [Contract changes](#contract-changes-capture-check-convey-break)
 3. **Channels are the unit of distribution and trust.** A channel is a signed index, maintained by channel maintainers independent of any deployed system, listing the repos it distributes and the signer of each; the channel name is the namespace of every step it distributes, and a repo belongs to one channel. Why: a version says what changed, and says nothing about who stands behind the code or whether a deployment may run it; distribution and trust need a unit of their own. [Channel](#channel)
 4. **System admins accept channels and run the admission gate; space admins subscribe and may narrow.** A version is available to a build when the channel offers it, the system admitted it and the space’s narrowing permits it. Why: which code a deployment may run is the operator’s decision, and which of that a team uses is the team’s; one gate per deployment, one subscription per space. [Accepting, caching and the admission gate](#accepting-caching-and-the-admission-gate)
-5. **A reference names the channel and the major.** `space://steps/<channel>:<step>@<major>`, with the project’s `gb` channel as the default; recipes always qualify step names with the channel, except the project channel. Why: the major is the compatibility promise, and the channel is the namespace, so a reference states both where the step comes from and what contract it may carry. [Resolution](#resolution)
+5. **A reference names the channel and the major.** `space://steps/<channel>:<step>@<major>`, with the project’s `gb` channel as the default; recipes qualify step names with their channel, and for the project channel the qualifier may be left out. Why: the major is the compatibility promise, and the channel is the namespace, so a reference states both where the step comes from and what contract it may carry. [Resolution](#resolution)
 6. **Recipes state requirements; the lock file pins releases.** A recipe maps each reference to a version range, and a lock file next to the recipe records the exact release: version, commit, content hash, repository. Why: ranges express compatibility, locks give reproducibility; the build runs the lock, the author writes the range. [Recipes](#recipes)
 
-7) **Signatures and conflicts are checked at accept, refresh and update time, never at build time.** The space records the accepted index commit, and a range in an index is resolved to a version list once, at refresh. Why: builds stay fast and offline, and a tag pushed after the channel published an index changes nothing until the channel publishes a new one. [Accepting, caching and the admission gate](#accepting-caching-and-the-admission-gate)
-8) **Withdrawal is permanent and reaches locked builds.** A withdrawn version is skipped by new resolutions, a locked build that would use it fails naming the withdrawal, and lineage and the cache keep it. Why: a bad version has to be stoppable on every system that admitted it, without rewriting what past builds recorded. [Withdrawal](#withdrawal)
-9) **Development needs no release.** The `step_sources` policy is `any` on local, standalone and development servers, where a build may name a step by `file://` path or a direct git URI with a commit pin, and `--with-step` replaces a recipe’s step for one build. Elsewhere the default is `channels-only`, and production docs recommend it. Why: if every edit needed a release, authors would avoid changing shared steps. [Developing without a release](#developing-without-a-release)
-10) **Git is the authoring backend; OCI and PyPI are distribution backends; mirrors serve air-gapped sites.** The channel definition lists distributions per repository, system admins may add mirror rules, and the server verifies every copy against the signed record and the content hash. Why: the signature covers content, not location, so where a release came from does not change what verifies. [Restricted networks](#restricted-networks)
-11) **Keyed signing first.** Step records and channel indexes are signed with ECDSA P-256 keys; the project channel signs with a keyed signer, Sigstore keyless signing is follow-up work, and secret management for signing keys is pluggable. Why: keyed signing works everywhere, on git and CI, with no external service to run first. [Signing and verification](#signing-and-verification)
-12) **No migration.** The earlier design of this proposal exists only as a demo, with no deployment using it; channels replace it and the demo is converted. Why: nothing outside the demo has to move. [Implementation plan](#implementation-plan)
+7. **Signatures and conflicts are checked at accept and refresh time, never at build time.** The space records the accepted index commit, and a range in an index is resolved to a version list once, at refresh. Why: builds stay fast and offline, and a tag pushed after the channel published an index changes nothing until the channel publishes a new one. [Accepting, caching and the admission gate](#accepting-caching-and-the-admission-gate)
+8. **Withdrawal is permanent and reaches locked builds.** A withdrawn version is skipped by new resolutions, a locked build that would use it fails naming the withdrawal, and lineage and the cache keep it. Why: a bad version has to be stoppable on every system that admitted it, without rewriting what past builds recorded. [Withdrawal](#withdrawal)
+9. **Development needs no release.** The `step_sources` policy is `any` on local, standalone and development servers, where a build may name a step by `file://` path or a direct git URI with a commit pin, and, after the MVP, `--with-step` replaces a recipe’s step for one build. Elsewhere the default is `channels-only`, and production docs recommend it. Why: if every edit needed a release, authors would avoid changing shared steps. [Developing without a release](#developing-without-a-release)
+10. **Git is the authoring backend; OCI and PyPI are distribution backends; mirrors serve air-gapped sites.** The channel definition lists distributions per repository, system admins may add mirror rules, and the server verifies every copy against the signed record and the content hash. Why: the signature covers content, not location, so where a release came from does not change what verifies. [Restricted networks](#restricted-networks)
+11. **Keyed signing first.** Step records and channel indexes are signed with ECDSA P-256 keys; the project channel signs with a keyed signer, Sigstore keyless signing is follow-up work, and secret management for signing keys is pluggable. Why: keyed signing works everywhere, on git and CI, with no external service to run first. [Signing and verification](#signing-and-verification)
 
 ## Plan at a glance
 
@@ -121,7 +121,7 @@ flowchart LR
   p4["<b>4. Distribution</b><br/>MVP: git, OCI, PyPI, mirrors"]
   p5["<b>5. Spaces and resolution</b><br/>MVP: subscriptions, narrowing, step_sources<br/>later: scheduled updates, discovery"]
   p6["<b>6. Recipes, locks and lineage</b><br/>MVP: requirements, lock, lineage<br/>later: recipe signing, --with-step"]
-  p7["<b>7. Framework steps and prod</b><br/>later: 35 steps released through gb,<br/>prod switched"]
+  p7["<b>7. Framework steps and prod</b><br/>later: framework steps released through gb,<br/>prod switched"]
   p8["<b>8. Wider distribution</b><br/>MVP: gb step init (bash), gb channel init<br/>later: other environments, marketplace"]
   demo["Demo built with the MVP:<br/>real-life scenarios across parts 1 to 6"]
   p1 --> p2 --> p3 --> p5 --> p6
@@ -152,7 +152,7 @@ The plan has eight parts. The MVP implements the core of parts 1 to 6 and the sc
 | 7. Framework steps and prod | (none) | Definitions for the 35 framework steps with a drift test, selective CI by content hash, release through the `gb` channel, prod switched |
 | 8. Wider distribution | `gb step init` (bash) and `gb channel init` | `gb step init` for other environments; a public marketplace of channels and steps |
 
-A demo was built as part of the MVP to show the proposal working on real-life scenarios: releasing a step, accepting and gating a channel, and locking and running a recipe (`demo/catalogue`, scenarios 21 to 23).
+A demo was built as part of the MVP to show the proposal working on real-life scenarios: releasing a step, accepting and gating a channel, and locking and running a recipe (`demo/catalogue`, a directory name kept from the earlier design; scenarios 21 to 23).
 
 Detail: [Implementation plan](#implementation-plan).
 
@@ -162,7 +162,7 @@ The current state, the design of each part, the implementation plan, and the alt
 
 ## Background
 
-Today the generic name exists, but the set of implementations behind it is whatever a directory search of the space chain finds. References are to `origin/main` at `bdeec1a1`.
+Today the generic name exists, but the set of implementations behind it is whatever a directory search of the space chain finds. References are to `origin/main` at `1a1517c8`, the baseline used in Activities.
 
 **Resolution.** `SpaceURI` resolves `space://steps/<name>` (`src/gbcommon/uri/space.py:114-121`, about 1,300 lines in all):
 
@@ -205,7 +205,7 @@ Goals:
 
 - Teams across the organisation share steps and use each other's steps, without copying them into granite.build and without waiting for a granite.build release.
 - A change to one step reaches the builds that want it, and only those builds.
-- A build can be run again with exactly the same step code, and every build records which code it ran.
+- A build can be run again with exactly the same step code, unless that code has been withdrawn, and every build records which code it ran.
 - A breaking change to a step never reaches a build unannounced.
 - An organisation decides which shared step code runs on its infrastructure, and can withdraw code it no longer trusts.
 - Users find the steps others share, and can tell what each step does, what it needs and where it runs, before they use it.
@@ -220,7 +220,7 @@ Non-goals:
 - Removing `space://` names. They stay the way builds refer to steps.
 - A hosted registry service. Channels are git repos, publishable to OCI and PyPI as well; a public marketplace can be built on them later.
 - Sharing environment templates. A template per cluster kind (`skypilot-slurm`, `skypilot-lsf`) could be shared across organisations, with site values kept in each site’s parameter file, and could later be distributed next to the steps that run on it. For now templates stay in `configurations/assets`.
-- Recipe signing in the MVP. Recipes stay unsigned; private recipe repos are allowed with space credentials. Signing is follow-up work.
+- Recipe signing in the MVP. Recipes stay unsigned; private recipe repos are allowed. Signing is follow-up work.
 - Scanning in the MVP. Scanning happens upstream; the plan is to attach scan evidence to release records as signed referrers.
 
 ## Design
@@ -233,14 +233,14 @@ title: Gate and space pick the version, the environment picks the implementation
 ---
 flowchart LR
   build["<b>Build</b><br/>step_uri, channel acme:<br/>acme:eval/unitxt@1"]
-  prod["<b>Space: prod</b><br/>gate admitted 1.8.0, 1.9.0<br/>lock pins 1.9.0, commit, hash"]
-  staging["<b>Space: staging</b><br/>gate also admitted 1.10.0<br/>no lock: newest in range"]
+  prod["<b>Prod deployment, space prod</b><br/>gate admitted 1.8.0, 1.9.0<br/>locked build pins 1.9.0, commit, hash"]
+  staging["<b>Staging deployment, space staging</b><br/>gate also admitted 1.10.0<br/>unlocked build: newest in range"]
   env["<b>Target environment</b><br/>Skypilot, subtype slurm"]
   subgraph acme["Channel acme, verified"]
     rel["<b>eval/unitxt 1.x release</b><br/>config, inputs, outputs"]
     bash["Bash (local)"]
     k8s["K8s"]
-    sky["<b>Skypilot: slurm, k8s, aws</b>"]
+    sky["<b>Skypilot: slurm, kubernetes, aws</b>"]
   end
   build --> prod --> rel
   build --> staging --> rel
@@ -294,15 +294,15 @@ image: quay.io/granitebuild/steps/eval/unitxt:<digest>
 # ... the current step.yaml body: launch, bash_scripts, config defaults
 ```
 
-The image references a step runs are recorded by digest in the signed release record.
+The image references a step runs are recorded by digest in the signed release record (filled after the MVP).
 
-An implementation may read environment variables (#906) such as `{{ environment.variables.CPU_PARTITION }}`. It lists the ones it needs, `requires_environment_variables: [CPU_PARTITION, GPU_TYPE]`, so resolution can drop it for an environment that does not define them, and report why.
+An implementation may read environment variables (#906) such as `{{ environment.variables.CPU_PARTITION }}`. It lists the ones it needs, `requires_environment_variables: [CPU_PARTITION, GPU_TYPE]`, so resolution can drop it for an environment that does not define them, and report why (after the MVP).
 
-Steps that ship beside an environment (today the five in the `skypilot-lsf` template) are not channel content. They keep resolving as that environment’s own copies through `base_uris`. They are LSF steps, and LSF is being retired (#741), so this proposal does not move them.
+Steps that ship beside an environment (today the five in the `skypilot-lsf` template) are not channel content. They keep resolving as that environment’s own copies through `base_uris`, which needs `step_sources: any` (see Developing without a release). They are LSF steps, and LSF is being retired (#741), so this proposal does not move them.
 
 ### Channel
 
-A channel is a signed index in a git repository. The author names the step; the channel definition assigns its namespace, the channel name. A channel aggregates several git repositories, and a repository belongs to one channel. A non-authoritative copy of a channel’s index may sit at a repository root; verification follows the signature, not the location.
+A channel is a signed index, authored in a git repository and publishable to OCI and PyPI. The author names the step; the channel definition assigns its namespace, the channel name. A channel aggregates several git repositories, and a repository belongs to one channel. A non-authoritative copy of a channel’s index may sit at a repository root; verification follows the signature, not the location.
 
 ```yaml
 # channel.yaml, at the channel repository's root
@@ -311,6 +311,7 @@ repositories:
   - uri: https://github.com/acme/eval-steps.git
     signer: <public key fingerprint that signs this repo's step releases>
     records: <URI of the step release records location>   # optional
+    distributions: [<OCI artifact location>, <Python package name>]   # optional
     steps:
       eval/score:
         versions: ["2.3.0", "2.4.1"]     # exact list, or
@@ -320,7 +321,7 @@ repositories:
 ```
 
 - `channel` is the channel name, the namespace of every step the channel distributes. It matches `[a-z0-9][a-z0-9-]*`.
-- Each entry under `repositories` holds the repository `uri`; the `signer`, a fingerprint (64 lowercase hex characters) of the public key that signs that repository’s step release records; an optional `records` URI, of the `https`, `http`, `ssh` or `file` schemes, where the release records live (the server fetches it through the matching `git+` transport, with plain-HTTP git loopback-only; when it is absent, the records are read from the repository itself, each version’s record as `<step>/<version>.json` with its `.sig` next to it); and the `steps` distributed from that repository.
+- Each entry under `repositories` holds the repository `uri`; the `signer`, a fingerprint (64 lowercase hex characters) of the public key that signs that repository’s step release records; an optional `records` URI, of the `https`, `http`, `ssh` or `file` schemes, where the release records live (the server fetches it through the matching `git+` transport, with plain-HTTP git loopback-only; when it is absent, the records are read from the repository itself, each version’s record as `<step>/<version>.json` with its `.sig` next to it); an optional `distributions` list of the OCI artifact and Python package locations the release is also published to; and the `steps` distributed from that repository.
 - Each step entry holds either `versions`, an exact list, or `range`, and exactly one of the two. A range is comma-separated clauses, each one of `>=`, `>`, `<=`, `<`, `==` followed by a version of one to three numeric parts; a partial version is padded with zeros, so `<2` is `<2.0.0`.
 - `withdrawn` lists versions that are listed or in range but not distributed. A withdrawn version is never distributed.
 - The index refuses a duplicate repository URI within the channel, and refuses a step distributed from two repositories of the same channel.
@@ -329,7 +330,7 @@ The channel repository carries its public keys as `keys/<fingerprint>.pem`: the 
 
 ### Recipes
 
-A recipe names the channel steps it uses in its `recipe.yaml` `steps:` mapping, keyed by reference, each with the version range its resolution must satisfy. Recipes always qualify step names with the channel, except for the project channel. A recipe lives in any git repo: a team’s space repo, a project repo, or a repo of recipes. Private recipe repos are allowed, fetched with space credentials. Recipes stay unsigned in the MVP; recipe signing is follow-up work.
+A recipe names the channel steps it uses in its `recipe.yaml` `steps:` mapping, keyed by reference, each with the version range its resolution must satisfy. Today a recipe is a `build.yaml`; the 106 recipe files move to `recipe.yaml` with the production plan, and the `build.yaml` schema does not change. Recipes qualify step names with their channel; for the project channel the qualifier may be left out. A recipe lives in any git repo: a team’s space repo, a project repo, or a repo of recipes. Private recipe repos are allowed. Recipes stay unsigned in the MVP; recipe signing is follow-up work.
 
 ```yaml
 # recipe.yaml
@@ -355,7 +356,7 @@ When a build of the recipe runs, each `space://steps/<channel>:<step>@<major>` r
 `gb build lineage` prints a channel step’s record:
 
 ```
-eval/score@2: resolution=channel channel=acme version=2.4.1 commit=<sha> content_hash=deadbeef verified=True locked=True
+eval/score@2: channel=acme version=2.4.1 commit=<sha> content_hash=deadbeef verified=True locked=True policy=channels-only
 ```
 
 ### Space binding
@@ -368,22 +369,22 @@ channels:                           # a space.yaml
     priority: 10
     schedule: "@daily"
     narrow:
-      steps: [train, evaluate]
+      steps: [eval/score, eval/judge]
       caps:
-        train: "<3"
+        eval/score: "<3"
 ```
 
 Each subscription names an accepted channel and may hold:
 
 - `priority`: an integer, unique among the space’s subscriptions.
-- `schedule`: when the channel is refreshed for the space. Without a cron library only the `@hourly`, `@daily` and `@weekly` names are understood; any other schedule is refused. A subscription without a schedule is always due.
+- `schedule`: when the subscription is due for `gb space channels update`; running updates on a schedule comes after the MVP. Without a cron library only the `@hourly`, `@daily` and `@weekly` names are understood; any other schedule is refused. A subscription without a schedule is always due.
 - `narrow`: what the space takes from the channel. `steps` lists the step names subscribed to; `caps` maps a step to a version range cap, and a resolution above the cap is refused, whatever the gate admitted. Without `narrow` the subscription takes the whole channel.
 
 ```shell
 gb space channels update SPACE_NAME [NAME]
 ```
 
-Moves the space’s subscriptions to the server’s cached indexes. No channel is refreshed by the update: a space only moves to an index a server refresh (an admin’s `gb channel refresh`, or the schedule’s) already verified, so a space admin cannot trigger the deployment-wide gate. With `NAME`, only that channel is updated, and only when the space’s `space.yaml` subscribes to it; without it, every subscription whose schedule is due. The command needs an admin of the space or a super-admin. The space records the accepted index commit and the time of the update for each channel.
+Moves the space’s subscriptions to the server’s cached indexes. No channel is refreshed by the update: a space only moves to an index a server refresh (an admin’s `gb channel refresh`) already verified, so a space admin cannot trigger the deployment-wide gate. With `NAME`, only that channel is updated, and only when the space’s `space.yaml` subscribes to it; without it, every subscription whose schedule is due. The command needs an admin of the space or a super-admin. The space records the accepted index commit and the time of the update for each channel.
 
 ### Versioning and releases
 
@@ -402,8 +403,8 @@ A step is released on its own, from a repository that may hold many steps. The v
 **A release is a commit plus a signed record, identified by a tag.**
 
 1. The author sets the new `version` in the definition and merges the change.
-2. `gb step release REPO_ROOT STEP_DIR --key KEY --out OUT` runs the same checks as `gb step check`, then builds and signs the step release record at the HEAD commit: step name, version, source URI, commit, step directory, content hash (`sha256` over the step tree, shared files included) and the image references by digest the step runs. The record is signed as canonical JSON with the repository’s signing key (a PEM private key, ECDSA P-256 in PKCS#8 form) and written to `<out>/<step>/<version>.json` with its `.sig` next to it. The command also creates the local annotated tag `<step>/v<version>`. Nothing is pushed.
-3. `gb step check REPO_ROOT STEP_DIR` runs the same checks without signing: it loads the definition, requires its version, finds the highest previous release tag of the step in the local repository, checks the required bump, and checks that the release tag does not exist yet. It runs without a gbserver.
+2. `gb step release REPO_ROOT STEP_DIR --key KEY --out OUT` runs the same checks as `gb step check`, then builds and signs the step release record at the HEAD commit: step name, version, source URI, commit, step directory, content hash (`sha256` over the step tree, shared files included) and the image references by digest the step runs (filled after the MVP; see Plan at a glance). The record is signed as canonical JSON with the repository’s signing key (a PEM private key, ECDSA P-256 in PKCS#8 form) and written to `<out>/<step>/<version>.json` with its `.sig` next to it. The command also creates the local annotated tag `<step>/v<version>`. Nothing is pushed.
+3. `gb step check REPO_ROOT STEP_DIR` runs the same checks without signing: it loads the definition, requires its version, finds the highest previous release tag of the same major of the step in the local repository, checks the required bump, and checks that the release tag does not exist yet. It runs without a gbserver.
 
 The command refuses a working tree that is dirty for the step directory or any of the step’s declared shared files, because the record names the HEAD commit but hashes the tree as it stands. `--source` overrides the recorded source URI; it defaults to the `origin` remote and is stored in canonical form in the signed record.
 
@@ -414,15 +415,15 @@ The release workflow can also publish the record, its signature and the step tre
 **Bump checks.** The tooling diffs the contract with the previous release of the same step and classifies the change:
 
 - a breaking contract change requires a **major** bump;
-- a compatible addition requires a **minor** bump;
+- a compatible addition, or a new or changed description, requires a **minor** bump;
 - anything else, including no change or a behaviour change with an unchanged contract, is a **patch** bump;
 - a change of the step’s `major` number is itself a major bump.
 
-The new version must be higher than the previous release, and its bump must not be lower than the contract requires. A higher bump than required is allowed.
+The new version must be higher than the previous release of the same major, and its bump must not be lower than the contract requires. A higher bump than required is allowed.
 
 **Choosing a version.** A version is available to a build when the channel offers it, the system admitted it and the space’s narrowing permits it. The channel offers the versions its index lists; a `range:` entry is resolved to a version list once, at refresh, and pinned beside that index commit’s cached tree. The system admits what the gate passed. The space narrows by subscribed steps and caps. A recipe requirement picks the newest satisfying version; the lock file overrides once written. A missing version fails at validation with a clear error naming the step, the requirement, what is offered, and which channel to update.
 
-**Incompatible changes sit on the next major.** A breaking change is a major bump: a new version line of the same step in the same repo, distributed beside the old. A build that names `@1` keeps major 1 for as long as the channel offers it, and an old major can keep receiving patch releases. A version the channel stops distributing, or a system admin stops trusting, is withdrawn (see [Withdrawal](#withdrawal)).
+**Incompatible changes sit on the next major.** A breaking change is a major bump: a new version line of the same step in the same repo, distributed beside the old. A build that names `@1` keeps major 1 for as long as the channel offers it, and an old major can keep receiving patch releases. A version the channel stops distributing is withdrawn (see [Withdrawal](#withdrawal)). A version whose signer a system admin stops trusting is held.
 
 ### Developing without a release
 
@@ -431,11 +432,11 @@ Releases exist so that a step shared across teams changes only when its consumer
 - `channels-only`: a step URI must be a channel reference (`space://steps/<channel>:<step>@<major>`, the default `gb` channel included) or a builtin step (the `command` step, the default gbstep). Anything else, the space’s own steps, a `file://` path, a direct git URI, is refused at build validation, with an error naming the URI and the policy.
 - `any`: no restriction beyond the other settings.
 
-The server sets the policy with the `step_sources` deployment setting (env `GBSERVER_STEP_SOURCES`). Left unset, the default follows the deployment: `any` on a development, standalone or local deployment, `channels-only` otherwise, on a shared or production server. A space may narrow the policy with a `step_sources: channels-only` setting in its `space.yaml`; a space setting `any` under a `channels-only` system is refused when the space is loaded, with an error naming the policy. Every step’s lineage records the policy that was in force when it resolved. Production deployments should use `channels-only`.
+The server sets the policy with the `step_sources` deployment setting (env `GBSERVER_STEP_SOURCES`). Left unset, the default follows the deployment: `any` on a development, standalone or local deployment, `channels-only` otherwise, on a shared or production server. A space may narrow the policy with a `step_sources: channels-only` setting in its `space.yaml`; a space setting `any` under a `channels-only` system is refused when the space is loaded, with an error naming the policy. Every step’s lineage records the policy that was in force when it resolved. Production deployments should use `channels-only` once the framework steps are released through the `gb` channel (see Implementation plan).
 
 **Edit and run.** On a development server a build names a step by a `file://` path, or by a direct git URI, which is a supported development path, allowed only under `any` and required to carry a commit pin, for example `git+https://github.com/me/my-steps@<commit>#steps/eval/my-eval`. The CLI sends a local tree in the build archive, as for today’s `file:` steps.
 
-**Try a step in a recipe.** `gb build start --recipe <recipe> --with-step eval/unitxt=./steps/eval/unitxt` replaces one or more of the recipe’s steps for that build only, with a working tree or a branch. The recipe file and its lock file do not change, and nothing is released.
+**Try a step in a recipe (after the MVP).** `gb build start --recipe <recipe> --with-step eval/unitxt=./steps/eval/unitxt` replaces one or more of the recipe’s steps for that build only, with a working tree or a branch. The recipe file and its lock file do not change, and nothing is released.
 
 **Promote when ready.** The same changes then go through one pull request, one `gb step release` per step and one channel index update, however many steps they touch. `gb recipe lock` refreshes the locks, and a space admin moves the space with `gb space channels update`.
 
@@ -445,7 +446,7 @@ The server sets the policy with the `step_sources` deployment setting (env `GBSE
 
 The contract carries the change, because the version and the contract travel together in the definition. Today the contract carries little. `steps/eval/unitxt/skypilot/step-template.yaml` lists config defaults only (`limit: 0`, `batch_size: 1`), so types are implied and nothing is described. Inputs and outputs have types and a required or optional flag. The definition replaces this with a JSON Schema for config, with a type, a default and a description per field, plus typed inputs and outputs.
 
-**Capture.** The API change is the diff of `definition.yaml` in the PR. The release tooling classifies the contract diff, for example “adds optional config field `limit` (integer, default 10)”, as additive, breaking or behaviour-only, and the PR title, a conventional commit as this repo already uses, goes into the release notes. There is no changelog file.
+**Capture.** The API change is the diff of `definition.yaml` in the PR. The release tooling classifies the contract diff, for example “adds optional config field `timeout` (integer, default 600)”, as additive, breaking or behaviour-only, and the PR title, a conventional commit as this repo already uses, goes into the release notes once they are built (after the MVP). There is no changelog file.
 
 **Check.** The tooling compares the definition at the release with the one in the previous release of the same step, by rules in the style of `buf breaking` for protobuf and `oasdiff` for OpenAPI:
 
@@ -458,7 +459,7 @@ The contract carries the change, because the version and the contract travel tog
 
 A schema diff cannot see behaviour inside an implementation, such as a different layout inside the `results` dataset. Build tests catch some of it. A definition may also give a schema for the files inside an output, for example `results.json`, and the tooling then checks that schema like the config schema.
 
-**Convey.** Release notes are generated per step from the contract diffs since the previous release: added, deprecated, removed and behaviour changes, each with its PR. Validation uses the same data, computed from release history and not written by the author: a build that sets a field a step’s offered versions do not carry fails with an error naming the step, the requirement, what is offered and which channel to update, so the build author learns what to move without asking anyone.
+**Convey.** Release notes are generated per step from the contract diffs since the previous release (after the MVP): additions, breaking changes and behaviour changes, each with its PR. Validation uses the same data, computed from release history and not written by the author: a build that sets a field a step’s offered versions do not carry fails with an error naming the step, the requirement, what is offered and which channel to update, so the build author learns what to move without asking anyone.
 
 **Breaking changes.**
 
@@ -470,18 +471,18 @@ A schema diff cannot see behaviour inside an implementation, such as a different
 
 ### Resolution
 
-For `space://steps/<channel>:<step>[@<major>]` on target environment `E` in space `S`:
+For `space://steps/<channel>:<step>@<major>` on target environment `E` in space `S`:
 
 1. If the build comes from a recipe with a lock entry for the reference, use the locked release: the locked version must still be one the channel offers the space, its content hash must still match the release record, and the entry must satisfy the recipe’s range. Otherwise the build fails asking for a lock update.
 2. Otherwise collect the versions available to the reference: what the channel offers at the index commit the space accepted, intersected with what the system admitted, intersected with the space’s narrowing (subscribed steps, caps).
-3. If a recipe requirement names the reference, keep the versions that satisfy it and take the newest.
+3. If a recipe requirement names the reference, keep the versions that satisfy it. Then take the newest version left.
 4. None left: fail at validation naming the step, the requirement, what is offered, and which channel to update.
-5. Among that version’s implementations, keep those whose `environments` admit `E`’s class and subtype and whose required environment variables `E` defines.
+5. Among that version’s implementations, keep those whose `environments` admit `E`’s class and subtype (the check of required environment variables comes after the MVP).
 6. One left: use it. None: fail with the definition, `E`, and the implementations that exist. More than one: fail with the list, as `Ambiguous space uri` does today.
 7. Validate the build’s config, inputs and outputs against the definition before any launch.
 8. Record the channel, version, commit, content hash, that it verified, whether a lock entry pinned it, and the `step_sources` policy in force, in the build’s metadata and lineage.
 
-A reference without a channel name resolves from the `gb` project channel. The builtin steps resolve as today. Resolution reads only the server’s cached, verified trees: it never contacts a git host, an OCI registry or a package index.
+A reference without a channel name resolves from the `gb` project channel. Steps that are not channel content, such as the `skypilot-lsf` copies (see Implementation), resolve as they do today, through `base_uris`, under `step_sources: any`. The builtin steps resolve as today. For channel references, resolution reads only the server’s cached, verified trees: it never contacts a git host, an OCI registry or a package index.
 
 ### Accepting, caching and the admission gate
 
@@ -493,34 +494,34 @@ accepted_channels:
     uri: git+https://github.com/acme/channel.git
     keys: [<public key fingerprint>, ...]
     gate:
-      auto_admit: ">=2,<3"          # versions in range admitted on refresh
+      auto_admit: ">=1,<3"          # versions in range admitted on refresh
       manual_approval: false        # versions outside the range wait
-      checks: [trivy, licence]      # required checks (stub registry)
+      checks: [trivy, licence]      # required checks (none run in the MVP)
       hold_majors: true             # a new major is never auto-admitted
 ```
 
-Each entry holds a `name`, a `uri`, a `keys` list of at least one public key fingerprint allowed to sign the channel’s `channel.yaml`, and a `gate`. Channel names and URIs are unique across the setting. The reserved name `gb` may only be configured for the project channel. A system refuses to accept a channel that lists a repository or namespace already owned by an accepted channel. Accepting a channel without a pinned signer key is allowed on development servers only, with a warning. The setting is the allowlist: a system takes no channel, and so no step, that an admin has not accepted.
+Each entry holds a `name`, a `uri`, a `keys` list of public key fingerprints allowed to sign the channel’s `channel.yaml` (at least one, except on development servers, where an empty list is accepted with a warning), and a `gate`. Channel names and URIs are unique across the setting. The reserved name `gb` may only be configured for the project channel. A system refuses to accept a channel that lists a repository or namespace already owned by an accepted channel. The setting is the allowlist: a system takes no channel, and so no step, that an admin has not accepted.
 
 **The gate.** The gate decides how a new step version of the channel is admitted on refresh. Its four rules:
 
-1. `auto_admit` is a version range. A version inside the range is admitted automatically, subject to the other rules. Without a range, every new version waits for an approval or is rejected.
+1. `auto_admit` is a version range. A version inside the range is admitted automatically, subject to the other rules. The range applies to every step of the channel. Without a range, every new version waits for an approval or is rejected.
 2. `hold_majors` (default true) holds back a version whose major is greater than every major already admitted. With nothing admitted yet, the baseline is the major of the range’s lower bound, so a channel cannot be initialised at an arbitrary high major.
-3. `checks` names required checks. A version the range admits but whose gate names checks is pending until the checks pass. The checks are a stub registry for now; scanning happens upstream, and the plan is to attach scan evidence to release records as signed referrers.
+3. `checks` names required checks. A version the range admits but whose gate names checks is pending until the checks pass. In the MVP no check runs, so such a version stays pending until an admin approves it. Scanning happens upstream, and the plan is to attach scan evidence to release records as signed referrers, after the MVP.
 4. `manual_approval` (default false) decides what happens to a version the range does not admit, or that `hold_majors` holds back: with it set the version waits for an approval, without it the version is rejected.
 
 The rules combine: a version is admitted only when the range admits it, no rule holds it back, and no check is pending.
 
-**Refresh.** `gb channel refresh NAME` (admin) refreshes the server’s cache of the channel. The refresh fetches the channel repository’s tip, verifies its `channel.yaml` against the accepted key fingerprints, checks that the index names the channel, and checks the index against every other accepted channel’s cached index. A repository URI or channel name claimed by two accepted channels is refused. Only then is the index recorded and every new step version run through the gate.
+**Refresh.** `gb channel refresh NAME` (system admin) refreshes the server’s cache of the channel. The refresh fetches the channel repository’s tip, verifies its `channel.yaml` against the accepted key fingerprints, checks that the index names the channel, and checks the index against every other accepted channel’s cached index. A repository URI or channel name claimed by two accepted channels is refused. Only then is the index recorded and every new step version run through the gate.
 
 Each new version is verified against its step release record first: the record is fetched from the repository’s records location, verified with the repository’s signer key, and checked against the step repository’s tree at the commit the record names. A version whose record cannot be fetched or verified is left out and retried on the next refresh. A version already in the admission state keeps its state, so a pending version stays pending until approved. Any failure before the index is recorded keeps the previous cached index, admission state and commit. The verified step trees land in the shared step store, where step resolution finds them.
 
 A `range:` step entry is resolved to a version list once, at the refresh of the index commit it belongs to: the list is pinned beside that commit’s cached index tree (`offered.json`) and a later refresh of the same commit keeps it, so a tag pushed after the channel published the index changes nothing until the channel publishes a new one. A space’s step resolution reads the pinned list of the index commit the space accepted and never contacts the step repository to list tags.
 
-**States and commands.** A version ends in one of four states: `admitted`, `pending`, `rejected` or `withdrawn`.
+**States and commands.** A version is in one of five states: `admitted`, `pending`, `rejected`, `withdrawn` or `held`. A version is `held` when its signer is no longer trusted.
 
-- `gb channel approve NAME STEP VERSION` (admin) approves a pending or rejected version, moving it to `admitted`.
-- `gb channel withdraw NAME STEP VERSION --reason REASON` (admin) withdraws a version, recording the reason (see [Withdrawal](#withdrawal)).
-- `gb channel status NAME` (admin) prints the channel’s cached index commit and every step version with its state.
+- `gb channel approve NAME STEP VERSION` (system admin) approves a pending or rejected version, moving it to `admitted`.
+- `gb channel withdraw NAME STEP VERSION --reason REASON` (system admin) withdraws a version, recording the reason (see [Withdrawal](#withdrawal)).
+- `gb channel status NAME` (system admin) prints the channel’s cached index commit and every step version with its state.
 
 These commands call the server’s admin REST API and need a super-admin token.
 
@@ -536,16 +537,16 @@ New resolutions skip a withdrawn version. A locked build that would use it fails
 
 Keyed signing comes first.
 
-- **What is signed.** The step release record (name, version, source URI, commit, step directory, content hash, image digests) and the channel index. The step files are not changed: signatures stored inside the files break when a tool rewrites them. The signature covers the canonical JSON form of the record or the parsed index, so a reformatted file that parses the same still verifies.
+- **What is signed.** The step release record (name, version, source URI, commit, step directory, content hash, and image digests once they are filled, after the MVP) and the channel index. The step files are not changed: signatures stored inside the files break when a tool rewrites them. The signature covers the canonical JSON form of the record or the parsed index, so a reformatted file that parses the same still verifies.
 - **Who signs.** The step author, or their release workflow, with the repository’s signer key, a PEM private key, ECDSA P-256 in PKCS#8 form (`gb step release --key`, `gb channel sign --key`). The channel maintainers sign the index with a channel key. The channel repository publishes the matching public keys as `keys/<fingerprint>.pem`. Keys never travel through workflows triggered by a pull request.
-- **Verification.** At refresh and update time, never at build time. The server verifies the channel index against the accepted key fingerprints, each new version’s record against the repository’s signer key, and the step tree against the record’s commit and content hash. A channel listing attests distribution only; signed check results in the index are future exploration.
+- **Verification.** At refresh time, never at build time. The server verifies the channel index against the accepted key fingerprints, each new version’s record against the repository’s signer key, and the step tree against the record’s commit and content hash. A channel listing attests distribution only; signed check results in the index are future exploration, after the MVP.
 - **When a key changes.** Every refresh rechecks admitted versions against the current trusted keys; a version whose signer is no longer trusted moves to held and is reported.
 - **The project channel.** The `gb` channel signs with a keyed signer. Sigstore keyless signing is follow-up work, and secret management for signing keys is pluggable.
 - **Lineage.** A build records that each step verified, next to channel, version, commit and content hash.
 
 ### The gb project channel
 
-The name `gb` is reserved for the project channel, and may only be configured for it. It distributes this repo’s steps: `steps/` is the repository its index lists, released per step. A reference without a channel name, `space://steps/eval/unitxt`, resolves from `gb`, so builds written today keep their meaning. A recipe may name the project channel’s steps without a qualifier (`eval/unitxt@1: ">=1.2"`) or with it. The `gb` channel is accepted like any other channel, with pinned keys and a gate; under `step_sources: channels-only` it is included in what a channel reference may name, next to the builtins. A space subscribes to it as to any other channel, and may narrow what it takes from it. Which steps it distributes is open: only `hello` and the steps that quick starts and build tests use, or all of `steps/`. The answer sets how many releases the channel carries and how large its index grows.
+The name `gb` is reserved for the project channel, and may only be configured for it. It distributes this repo’s steps: `steps/` is the repository its index lists, released per step. A reference without a channel name, `space://steps/eval/unitxt@1`, resolves from `gb`. Builds written today name no major, so they need `@1` added; the production plan covers that. A recipe may name the project channel’s steps without a qualifier (`eval/unitxt@1: ">=1.2"`) or with it. The `gb` channel is accepted like any other channel, with pinned keys and a gate; under `step_sources: channels-only` it is included in what a channel reference may name, next to the builtins. A space subscribes to it as to any other channel, and may narrow what it takes from it. Which steps it distributes is open: only `hello` and the steps that quick starts and build tests use, or all of `steps/`. The answer sets how many releases the channel carries and how large its index grows.
 
 ### Sharing and discovery
 
@@ -554,7 +555,7 @@ Publishing is a signed release from a repo the author owns, listed by a signed c
 - **Author tooling.** `gb step init` and `gb channel init` (see [Scaffolding](#scaffolding)). The release commands run without a gbserver, so a release workflow in the step repository’s CI can run them.
 - **Discovery.** A channel repository is the finding surface: its README, its signed index and its published keys. A team finds steps by finding the channel. `gb channel status` shows what a system holds, every step version with its state, and validation errors name what is offered and which channel to update, which is the discovery a build author needs.
 - **Describe before running.** The definition’s contract (config schema, inputs, outputs), the implementations’ declared environments and required environment variables, and the release record’s image digests all sit in the channel’s content, and validation checks them before anything launches.
-- **Attestation.** A channel listing attests distribution only. Signed check results in the index are future exploration. Scans happen upstream in the MVP; the plan is to attach scan evidence to release records as signed referrers.
+- **Attestation.** A channel listing attests distribution only. Signed check results in the index are future exploration, after the MVP. Scans happen upstream in the MVP; the plan is to attach scan evidence to release records as signed referrers.
 - **Feedback to authors.** Lineage records channel, version, commit and content hash for each build, so an author can be told which revision a failing build ran, and `gb channel withdraw` can list the builds that used a version.
 
 ### Scaffolding
@@ -587,12 +588,12 @@ Channels move work between authoring, release, distribution, admission, subscrip
 | Admit | Refresh and gate | Not modelled | System admin; `gb channel refresh`, `approve`, `withdraw`, `status`, with a super-admin token |
 | Subscribe | Add a channel to a space | Space repo writer edits `base_uris` in `space.yaml` | Space admin; `channels:` in `space.yaml`, with priority, schedule and narrowing |
 | Subscribe | Take newer versions | Implicit: the next space load gets the branch head of each git `base_uris` entry | `gb space channels update` moves the space to the server’s verified index when a space admin runs it; a subscription’s schedule picks which subscriptions it moves |
-| Subscribe | Use a shared recipe | User runs a recipe by path from a clone of its repo. It uses whichever steps the space resolves at that time | A recipe lives in any git repo, fetched with space credentials when private; a build from it resolves each reference through the space’s subscriptions and runs the releases the lock file pins |
+| Subscribe | Use a shared recipe | User runs a recipe by path from a clone of its repo. It uses whichever steps the space resolves at that time | A recipe lives in any git repo, private or public; a build from it resolves each reference through the space’s subscriptions and runs the releases the lock file pins |
 | Subscribe | Bring a step for one build | Space member puts the step directory beside `build.yaml`. The CLI sends it in the build archive, and a relative `file:` `step_uri` resolves inside it. Only that build sees the step | The same, where the `step_sources` policy admits it. The step is not shared with the space, and has no version or signature; a step shared with a space is released and distributed through a channel |
 | Discover | Find and inspect steps | User; `gb step list` reads the space and assets repos from GitHub on the client, with the user’s GitHub token | User; the channel repositories and their indexes, and `gb channel status`; validation errors name what is offered |
 | Validate | Fetch step files | Server and build runner, on every space load: clone or pull each git `base_uris` entry with the service token, then the build’s token (a user secret overrides a space secret); or unpack a #698 snapshot | Server, at refresh: the channel repository, its step repositories and their records locations, with the service token. Validation and builds read the cached, verified trees |
 | Validate | Check a build | Server, at `gb build validate` and build start: the step URI exists | Server: resolves the reference from cached verified trees, picks the implementation, checks config, inputs and outputs against the definition, and applies `step_sources` |
-| Run | Run a step | Build runner renders the step (sandboxed Jinja), copies its files to the cluster, and the cluster pulls the image | Unchanged. The image is referenced by the digest in the release record |
+| Run | Run a step | Build runner renders the step (sandboxed Jinja), copies its files to the cluster, and the cluster pulls the image | Unchanged. The image is referenced by digest in the release record, filled after the MVP |
 | Run | Record what ran | Build keeps `step_uri` and a copy of the step in its workspace | Also channel, version, commit, content hash, verified, locked, and the policy in force; `gb build lineage` prints it |
 | Operate | Respond to a vulnerable step | No mechanism; spaces get the fix when their `base_uris` branch moves | System admin withdraws the version, which blocks new builds and restarts and lists past builds; the author ships a patch release; the gate admits it |
 
@@ -619,7 +620,7 @@ flowchart TB
     cli["<b>CLI (users)</b><br/>gb channel, gb recipe<br/>lock, gb build"]
   end
   ci -. sign .-> key
-  ci -- "push record, list in channel" --> git
+  ci -- "push record and tag" --> git
   ci -- "push images, artifacts" --> oci
   ci -- "publish wheels" --> pypi
   git -- sync --> mir
@@ -633,7 +634,7 @@ flowchart TB
   class srv main
 ```
 
-In production the server reaches no external host. It fetches channel indexes, release records, step trees and wheels from internal mirrors at refresh time, and the mirrors sync from git hosts, OCI registries and package indexes: any of them, all of them, or any combination. Every copy the server fetches is verified against the signed record and content hash, so a mirror changes where the bytes come from and nothing else. A development server may reach git hosts directly.
+In production the server reaches no external host. It fetches channel indexes, release records, step trees, OCI artifacts and wheels from internal mirrors at refresh time, and the mirrors sync from git hosts, OCI registries and package indexes: any of them, all of them, or any combination. Every copy the server fetches is verified against the signed record and content hash, so a mirror changes where the bytes come from and nothing else. A development server may reach git hosts directly.
 
 | From | To | Today | With channels | When |
 | --- | --- | --- | --- | --- |
@@ -642,11 +643,11 @@ In production the server reaches no external host. It fetches channel indexes, r
 | gbserver | Internal mirrors (git, OCI registry, package index) | Each space load clones the space repo and every git `base_uris` entry from git hosts | The channel repository, its step repositories, records, OCI artifacts and wheels, only when a refresh runs, through the mirror rules the admin configures; every copy verified against the signed record and content hash | Refresh time |
 | gbserver | Git hosts, OCI registries, package indexes directly | Space repos and `base_uris` | Development servers only: direct git step references under `step_sources: any`, and channels a developer accepts without mirrors | Validation, refresh |
 | Internal mirrors | Git hosts, OCI registries, package indexes | Organisation-specific | Sync the channel and step repositories, artifacts and wheels the organisation approves | The organisation's own schedule |
-| gbserver | Signing service | None | None: verification is offline, against the public keys pinned in `accepted_channels` | None |
+| gbserver | Signing service | None | None: verification is offline, against the channel keys pinned in `accepted_channels` and the repository signers the verified index names | None |
 | Step CI | Clusters | granite.build CI only | Every step repository that runs build tests, on the clusters it chooses | Each PR |
 | Step CI | Signing service | None | None in the MVP: the release workflow signs with the repository’s key (`gb step release --key`). Sigstore keyless signing, which would call an OIDC issuer, Fulcio and Rekor, is follow-up work | Each release |
-| Step CI | Registries | Pushes step images | Unchanged; digests go into the release record | Each release |
-| Clusters | Registries | Pull step images | Unchanged for the project’s steps, by digest. A channel’s images may sit on other registries, which the cluster has to reach and may need pull secrets for | Each run |
+| Step CI | Registries | Pushes step images | Unchanged; digests go into the release record after the MVP | Each release |
+| Clusters | Registries | Pull step images | Unchanged for the project’s steps. In production a channel’s images are pulled from the internal registry, which mirrors them; environment types that cannot redirect a pull are an open question (see Risks and open questions) | Each run |
 | Clusters | Git hosts | None for step files: the build runner copies them | None | None |
 
 ### Restricted networks
@@ -655,7 +656,7 @@ Many organisations do not let servers reach public git hosts or registries. Soft
 
 A release is a signed record of one commit and the step’s content hash. The signature covers the content, not the location, so the server verifies a release the same way whichever distribution the tree came through. Steps and channels are authored in git; releases may be published to several places. The channel definition lists distributions per repository, and system admins may add mirror rules for air-gapped sites. The server tries the locations in order and verifies every copy against the signed record and the content hash, so location does not change what verifies. The signed channel index is publishable to git, OCI and PyPI; a system may accept a channel at any of them. The system cache of accepted indexes and step sources is also the air-gap mirror: a site can fill it from a mirror or an upstream cache, and the server still runs its own checks, so what it admitted appears in lineage.
 
-**Distributions.** The server supports three besides git itself:
+**Distributions.** Besides the public git repository, the server supports three:
 
 | Distribution | How a release gets there | How it is vetted |
 | --- | --- | --- |
@@ -678,11 +679,11 @@ Other projects keep the signed record next to the artifact, outside the source r
 
 **Mirror rules.** A mirror rule in server config sends a public URI to an internal location, for example `git+https://github.com/acme/eval-steps` to `git+https://git.internal/mirrors/acme/eval-steps`, or to the package distribution that carries it. The channel repository is mirrored like any git repo, and the mirror rules point the server at the copy. A recipe repo is mirrored like any git repo too, and the references it names resolve through the space’s subscriptions, so a recipe written against public channels runs unchanged on a restricted server once its locked releases are admitted.
 
-The distribution backends are ported into the MVP as phase CH-6, from the earlier distribution code; the public-registry refusal stays. Production reachability, for git, OCI and PyPI from the production server, is agreed with the CISO, not tested by us.
+The distribution backends are ported into the MVP (part 4) from the earlier distribution code. Production reachability, for git, OCI and PyPI from the production server, is agreed with the CISO, not tested by us.
 
 Vetting may also happen upstream, in a mirror or a cache, before content reaches the server. An approval means “admitted on this system”, not a content review; a separate security role may come later.
 
-**Images.** The release record lists image references by digest, so a cluster runtime configured with a registry mirror (containerd and CRI-O both support one) pulls the same image from the internal registry. Environment types where something other than the cluster runtime pulls the image may have no such setting (see [Risks and open questions](#risks-and-open-questions)).
+**Images.** Once the release record lists image references by digest (after the MVP), a cluster runtime configured with a registry mirror (containerd and CRI-O both support one) pulls the same image from the internal registry. Environment types where something other than the cluster runtime pulls the image may have no such setting (see [Risks and open questions](#risks-and-open-questions)).
 
 **Distributions not chosen.** An archive in a generic artifact repository works with any artifact store, but there is no standard way to copy a release together with its signature, which the Python package and the OCI artifact both provide. Keeping a vetted copy of each release in the space repo needs no new connection, but it brings back the per-space copies the system cache replaces. An egress proxy with a host allowlist needs no new process, but it lets releases in without review.
 
@@ -694,11 +695,11 @@ db-backed spaces (#698) exist so that builds run with no git access; serving ste
 - **Subscribing is changing the space.** `channels:` lives in `space.yaml`, so the people who can subscribe or narrow are the space’s admins; `gb space channels update` needs an admin of the space or a super-admin. A space admin cannot trigger the deployment-wide gate: an update only moves to an index a refresh already verified. gbserver’s space roles (`admin`, member) keep their meaning: admins manage members, members run builds.
 - **An approval means “admitted on this system”, not a content review.** The system admin owns the admission gate in the MVP. Withdrawal blocks new builds and restarts, and the lineage of past builds can show the version as withdrawn. A separate security role may come later.
 - **A step for one build.** A member who wants a step for one build sends it in the build archive, as today, through a `file:` `step_uri` relative to `build.yaml`. That step is not shared with the space, and has no version or signature; the `step_sources` policy decides whether a server accepts it.
-- **Fetches use system credentials, never user secrets.** Today a git `base_uris` fetch tries the service token for the host, then the build’s token, in which a user secret overrides a space secret, so two members can load different content for the same space. A refresh fetches the channel repository and the step repositories with the service token (`GBSERVER_GIT_TOKEN_<HOST>`) or none, never a user secret, and it runs at refresh time. Validation and builds read the stored trees and contact nothing, so every member of a space gets the same content. Private recipe repositories are fetched with space credentials.
+- **Fetches use system credentials, never user secrets.** Today a git `base_uris` fetch tries the service token for the host, then the build’s token, in which a user secret overrides a space secret, so two members can load different content for the same space. A refresh fetches the channel repository and the step repositories with the service token (`GBSERVER_GIT_TOKEN_<HOST>`) or none, never a user secret, and it runs at refresh time. For channel steps, validation and builds read the stored trees and contact nothing, so every member of a space gets the same content. The server never fetches a recipe repository; a recipe reaches a build through the build archive.
 - **Who can read a stored release.** Space endpoints check space membership (`has_space_access`), as other space endpoints do. Verified trees sit in the system’s shared store, available to the spaces whose subscriptions can name them.
-- **Who can add trust.** Keys are pinned system-wide, in `accepted_channels`: a space admin cannot accept a channel or add a key, so a step from a repository whose signer the admin has not pinned resolves to nothing. Trust set per space is a possible later feature.
+- **Who can add trust.** Keys are pinned system-wide, in `accepted_channels`: a space admin cannot accept a channel or add a key, so a step whose signer no accepted channel’s verified index names resolves to nothing. Trust set per space is a possible later feature.
 - **A signature is one control among several.** A signature says which key released which commit; it does not by itself make a step safe to run. What a server runs is limited by the channels and keys the admin accepted, the gate, the space’s narrowing, the `step_sources` policy, and withdrawal. At run time the build runner renders a step’s templates in a sandboxed Jinja environment, and outside standalone mode refuses `file_mounts` sources outside the step directory. The step’s scripts and images then run on the cluster with the access of the space’s environment, as steps do today.
-- **Images.** A release record lists image digests, so a moved tag cannot change what runs. Clusters pull with the image pull secrets they use today (environment pull secrets, user pull secrets for Helm).
+- **Images.** Once the release record lists image digests (after the MVP), a moved tag cannot change what runs. Clusters pull with the image pull secrets they use today (environment pull secrets, user pull secrets for Helm).
 - **The channel index.** The index is signed by the channel maintainers and verified against the keys the admin pinned. A listing attests distribution only, and grants no trust by itself: the server runs a version only after the gate admitted it. Withdrawal changes nothing that a past build recorded; new builds skip a withdrawn version.
 - **Signing keys.** Each step repository and each channel holds its own cluster, registry and signing keys; one repository’s credentials are not shared with another. The project channel signs with a keyed signer, and secret management for signing keys is pluggable. Keys never travel through workflows triggered by a pull request.
 - **The CLI needs no git token for steps.** It uses its gbserver token for every channel, space and recipe command; `gb step check` and `gb step release` run on a local clone.
@@ -720,37 +721,27 @@ db-backed spaces (#698) exist so that builds run with no git access; serving ste
 
 ## Implementation plan
 
-Seven phases are built in the MVP, on the `channels-mvp` branch; the framework steps and prod come next. Each phase leaves the repo working.
+The MVP covers parts 1 to 6 and the scaffolding of part 8, on the `channels-mvp` branch; part 7, the framework steps and prod, comes next. Each part leaves the repo working.
 
 The MVP demonstrates the design; it does not run in production as it is. Once the design is approved, a separate plan takes production from today to channels in incremental steps: the code still to write, migrating the framework steps, moving spaces onto channel subscriptions, and naming who owns each role (gate review, the `gb` channel, internal channels).
 
-| Phase | Delivers | Done when | Status |
+| Part | Delivers | Done when | Status |
 | --- | --- | --- | --- |
-| CH-1. Step release and bump checks | The definition format with `version`; the contract-diff tool and the bump rules; `gb step check` and `gb step release`; the signed record format (canonical JSON, ECDSA P-256); path-prefixed annotated tags; the content hash over the step tree and declared shared files | A step in a scratch repo is checked, released and signed, and a bump lower than the contract requires is refused | Done in the MVP |
-| CH-2. Accept, cache and gate, space subscriptions | The `channel.yaml` format with `gb channel check`, `sign` and `verify`; the `accepted_channels` setting; `gb channel refresh` (index verification, record verification, tree checks, conflict checks); the gate with its rules and the admission states; `gb channel approve`, `withdraw`, `status`; the range pinning (`offered.json`); space subscriptions (`channels:` in `space.yaml`, priority, schedule, narrowing) and `gb space channels update` | A dev system accepts a demo channel, refreshes it, gates a version, and a space subscribes, narrows and updates | Done in the MVP |
-| CH-3. Resolution and lock file | The reference form `space://steps/<channel>:<step>@<major>` with the `gb` default; resolution as offered ∩ admitted ∩ narrowed, reading only cached trees; the missing-version error; the lock file format with its deterministic serialisation; the read-only resolve endpoint | A build in a subscribed space resolves a channel step, and a lock entry pins it across runs | Done in the MVP |
-| CH-4. Recipes and lineage | `recipe.yaml` requirements; `gb recipe lock` with `--check`; recipe builds carrying the recipe and lock in the archive, restarts serving the stored lock; the lineage fields and `gb build lineage` | A recipe with two channel steps runs from a lock file, and lineage prints channel, version, commit, content hash, verified, locked | Done in the MVP |
-| CH-5. Demo conversion and removal | The demo converts to channels: step releases, a signed channel index, acceptance, subscriptions, resolution from the cache; the earlier demo code is removed | The demo runs on channels alone, and the old demo code is gone | Done in the MVP |
-| CH-6. Backends | OCI and PyPI distributions, ported from the earlier distribution code; the fixed naming rule for package distributions; mirror rules for air-gapped sites; the public-registry refusal stays | A system accepts a channel from an OCI distribution and from a package index, each copy verified against the same record | Done in the MVP |
-| CH-7. Policy, scaffolding, withdrawal, recheck | The `step_sources` policy; a lock entry must satisfy the recipe’s range; `gb step init` and `gb channel init`; withdrawal listing past builds through a lineage search, and `gb build lineage --show-withdrawn`; the gate rechecking admitted versions against the current trusted keys on every refresh, and a pinned signer required outside development servers | A production server refuses a `file://` step, a withdrawal names the builds that used the version, and a version whose signer is no longer trusted is held | Done in the MVP |
-| Next. Framework steps and prod | A definition with a version for each of the 35 framework steps and a drift unit test; selective CI by content hash; the framework steps released through the `gb` channel; prod switched to it, then the `configurations/assets` copies removed | Prod resolves the framework steps from the `gb` channel, and `make publish-step` is gone | Not started |
+| 1. Step releases | The definition format with `version`; the contract-diff tool and the bump rules; `gb step check` and `gb step release`; the signed record format (canonical JSON, ECDSA P-256); path-prefixed annotated tags; the content hash over the step tree and declared shared files | A step in a scratch repo is checked, released and signed, and a bump lower than the contract requires is refused | Done in the MVP |
+| 2. Channels and trust | The `channel.yaml` format with `gb channel check`, `sign` and `verify`; the `accepted_channels` setting with pinned keys, and a pinned signer required outside development servers; `gb channel refresh` (index verification, record verification, tree checks, conflict checks); the range pinning (`offered.json`); the recheck of admitted versions against the current trusted keys on every refresh | A dev system accepts a demo channel and refreshes it, and a version whose signer is no longer trusted is held | Done in the MVP |
+| 3. Admission gate and withdrawal | The gate rules and admission states; `gb channel approve`, `withdraw` and `status`; withdrawal that lists the builds that used a version, through a lineage search | A dev system gates a version, and a withdrawal names the builds that used the version | Done in the MVP |
+| 4. Distribution | OCI and PyPI distributions, ported from the earlier distribution code; mirror rules for air-gapped sites; every copy verified against the signed record | A system accepts a channel from an OCI distribution and from a package index, each copy verified against the same record | Done in the MVP |
+| 5. Spaces and resolution | `channels:` in `space.yaml`, with priority, schedule and narrowing; `gb space channels update`; the `step_sources` policy; resolution as offered ∩ admitted ∩ narrowed, reading only cached trees; the missing-version error | A dev space subscribes, narrows and updates, a build resolves a channel step, and a production server refuses a `file://` step | Done in the MVP |
+| 6. Recipes, locks and lineage | `recipe.yaml` requirements; `gb recipe lock` with `--check`; lock entries checked against the range; the lock file format with its deterministic serialisation; the read-only resolve endpoint; recipe builds carrying the recipe and lock in the archive; the lineage fields, `gb build lineage` and `--show-withdrawn` | A recipe with two channel steps runs from a lock file, a lock entry pins it across runs, and lineage prints channel, version, commit, content hash, verified, locked and policy | Done in the MVP |
+| 7. Framework steps and prod | A definition with a version for each of the 35 framework steps and a drift unit test; selective CI by content hash; the framework steps the `gb` channel distributes (see Open questions) released through it; prod switched to it, then the `configurations/assets` copies removed | Prod resolves the framework steps from the `gb` channel, and `make publish-step` is gone | Not started |
+| 8. Wider distribution | `gb step init` (bash) and `gb channel init`; both run without a gbserver | The stubs written by both commands pass `gb step check` and `gb channel check` | Done in the MVP |
+| Demo | Built with the MVP: step releases, a signed channel index, acceptance, subscriptions and resolution from the cache; the earlier demo code is removed | The demo runs on channels alone, and the old demo code is gone | Done in the MVP |
 
-The Next phase helps today’s repo before any other channel exists: a definition with a version for each of the 35 framework steps, and a unit test that each implementation’s defaults, inputs and outputs match its definition, catch drift that today shows up only when a build runs on another environment. The content hash over the step tree and its declared shared files also lets the repo’s CI run build tests only for the steps whose hash changed, with results kept per (hash, environment class), so a step that did not change keeps its test results into the next release.
+Part 7 helps today’s repo before any other channel exists: a definition with a version for each of the 35 framework steps, and a unit test that each implementation’s defaults, inputs and outputs match its definition, catch drift that today shows up only when a build runs on another environment. The content hash over the step tree and its declared shared files also lets the repo’s CI run build tests only for the steps whose hash changed, with results kept per (hash, environment class), so a step that did not change keeps its test results into the next release.
 
-**Prod safety.** Prod keeps reading `configurations/assets` through `gbspace-public` until the framework steps are released through the `gb` channel and the copies are removed, so nothing it reads is removed before then. The move follows the order copy, switch, verify on STAGING, remove. No Makefile target that the SPS pipelines call is renamed.
+**Prod safety.** Prod keeps reading `configurations/assets` through `gbspace-public` until the framework steps are released through the `gb` channel and the copies are removed, so nothing it reads is removed before then. Until the switch, prod sets `step_sources: any`. The move follows the order copy, switch, verify on STAGING, remove. No Makefile target that the SPS pipelines call is renamed or removed until those pipelines stop calling it.
 
-**Agreed follow-ups, outside the MVP:**
-
-- Recipe signing: recipes are signed like step releases. In the MVP they are unsigned.
-- Sigstore keyless signing for the `gb` project channel. The MVP signs with keys.
-- Scan evidence attached to release records as a signed referrer. In the MVP scanning happens upstream.
-- Gate checks that run: a scanner or licence check whose result admits a version. In the MVP the `checks` rule names checks, and no check runs.
-- Signed check results in the channel index, beyond the distribution a listing attests today.
-- A security role beside the system admin for the admission gate.
-- `gb step init` for environments other than bash.
-- A public marketplace of channels and steps. The MVP serves teams inside one organisation; the design is prepared for the marketplace.
-
-**Described in this design and not built in the MVP:**
+**Notes on the later items:**
 
 - Image digests in the release record: the record format carries them, `gb step release` does not fill them.
 - Scheduled updates: a subscription’s `schedule` decides which subscriptions `gb space channels update` moves, and the server does not run refreshes or updates on a schedule by itself.
@@ -761,14 +752,14 @@ The Next phase helps today’s repo before any other channel exists: a definitio
 
 ## Change scenarios
 
-Three common changes, walked through the channels design. Each ships with one pull request and one release per step.
+Three common changes, walked through the channels design. Each ships with one pull request, and one release per step it changes.
 
-A step’s **content hash** covers its directory, the shared files it declares, and the digests of its images. In granite.build, shared runtime code reaches steps mostly through images: `steps/eval/src/core` (the `granite_evals` core) is built into 19 eval images, 11 GPU and 8 CPU. A content hash that covered only the step’s directory would miss a change there.
+A step’s **content hash** covers its directory and the shared files it declares. The image digests an implementation names in its `step.yaml` are part of the directory, so a rebuilt image changes the hash once its digest is updated there. In granite.build, shared runtime code reaches steps mostly through images: `steps/eval/src/core` (the `granite_evals` core) is built into 19 eval images, 11 GPU and 8 CPU. A content hash over the step’s directory alone would miss a change to that code unless the image digest in `step.yaml` changes with it.
 
 ### Security patch to one or two steps
 
-- **Contribute:** one PR per step, with the patch version in the definition.
-- **Check:** the release tooling confirms a patch bump is allowed; the contract is unchanged. A fix that must remove an option is a contract break and needs a major bump, with the field removed in the definition and the release notes explaining why; builds that used the field fail validation with that message, before anything launches. Builds that name the old major keep it for as long as the channel offers it.
+- **Contribute:** one PR, with the patch version in the definition of each step it fixes.
+- **Check:** the release tooling confirms a patch bump is allowed; the contract is unchanged. A fix that must remove an option is a contract break and needs a major bump, with the field removed in the definition and, after the MVP, the release notes explaining why; builds that used the field fail validation with that message, before anything launches. Builds that name the old major keep it for as long as the channel offers it.
 - **Release:** `gb step release` per step; each record names its own commit and content hash, and the release contains nothing else.
 - **Distribute:** the channel lists the patch version, exactly or through a range it already carries.
 - **Admit:** the gate admits it if the range covers it and no rule holds it back.
@@ -779,13 +770,13 @@ A step’s **content hash** covers its directory, the shared files it declares, 
 
 - **Contribute:** one PR with a minor bump; the contract diff confirms the addition is compatible.
 - **Adopt:** a recipe whose requirement covers the new version picks it up on the next unlocked resolution. A build that uses the new field on a space offered only older versions fails at validation naming the step, the requirement, what is offered and which channel to update, for example: unknown field `limit` in `eval/unitxt`; the requirement needs at least 2.3.0; the space offers up to 2.2.1; update the `acme` channel. The build author learns which version they need without asking anyone.
-- **Try before release:** a development space names the step by a direct git URI with a commit pin, or `--with-step` for one build.
+- **Try before release:** a development space names the step by a direct git URI with a commit pin, or, after the MVP, `--with-step` for one build.
 
 ### Fix to a script shared across steps
 
 Three kinds of shared code behave differently:
 
-- **Built into images** (`steps/eval/src/core`): the fix rebuilds the images, so every step using them gets a new content hash.
+- **Built into images** (`steps/eval/src/core`): the fix rebuilds the images and updates their digests in each `step.yaml`, so every step using them gets a new content hash.
 - **Shared files a step reads** (`steps/eval/shared/output_dir.j2`): every step that declares the file gets a new content hash.
 - **Build and test tooling** (`steps/common.mk`, `steps/scripts/render_step_template.py`): what runs on a cluster does not change, and neither do content hashes, unless the tooling’s output changes.
 
@@ -793,11 +784,11 @@ Every step whose content hash changes needs its own release: one PR may bump and
 
 ### What the scenarios add to the design
 
-- **Content hash over declared inputs.** A step declares the shared files it reads. Its content hash covers its directory, those files and its image digests. CI derives the affected steps from it, and test results are kept per content hash.
+- **Content hash over declared inputs.** A step declares the shared files it reads. Its content hash covers its directory and those files, including the image digests its `step.yaml` files name. CI derives the affected steps from it, and test results are kept per content hash.
 - **Per-step patch releases that carry nothing else**, so a fix reaches consumers without unrelated changes. An old major keeps receiving patch releases for as long as the channel offers it, and withdrawal can stop a bad one on every system that admitted it.
 - **Withdrawal that reaches locked builds**, keyed by version and listing the past builds that used it by content hash, so the affected spaces can be told.
 - **Lock updates as an explicit, testable step**, so a recipe author moves a pin by running one command and reviewing its diff.
-- **Release notes generated from contract diffs**, grouped as fixes, additions and new majors.
+- **Release notes generated from contract diffs** (after the MVP), grouped as additions, breaking changes and behaviour changes.
 
 ## Alternatives and prior art
 
@@ -831,29 +822,29 @@ Risks:
 - **The gate is owned by system admins in the MVP.** An approval means “admitted on this system”, not a content review. Consequence: an admin could admit unreviewed content. Mitigation: admission is a recorded, named action, every refresh rechecks admitted versions against the current trusted keys, and lineage shows what verified. A separate security role may come later.
 - **Refresh cost.** A refresh fetches the channel repository and the tree of every newly offered version. On a cold system, the first refresh of a large channel delays the first available step. Mitigation: the cache is shared across spaces and filled at refresh, not per build.
 - **Drift is real today.** The contract checks may show that variants of a step take different config. Those become separate definitions or a definition with a wider schema; the count is unknown until the checks run on the framework steps.
-- **An older index is accepted.** A refresh takes any channel index that verifies, so a mirror or registry can serve an older signed index, or keep serving one past its time, and the server does not notice. Mitigation to design: the new git commit must descend from the accepted one, and `channel.yaml` carries a version that only increases and an expiry for OCI and PyPI locations. TUF covers this together with key rotation, revocation and thresholds, and is the candidate for the index.
+- **An older index is accepted.** A refresh takes any channel index that verifies, so a mirror or registry can serve an older signed index, or keep serving one past its time, and the server does not notice. Mitigation, after the MVP: the new git commit must descend from the accepted one, and `channel.yaml` carries a version that only increases and an expiry for OCI and PyPI locations. TUF covers this together with key rotation, revocation and thresholds, and is the candidate for the index.
 - **Recipes are unsigned in the MVP.** A private recipe repo relies on space credentials, and a recipe’s requirements and lock are checked against channel content, but nothing ties a recipe file to its author. Consequence: whoever can write the recipe repo chooses what the recipe runs, within what the space can resolve. Recipe signing is follow-up work.
 
 Resolved by the channels work:
 
-- **Prod depending on the current layout.** The earlier design reached no deployment outside its demo, so no layout has to keep working: channels replace it, and CH-5 converts the demo. What prod reads today, `configurations/assets` through `gbspace-public`, is covered by the prod safety note in the implementation plan.
+- **Prod depending on the current layout.** What prod reads today, `configurations/assets` through `gbspace-public`, is covered by the prod safety note in the implementation plan.
 - **Who runs the index.** Channel maintainers do, independent of any deployed system. A channel is a git repository, publishable to OCI and PyPI as well, so no hosted service has to be run, and no second release stream follows the server.
 - **Where a recipe’s pins live.** In a lock file next to the recipe, GitHub Actions style: each reference pinned to an exact version, commit and content hash, written by `gb recipe lock`.
 - **Steps a build carries in its own archive.** The `step_sources` policy decides: under `channels-only`, which production docs recommend, validation refuses a `file:` or direct git step URI, and development servers admit them under `any`.
 - **Environment-keyed overrides.** Spaces narrow by subscribed steps and version caps, which covers the cases per-environment overrides served.
-- **Image references.** The release record binds them by digest; unreleased development work is never released, so it needs no release parameter.
-- **Environment variables in the definition.** Implementations list `requires_environment_variables`, and resolution drops an implementation for an environment that does not define them, with the reason reported.
+- **Image references.** The release record binds them by digest once digests are filled (after the MVP); unreleased development work is never released, so it needs no release parameter.
+- **Environment variables in the implementation.** Implementations list `requires_environment_variables`, and resolution drops an implementation for an environment that does not define them, with the reason reported (after the MVP).
 - **Signing identities without OIDC.** Keyed signing comes first: each repository and channel signs with its own ECDSA P-256 key, which works in git and CI with no external service. Keyless signing is follow-up work.
 
 Open questions:
 
-- [ ] **Can every environment type pull step images from an internal registry without a change to the image reference?** A release record names each image by its public reference and digest, for example `ghcr.io/acme/unitxt@sha256:…`. On a restricted network `ghcr.io` is unreachable, and the image has been copied to an internal registry. A Kubernetes cluster whose runtime is containerd or CRI-O can be configured to send pulls for `ghcr.io` to the internal mirror, and the digest makes sure it gets the same image. Environment types where something other than the cluster runtime pulls the image (for example VMs started by SkyPilot, or a Slurm cluster with a container plugin) may have no such setting. I have not checked each type. If some type has none, the server needs a map in server config from public registries to internal ones, and rewrites image references before launch. The digest does not change, so verification is unaffected, but the rewrite is new code in the launch path of every environment type that needs it.
-- [ ] **Does the internal registry support OCI referrers?** cosign stores a signature next to an OCI artifact either through the referrers API (OCI 1.1) or under a tag named after the digest (`sha256-<digest>.sig`), which every registry accepts. With the tag layout, a cleanup rule that deletes old tags can delete signature tags, and verification of that release fails until the signature is copied again. The answer decides which layout the OCI distribution writes and reads. I do not know which registry product and version the internal intake uses.
+- [ ] **Can every environment type pull step images from an internal registry without a change to the image reference?** Once digests are filled (after the MVP), a release record names each image by its public reference and digest, for example `ghcr.io/acme/unitxt@sha256:…`. On a restricted network `ghcr.io` is unreachable, and the image has been copied to an internal registry. A Kubernetes cluster whose runtime is containerd or CRI-O can be configured to send pulls for `ghcr.io` to the internal mirror, and the digest makes sure it gets the same image. Environment types where something other than the cluster runtime pulls the image (for example VMs started by SkyPilot, or a Slurm cluster with a container plugin) may have no such setting. Not yet checked for each type. If some type has none, the server needs a map in server config from public registries to internal ones, and rewrites image references before launch. The digest does not change, so verification is unaffected, but the rewrite is new code in the launch path of every environment type that needs it.
+- [ ] **Does the internal registry support OCI referrers?** cosign stores a signature next to an OCI artifact either through the referrers API (OCI 1.1) or under a tag named after the digest (`sha256-<digest>.sig`), which every registry accepts. With the tag layout, a cleanup rule that deletes old tags can delete signature tags, and verification of that release fails until the signature is copied again. The MVP’s OCI distribution uses one of these layouts; the answer decides whether it has to change for the internal registry. The registry product and version of the internal intake are not known yet.
 - [ ] **Which steps does the `gb` project channel distribute:** only `hello` and the steps that quick starts and build tests use, or all of `steps/`?
 
 Decided for the MVP: the admission gate is the only form of admission. Evidence organisations already produce (PyPI attestations, Artifactory or Nexus promotion records) can be read by a gate check later, when an organisation asks for it.
 
-Future developments, outside this proposal: the referrer format and scanners for scan evidence; the workflow identity and transparency log for Sigstore keyless signing; distributing environments, environment templates (#879) and asset stores through channels; channels that distribute recipes, and recipes that include other recipes; whether recipes replace build templates (`gb template`); how `gb build generate` (#825) and `gb environment` (#824) show which implementation a build gets; where the channel cache sits in #886's GB home layout; how users report problems with a released step; what a public marketplace lists.
+Future developments, outside this proposal: distributing environments, environment templates (#879) and asset stores through channels; channels that distribute recipes, and recipes that include other recipes; whether recipes replace build templates (`gb template`); how `gb build generate` (#825) and `gb environment` (#824) show which implementation a build gets; where the channel cache sits in #886's GB home layout; how users report problems with a released step.
 
 ## Related
 

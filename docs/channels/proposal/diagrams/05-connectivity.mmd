@@ -16,7 +16,7 @@ flowchart TB
     cli["<b>CLI (users)</b><br/>gb channel, gb recipe<br/>lock, gb build"]
   end
   ci -. sign .-> key
-  ci -- "push record, list in channel" --> git
+  ci -- "push record and tag" --> git
   ci -- "push images, artifacts" --> oci
   ci -- "publish wheels" --> pypi
   git -- sync --> mir
