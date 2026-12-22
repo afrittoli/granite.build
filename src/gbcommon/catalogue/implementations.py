@@ -65,12 +65,12 @@ def load_step_yaml(step_yaml: Path) -> Optional[dict[str, Any]]:
 
     Returns:
         The parsed mapping, or ``None`` when the file is absent, unreadable,
-        not valid YAML, or not a mapping.
+        not valid UTF-8, not valid YAML, or not a mapping.
     """
     try:
         with open(step_yaml, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -81,6 +81,7 @@ def find_implementations(
     root: Optional[Path] = None,
     images: Sequence[str] = (),
     on_broken_template: Optional[Callable[[str], None]] = None,
+    on_unreadable: Optional[Callable[[str], None]] = None,
 ) -> list[Implementation]:
     """Return the implementations of ``implements`` under ``step_dir``.
 
@@ -101,6 +102,11 @@ def find_implementations(
         on_broken_template: Called with the error message of a template
             that cannot be rendered, which is then skipped.  Without a
             callback the template is skipped silently.
+        on_unreadable: Called with a message naming a ``step.yaml`` that
+            cannot be used (unreadable, not valid UTF-8, not valid YAML or
+            not a mapping), which is then skipped.  It is not called for a
+            valid file that names another step.  Without a callback the file
+            is skipped silently.
 
     Returns:
         The implementations, sorted by directory.
@@ -119,7 +125,13 @@ def find_implementations(
     found: list[Implementation] = []
     for impl_dir, template in sorted(candidates, key=lambda candidate: candidate[0]):
         if template is None:
-            data = load_step_yaml(impl_dir / STEP_FILE_NAME)
+            step_yaml = impl_dir / STEP_FILE_NAME
+            data = load_step_yaml(step_yaml)
+            if data is None and on_unreadable is not None:
+                on_unreadable(
+                    f"{step_yaml}: cannot be used as a step.yaml (unreadable, "
+                    "not valid UTF-8, not valid YAML or not a mapping)"
+                )
         else:
             try:
                 data = render_step_template(template, image_ref=image_ref, root=root)

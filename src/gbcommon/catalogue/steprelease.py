@@ -28,15 +28,19 @@ lower than the contract requires.  A higher bump is allowed.
 
 from __future__ import annotations
 
+import datetime
+import fnmatch
 import json
+import math
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import yaml
 
 from gbcommon.catalogue.contenthash import (
+    DEFAULT_EXCLUDES,
     ContentHashError,
     step_content_hash,
 )
@@ -49,10 +53,11 @@ from gbcommon.catalogue.definition import (
     load_definition,
     parse_definition,
 )
-from gbcommon.catalogue.implementations import find_implementations
+from gbcommon.catalogue.implementations import Implementation, find_implementations
 from gbcommon.catalogue.release import ReleaseError
 from gbcommon.catalogue.signing import sign_blob, verify_blob
 from gbcommon.catalogue.source import canonical_source
+from gbcommon.catalogue.steptemplate import included_files
 
 STEP_RELEASE_SCHEMA = "gb-step-release/v1"
 
@@ -536,10 +541,18 @@ def _parse_description(value: Any) -> StepDescription:
         raise ReleaseError(
             "step release record: description.implementations: must be a list"
         )
-    implementations = tuple(
-        _parse_implementation_description(item, index)
-        for index, item in enumerate(implementations_value)
-    )
+    implementations_list: list[ImplementationDescription] = []
+    previous_dir: str | None = None
+    for index, item in enumerate(implementations_value):
+        implementation = _parse_implementation_description(item, index)
+        if previous_dir is not None and implementation.dir <= previous_dir:
+            raise ReleaseError(
+                f"step release record: description.implementations[{index}].dir: "
+                f"must come after {previous_dir!r} (sorted by dir, no duplicates)"
+            )
+        previous_dir = implementation.dir
+        implementations_list.append(implementation)
+    implementations = tuple(implementations_list)
     return StepDescription(
         contract=ContractDescription(config=config, inputs=inputs, outputs=outputs),
         implementations=implementations,
@@ -752,7 +765,7 @@ def load_step_definition(repo_root: Path, step_dir: str) -> StepDefinition:
         raise ReleaseError(f"cannot load step definition: {exc}") from exc
 
 
-def _implementation_environments(data: dict) -> dict[str, tuple[str, ...]]:
+def _implementation_environments(data: dict, path: Path) -> dict[str, tuple[str, ...]]:
     """Read the environment classes an implementation declares.
 
     The class names are taken exactly as written in the keys of the
@@ -763,43 +776,247 @@ def _implementation_environments(data: dict) -> dict[str, tuple[str, ...]]:
 
     Args:
         data: The parsed ``step.yaml`` of the implementation.
+        path: The implementation's file, for error messages.
 
     Returns:
         The environment classes, each mapped to its list of subtypes.
+
+    Raises:
+        ReleaseError: If ``environment_configs`` or an entry's ``subtypes``
+            cannot be described; the message names ``path`` and the class.
     """
     configs = data.get("environment_configs")
-    if not isinstance(configs, dict):
+    if configs is None:
         return {}
+    if not isinstance(configs, dict):
+        raise ReleaseError(
+            f"{path}: environment_configs: must be a mapping of class names "
+            "to their settings"
+        )
     environments: dict[str, tuple[str, ...]] = {}
     for name, entry in configs.items():
         if not isinstance(name, str) or not name:
+            raise ReleaseError(
+                f"{path}: environment_configs: class name {name!r} must be a "
+                "non-empty string"
+            )
+        if entry is None:
+            environments[name] = ()
             continue
-        subtypes = entry.get("subtypes") if isinstance(entry, dict) else None
-        subtypes = subtypes or []
+        if not isinstance(entry, dict):
+            raise ReleaseError(
+                f"{path}: environment_configs[{name!r}]: must be a mapping or null"
+            )
+        subtypes = entry.get("subtypes")
+        if subtypes is None:
+            environments[name] = ()
+            continue
         if isinstance(subtypes, str):
             subtypes = [subtypes]
-        if not isinstance(subtypes, list):
-            subtypes = []
+        if not isinstance(subtypes, list) or not all(
+            isinstance(subtype, str) for subtype in subtypes
+        ):
+            raise ReleaseError(
+                f"{path}: environment_configs[{name!r}].subtypes: must be "
+                "absent, null, a string, or a list of strings"
+            )
         environments[name] = tuple(subtypes)
     return environments
 
 
-def _required_environment_variables(data: dict) -> tuple[str, ...]:
+def _required_environment_variables(data: dict, path: Path) -> tuple[str, ...]:
     """Read the environment variables an implementation requires, sorted.
 
     Args:
         data: The parsed ``step.yaml`` of the implementation.
+        path: The implementation's file, for error messages.
 
     Returns:
         The ``requires_environment_variables`` list, sorted; ``()`` when the
-        key is absent or not a list of strings.
+        key is absent or null.
+
+    Raises:
+        ReleaseError: If the value is not a list of strings; the message
+            names ``path``.
     """
-    value = data.get("requires_environment_variables") or []
+    value = data.get("requires_environment_variables")
+    if value is None:
+        return ()
     if not isinstance(value, list) or not all(
         isinstance(variable, str) for variable in value
     ):
-        return ()
+        raise ReleaseError(
+            f"{path}: requires_environment_variables: must be a list of strings"
+        )
     return tuple(sorted(value))
+
+
+def _json_type_name(value: Any) -> str:
+    """Name a value's type for a contract error message."""
+    if isinstance(value, datetime.datetime):
+        return "timestamp"
+    if isinstance(value, datetime.date):
+        return "date"
+    if isinstance(value, bytes):
+        return "bytes value"
+    return f"{type(value).__name__} value"
+
+
+def _check_json_value(value: Any, path: str, step: str) -> None:
+    """Refuse a contract value that cannot be encoded as JSON.
+
+    YAML reads an unquoted ``2024-01-01`` as a date and an ``!!binary``
+    value as bytes; neither survives :meth:`StepReleaseRecord.to_canonical_json`,
+    which would fail with a ``TypeError`` rather than a release error.
+
+    Args:
+        value: The parsed contract value.
+        path: Its dotted path within the contract, for error messages.
+        step: The step name, for error messages.
+
+    Raises:
+        ReleaseError: If the value holds anything but a dict with string
+            keys, a list, a string, an int, a finite float, a bool or None,
+            or a string that does not encode as UTF-8.
+    """
+    if value is None or isinstance(value, (str, bool, int)):
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ReleaseError(
+                    f"step {step}: {path} holds a string that is not valid UTF-8"
+                ) from None
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ReleaseError(f"step {step}: {path} holds a non-finite number")
+        return
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            _check_json_value(item, f"{path}[{index}]", step)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ReleaseError(
+                    f"step {step}: {path} holds a key that is not a string"
+                )
+            _check_json_value(item, f"{path}.{key}", step)
+        return
+    raise ReleaseError(
+        f"step {step}: {path} holds a {_json_type_name(value)}; quote it so "
+        "that it is a string"
+    )
+
+
+def _check_contract(definition: StepDefinition) -> None:
+    """Refuse a contract that would not survive the record's JSON encoding.
+
+    Args:
+        definition: The step's definition.
+
+    Raises:
+        ReleaseError: If any part of the contract is not JSON.
+    """
+    _check_json_value(definition.config, "config", definition.name)
+    for section, specs in (
+        ("inputs", definition.inputs),
+        ("outputs", definition.outputs),
+    ):
+        for name, spec in specs.items():
+            _check_json_value(
+                {
+                    "type": spec.type,
+                    "required": spec.required,
+                    "description": spec.description,
+                },
+                f"{section}.{name}",
+                definition.name,
+            )
+
+
+def _shared_path_covers(
+    included: Path, root: Path, shared_files: tuple[str, ...]
+) -> bool:
+    """Return whether a ``shared_files`` entry covers an included file.
+
+    A shared entry is a catalogue-relative path to a file or a directory
+    (:mod:`gbcommon.catalogue.contenthash`), so a directory covers every
+    file below it, except the paths the content hash excludes.
+
+    Args:
+        included: The resolved included file.
+        root: The resolved catalogue root.
+        shared_files: The definition's declared shared paths.
+
+    Returns:
+        ``True`` when the include is covered by the content hash.
+    """
+    relative = included.relative_to(root)
+    if any(
+        fnmatch.fnmatchcase(part, pattern)
+        for part in relative.parts
+        for pattern in DEFAULT_EXCLUDES
+    ):
+        return False
+    for raw in shared_files:
+        posix = PurePosixPath(raw)
+        windows = PureWindowsPath(raw)
+        if (
+            posix.is_absolute()
+            or windows.is_absolute()
+            or windows.drive
+            or windows.root
+            or ".." in posix.parts
+        ):
+            continue
+        shared = root.joinpath(*posix.parts).resolve()
+        if included == shared or shared in included.parents:
+            return True
+    return False
+
+
+def _check_template_includes(
+    repo_root: Path,
+    step_dir: str,
+    definition: StepDefinition,
+    implementations: list[Implementation],
+) -> None:
+    """Refuse a template include the release does not cover.
+
+    An include inside the step directory is part of the step tree, so the
+    content hash always covers it.  An include elsewhere is covered only by
+    a ``shared_files`` entry; anything else would be read by the step yet
+    travel in neither the content hash nor a packaged copy.
+
+    Args:
+        repo_root: The repository root directory.
+        step_dir: The step directory, relative to ``repo_root``.
+        definition: The step's definition.
+        implementations: The implementations found for the step.
+
+    Raises:
+        ReleaseError: If a template includes an uncovered file; the message
+            names the template and the included file.
+    """
+    root = Path(repo_root).resolve()
+    step_path = (root / step_dir).resolve()
+    for impl in implementations:
+        if impl.template is None:
+            continue
+        for included in included_files(impl.template, root=root):
+            if included == step_path or included.is_relative_to(step_path):
+                continue
+            if _shared_path_covers(included, root, definition.shared_files):
+                continue
+            relative = included.relative_to(root).as_posix()
+            raise ReleaseError(
+                f"step {definition.name}: template {impl.template} includes "
+                f"{relative}, which is outside the step directory and not "
+                "covered by the definition's shared_files; list it in "
+                "shared_files"
+            )
 
 
 def _step_description(
@@ -818,14 +1035,21 @@ def _step_description(
             fills a template's ``${IMAGE_REF}`` placeholder.
 
     Returns:
-        The description of the step's contract and implementations.
+        The description of the step's contract and implementations, sorted by
+        implementation directory.
 
     Raises:
-        ReleaseError: If a template implementation cannot be rendered; the
-            message names the template file.
+        ReleaseError: If a ``step.yaml`` cannot be used, a template
+            implementation cannot be rendered, a template includes a file
+            the release does not cover, or the contract or an
+            implementation cannot be described.  The message names the
+            offending file or value.
     """
 
     def broken_template(message: str) -> None:
+        raise ReleaseError(f"cannot describe the step implementation: {message}")
+
+    def unreadable(message: str) -> None:
         raise ReleaseError(f"cannot describe the step implementation: {message}")
 
     implementations = find_implementations(
@@ -834,23 +1058,35 @@ def _step_description(
         root=Path(repo_root),
         images=images,
         on_broken_template=broken_template,
+        on_unreadable=unreadable,
     )
+    _check_contract(definition)
+    _check_template_includes(repo_root, step_dir, definition, implementations)
+    described: list[ImplementationDescription] = []
+    for impl in implementations:
+        name = impl.dir.name
+        if not _is_implementation_dir(name):
+            raise ReleaseError(
+                f"cannot describe implementation directory {name!r}: a release "
+                "record holds a plain directory name"
+            )
+        path = impl.template if impl.template is not None else impl.dir / "step.yaml"
+        described.append(
+            ImplementationDescription(
+                dir=name,
+                environments=_implementation_environments(impl.data, path),
+                requires_environment_variables=_required_environment_variables(
+                    impl.data, path
+                ),
+            )
+        )
     return StepDescription(
         contract=ContractDescription(
             config=definition.config,
             inputs=dict(definition.inputs),
             outputs=dict(definition.outputs),
         ),
-        implementations=tuple(
-            ImplementationDescription(
-                dir=impl.dir.name,
-                environments=_implementation_environments(impl.data),
-                requires_environment_variables=_required_environment_variables(
-                    impl.data
-                ),
-            )
-            for impl in implementations
-        ),
+        implementations=tuple(sorted(described, key=lambda impl: impl.dir)),
     )
 
 
@@ -877,15 +1113,22 @@ def build_step_release_record(
         derived from the same tree.
 
     Raises:
-        ReleaseError: If ``commit`` or ``source`` is malformed, the step has
-            no single definition, the definition carries no version, a
-            template implementation cannot be rendered, or a content hash
-            cannot be computed.
+        ReleaseError: If ``commit``, ``source`` or an image reference is
+            malformed, the step has no single definition, the definition
+            carries no version, a template implementation cannot be rendered
+            or includes an uncovered file, the description cannot be derived,
+            or a content hash cannot be computed.
     """
     if not isinstance(commit, str) or not _COMMIT_RE.fullmatch(commit):
         raise ReleaseError("commit must be 40 lowercase hex characters")
     if not isinstance(source, str) or not source:
         raise ReleaseError("source must be a non-empty git URI")
+    for image in images:
+        if not isinstance(image, str) or not _IMAGE_REFERENCE_RE.fullmatch(image):
+            raise ReleaseError(
+                "image reference must be <reference>@sha256:<64 lowercase hex "
+                f"characters>: {image!r}"
+            )
     try:
         canonical = canonical_source(source)
     except ValueError as exc:
@@ -903,7 +1146,7 @@ def build_step_release_record(
         )
     except ContentHashError as exc:
         raise ReleaseError(f"cannot hash step {definition.name}: {exc}") from exc
-    return StepReleaseRecord(
+    record = StepReleaseRecord(
         step=definition.name,
         version=definition.version,
         source=canonical,
@@ -913,6 +1156,9 @@ def build_step_release_record(
         images=tuple(images),
         description=description,
     )
+    # The builder must never write a record its own parser refuses.
+    StepReleaseRecord.from_json(record.to_canonical_json())
+    return record
 
 
 def sign_step_release(record: StepReleaseRecord, private_key_pem: bytes) -> str:
@@ -944,6 +1190,18 @@ def _description_mismatch(
         A plain-words statement of the first difference found, or None when
         the descriptions are equal.
     """
+    recorded_dirs = [impl.dir for impl in recorded.implementations]
+    actual_dirs = [impl.dir for impl in actual.implementations]
+    duplicate = next(
+        (
+            directory
+            for index, directory in enumerate(recorded_dirs)
+            if directory in recorded_dirs[:index]
+        ),
+        None,
+    )
+    if duplicate is not None:
+        return f"the record lists implementation {duplicate!r} more than once"
     recorded_impls = {impl.dir: impl for impl in recorded.implementations}
     actual_impls = {impl.dir: impl for impl in actual.implementations}
     missing = sorted(set(recorded_impls) - set(actual_impls))
@@ -954,6 +1212,12 @@ def _description_mismatch(
     if extra:
         listed = ", ".join(repr(name) for name in extra)
         return f"the tree has an implementation the record does not list: {listed}"
+    if recorded_dirs != actual_dirs:
+        return (
+            "the record lists the implementations in a different order than "
+            f"the tree: the record says {recorded_dirs}, the tree says "
+            f"{actual_dirs}"
+        )
     for name in sorted(set(recorded_impls) & set(actual_impls)):
         recorded_impl = recorded_impls[name]
         actual_impl = actual_impls[name]

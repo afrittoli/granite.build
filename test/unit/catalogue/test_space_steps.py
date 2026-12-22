@@ -406,3 +406,34 @@ def test_step_resolution_classifies_a_step_reference(tmp_path):
     assert _step_resolution("space://steps/s", _file_uri(tmp_path)) == "space"
     assert _step_resolution("gb://steps/s", _file_uri(tmp_path)) == "space"
     assert _step_resolution(tmp_path.resolve().as_uri(), _file_uri(tmp_path)) == "file"
+
+
+def test_catalogue_implementation_skips_an_unusable_step_yaml(tmp_path):
+    """A step.yaml the resolver cannot read does not hide a usable sibling.
+
+    SpaceURI resolution reads implementations through
+    find_implementations without an on_unreadable callback, so the bad
+    directory is skipped rather than crashing or refusing the step.
+    """
+    step_dir = tmp_path / "eval" / "unitxt"
+    good = step_dir / "good"
+    good.mkdir(parents=True)
+    (good / "step.yaml").write_text(
+        "name: unitxt\nimplements: eval/unitxt@1\n", encoding="utf-8"
+    )
+    bad = step_dir / "bad"
+    bad.mkdir()
+    (bad / "step.yaml").write_text("implements: [unclosed\n", encoding="utf-8")
+    hit = SimpleNamespace(
+        step=SimpleNamespace(name="eval/unitxt", major=1, images=()),
+        step_dir=step_dir,
+        catalogue=SimpleNamespace(
+            root=tmp_path,
+            entry=SimpleNamespace(key="acme", uri="file:///acme"),
+        ),
+    )
+    implementation_dir, template = SpaceURI._catalogue_implementation(
+        hit, "eval/unitxt"
+    )
+    assert implementation_dir == good
+    assert template is None
