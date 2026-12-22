@@ -218,9 +218,8 @@ Non-goals:
 - Replacing site files or the environment templates (#540, #757, #824, #879, #906).
 - Removing `space://` names. They stay the way builds refer to steps.
 - A hosted registry service. Channels are git repos, publishable to OCI and PyPI as well; a public marketplace can be built on them later.
-- Sharing environment templates. A template per cluster kind (`skypilot-slurm`, `skypilot-lsf`) could be shared across organisations, with site values kept in each site’s parameter file, and could later be distributed next to the steps that run on it. For now templates stay in `configurations/assets`.
-- Recipe signing in the MVP. Recipes stay unsigned; private recipe repos are allowed. Signing is follow-up work.
-- Scanning in the MVP. Scanning happens upstream; the plan is to attach scan evidence to release records as signed referrers.
+
+Things left for later are listed under [Potential future goals](#potential-future-goals).
 
 ## Design
 
@@ -840,7 +839,25 @@ Open questions:
 
 Decided for the MVP: the admission gate is the only form of admission. Evidence organisations already produce (PyPI attestations, Artifactory or Nexus promotion records) can be read by a gate check later, when an organisation asks for it.
 
-Future developments, outside this proposal: distributing environments, environment templates (#879) and asset stores through channels; channels that distribute recipes, and recipes that include other recipes; whether recipes replace build templates (`gb template`); how `gb build generate` (#825) and `gb environment` (#824) show which implementation a build gets; where the channel cache sits in #886's GB home layout; how users report problems with a released step.
+## Potential future goals
+
+Outside this proposal and not in scope for now.
+
+**Trust and evidence**
+
+- Recipe signing. Recipes stay unsigned; private recipe repos are allowed. Signing is follow-up work.
+- Scanning. Scanning happens upstream of the system; the plan is to attach scan evidence to release records as signed referrers.
+
+**More content through channels**
+
+- Sharing environments and environment templates. A template per cluster kind (`skypilot-slurm`, `skypilot-lsf`, #879) could be shared across organisations, with site values kept in each site’s parameter file, and could later be distributed next to the steps that run on it. Asset stores could be distributed the same way. For now templates stay in `configurations/assets`.
+- Channels that distribute recipes, and recipes that include other recipes. Whether recipes replace build templates (`gb template`).
+
+**Tooling and operations**
+
+- How `gb build generate` (#825) and `gb environment` (#824) show which implementation a build gets.
+- Where the channel cache sits in #886’s GB home layout.
+- How users report problems with a released step.
 
 ## Related
 
