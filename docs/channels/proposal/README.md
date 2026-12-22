@@ -45,7 +45,6 @@ flowchart LR
   class rel main
 ```
 
-<!-- SVG version: ![A build runs only steps a channel offers, the system admitted and the space takes](diagrams/01-overview.svg) -->
 
 An author’s repo holds many steps, each with a definition and its implementations. The author releases a step with `gb step release`, which checks the version bump the contract change requires and writes a signed record of one commit and the step’s content hash; the release is identified in the repo by an annotated tag such as `eval/unitxt/v2.3.0`. A channel maintainer lists the repo and the versions the channel offers in a `channel.yaml`, signs it and publishes it in a channel repository that carries the channel’s public keys. A system admin accepts the channel with the key fingerprints to trust and the admission gate, and runs `gb channel refresh`, which verifies the index and every new version’s record and runs the gate. A space admin subscribes the space and may narrow what it takes from the channel. At build time the server resolves a reference from the cached, verified step trees, and a lock file next to a recipe pins the exact release. Signatures and conflicts are checked when a channel is accepted or refreshed, never at build time.
 
@@ -249,7 +248,6 @@ flowchart LR
   class sky main
 ```
 
-<!-- SVG version: ![Gate and space pick the version, the environment picks the implementation](diagrams/04-resolution.svg) -->
 
 The build carries only the reference. The channel offers versions, the system admits some of them, the space narrows, and the target environment picks the implementation.
 
