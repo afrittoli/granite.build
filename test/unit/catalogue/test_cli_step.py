@@ -17,7 +17,10 @@ from libgbtest.catalogue import git, new_keypair
 
 from gbcli.commands.command_step import cli
 from gbcommon.catalogue.signing import verify_blob
-from gbcommon.catalogue.steprelease import StepReleaseRecord
+from gbcommon.catalogue.steprelease import (
+    ImplementationDescription,
+    StepReleaseRecord,
+)
 
 pytestmark = pytest.mark.standalone
 
@@ -227,6 +230,50 @@ class TestStepRelease:
             git(repo, "rev-list", "-n", "1", "eval/unitxt/v1.0.0") == record.commit
         )
         assert "tagged eval/unitxt/v1.0.0" in result.output
+
+    def test_release_writes_the_description(self, tmp_path: Path) -> None:
+        repo = _repo(tmp_path)
+        impl = repo / "eval/unitxt/skypilot"
+        impl.mkdir(parents=True)
+        (impl / "step.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": "unitxt",
+                    "implements": "eval/unitxt@1",
+                    "environment_configs": {"Skypilot": {"subtypes": ["slurm"]}},
+                    "requires_environment_variables": ["GPU_TYPE"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "add implementation")
+        private, _public = new_keypair(tmp_path, "sign")
+        out = tmp_path / "records"
+        result = _invoke(
+            [
+                "release",
+                str(repo),
+                "eval/unitxt",
+                "--key",
+                str(private),
+                "--out",
+                str(out),
+                "--source",
+                _SOURCE,
+            ]
+        )
+        assert result.exit_code == 0, result.output
+        record = StepReleaseRecord.from_json(
+            (out / "eval/unitxt/1.0.0.json").read_bytes()
+        )
+        assert record.description.implementations == (
+            ImplementationDescription(
+                dir="skypilot",
+                environments={"Skypilot": ("slurm",)},
+                requires_environment_variables=("GPU_TYPE",),
+            ),
+        )
 
     def test_release_twice_refuses_the_tag(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)

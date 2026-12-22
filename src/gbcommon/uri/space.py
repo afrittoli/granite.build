@@ -12,22 +12,19 @@ from types import SimpleNamespace
 from typing import Dict, Iterable, Iterator, List, Optional, Self, Tuple
 from urllib.parse import ParseResult, unquote, urlparse
 
-import yaml
-
-from gbcommon.catalogue.lockfile import LockEntry
-from gbcommon.catalogue.steptemplate import (
-    STEP_TEMPLATE_FILE_NAME,
-    StepTemplateError,
-    image_ref_for,
-    render_step_template,
+from gbcommon.catalogue.implementations import (
+    STEP_FILE_NAME,
+    find_implementations,
+    load_step_yaml,
 )
+from gbcommon.catalogue.lockfile import LockEntry
+from gbcommon.catalogue.steptemplate import image_ref_for
 from gbcommon.uri.uri import URI
 from gbserver.utils.logger import get_logger
 
 GBSPACE_SCHEME = "gb"
 SPACE_SCHEME = "space"
 STEPS_PREFIX = "steps/"
-STEP_FILE_NAME = "step.yaml"
 
 logger = get_logger(__name__)
 
@@ -461,9 +458,11 @@ class SpaceURI(URI):
         An implementation directory holds a ``step.yaml``, or — for a step
         authored in the repo's ``steps/`` framework — only a
         ``step-template.yaml`` (a directory holding both is read from its
-        ``step.yaml``; the template is ignored).  A template is rendered
-        (gb-includes expanded against the catalogue tree, ``${IMAGE_REF}``
-        filled from the step's single declared image) to read the same
+        ``step.yaml``; the template is ignored).  The candidates are found
+        by :func:`gbcommon.catalogue.implementations.find_implementations`,
+        which renders a template (gb-includes expanded against the
+        catalogue tree, ``${IMAGE_REF}`` filled from the step's single
+        declared image) to read the same
         ``implements``/``environment_configs`` every implementation carries.
 
         Args:
@@ -493,35 +492,21 @@ class SpaceURI(URI):
         )
         where = f"catalogue {catalogue_name!r}"
         image_ref = image_ref_for(hit.step.images)
-        # (impl dir, its step-template.yaml when it has no step.yaml)
-        candidates: List[Tuple[Path, Optional[Path]]] = [
-            (step_yaml.parent, None)
-            for step_yaml in sorted(hit.step_dir.glob(f"*/{STEP_FILE_NAME}"))
-        ]
-        candidates += [
-            (template.parent, template)
-            for template in sorted(hit.step_dir.glob(f"*/{STEP_TEMPLATE_FILE_NAME}"))
-            if not (template.parent / STEP_FILE_NAME).is_file()
-        ]
-        found: List[Tuple[int, Path, Optional[Path]]] = []
         # A template that cannot be rendered is reported only when no other
         # implementation admits the environment.
         broken: List[str] = []
-        for impl_dir, template in sorted(candidates, key=lambda c: c[0]):
-            if template is None:
-                data = SpaceURI._load_step_yaml(impl_dir / STEP_FILE_NAME)
-            else:
-                try:
-                    data = render_step_template(
-                        template, image_ref=image_ref, root=hit.catalogue.root
-                    )
-                except (StepTemplateError, OSError) as exc:
-                    broken.append(str(exc))
-                    continue
-            if data is None or data.get("implements") != implements:
-                continue
-            if SpaceURI._env_ok(data, env_class, env_subtype):
-                found.append((SpaceURI._specificity(data), impl_dir, template))
+        implementations = find_implementations(
+            hit.step_dir,
+            implements,
+            root=hit.catalogue.root,
+            images=hit.step.images,
+            on_broken_template=broken.append,
+        )
+        found: List[Tuple[int, Path, Optional[Path]]] = [
+            (SpaceURI._specificity(impl.data), impl.dir, impl.template)
+            for impl in implementations
+            if SpaceURI._env_ok(impl.data, env_class, env_subtype)
+        ]
         if not found:
             raise ValueError(
                 f"Unresolvable space uri : step {implements} of {where} has no "
@@ -1044,12 +1029,7 @@ class SpaceURI(URI):
             The parsed mapping, or ``None`` when the file is absent, unreadable,
             not valid YAML, or not a mapping.
         """
-        try:
-            with open(step_yaml, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f) or {}
-        except (OSError, yaml.YAMLError):
-            return None
-        return data if isinstance(data, dict) else None
+        return load_step_yaml(step_yaml)
 
     @staticmethod
     def _step_env_ok(
