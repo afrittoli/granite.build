@@ -8,17 +8,18 @@ from typing import Optional
 
 
 class CatalogueError(ValueError):
-    """A pinned catalogue cannot be fetched, verified, or does not have a step.
+    """A channel step, a recipe or a lock cannot be used by a build.
 
     A ``ValueError`` so that build validation, which reports any exception a
-    step URI raises, shows the message.  The message names the catalogue, its
-    version and commit, and the reason.
+    step URI raises, shows the message.  The message starts with what it is
+    about, and its version and commit when they are known.
 
     Attributes:
-        name: The catalogue's local name in the space.
-        version: The pinned version ("" when unknown).
-        commit: The pinned commit ("" when unknown).
-        reason: Why resolution failed.
+        name: What the error is about: a channel's or a recipe's name, or a
+            setting ("" when the reason says it).
+        version: The version concerned ("" when unknown).
+        commit: The commit concerned ("" when unknown).
+        reason: What went wrong.
     """
 
     def __init__(
@@ -31,16 +32,18 @@ class CatalogueError(ValueError):
         """Build the error and its message.
 
         Args:
-            name: The catalogue's local name in the space.
-            reason: Why resolution failed.
-            version: The pinned version.
-            commit: The pinned commit.
+            name: What the error is about.
+            reason: What went wrong.
+            version: The version concerned.
+            commit: The commit concerned.
         """
         self.name = name
         self.version = version or ""
         self.commit = commit or ""
         self.reason = reason
-        super().__init__(
-            f"catalogue {name!r} (version {self.version or 'n/a'}, "
-            f"commit {self.commit or 'n/a'}): {reason}"
-        )
+        subject = name
+        if self.version:
+            subject += f" {self.version}"
+        if self.commit:
+            subject += f" (commit {self.commit})"
+        super().__init__(f"{subject}: {reason}" if subject else reason)
