@@ -173,9 +173,7 @@ def _as_admin():
     """Patch the endpoint module's access checks and storage to admit an admin."""
     storage = SimpleNamespace(
         space_storage=SimpleNamespace(
-            get_by_name=lambda name: SimpleNamespace(
-                name=name, git_repo_uri="git+file:///nowhere"
-            )
+            get_by_name=lambda name: SimpleNamespace(name=name, git_repo_uri="")
         )
     )
     patchers = [
@@ -195,9 +193,7 @@ def _as_space_admin():
     """Patch the endpoint module's access checks to admit a space admin only."""
     storage = SimpleNamespace(
         space_storage=SimpleNamespace(
-            get_by_name=lambda name: SimpleNamespace(
-                name=name, git_repo_uri="git+file:///nowhere"
-            )
+            get_by_name=lambda name: SimpleNamespace(name=name, git_repo_uri="")
         )
     )
     patchers = [
@@ -1000,6 +996,18 @@ def test_update_and_build_agree_on_an_aliased_space(tmp_path: Path) -> None:
     SpaceURI.set_baseuris(["file:"], {})
 
 
+def test_spaces_of_one_repository_are_separate_on_a_shared_server(monkeypatch) -> None:
+    """Access is checked by name, so one space's admin cannot move another's."""
+    rows = [
+        StoredSpace(name=name, git_repo_uri=f"https://github.com/{org}/space")
+        for name, org in (("team-a", "Acme"), ("team-b", "acme"))
+    ]
+    monkeypatch.setenv("GBSERVER_MODE", "shared")
+    assert [channel_state_key(row) for row in rows] == ["team-a", "team-b"]
+    monkeypatch.setenv("GBSERVER_MODE", "standalone")
+    assert channel_state_key(rows[0]) == channel_state_key(rows[1])
+
+
 def test_the_project_channel_is_accepted_by_the_endpoints(published) -> None:
     """gb needs no configured accepted channel for the admin endpoints."""
     _step, _channel, _commit, settings = published
@@ -1019,4 +1027,7 @@ def test_startup_validation_names_the_bad_accepted_channel() -> None:
     )
     with override_catalogue_settings(bad):
         with pytest.raises(click.UsageError, match="accepted_channels entry 'acme'"):
-            _validate_accepted_channels()
+            _validate_accepted_channels("rest-server")
+        with pytest.raises(click.UsageError, match="accepted_channels entry 'acme'"):
+            _validate_accepted_channels("standalone")
+        _validate_accepted_channels("create-spaces")  # does not use channels

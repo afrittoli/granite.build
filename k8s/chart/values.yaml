@@ -39,9 +39,6 @@ deploymentSettings:
   GBSERVER_WANDB_BASE_URL: ""
   GBSERVER_WANDB_PROJECT: lineage-tracking
 
-# Development server: accept unsigned file:// catalogues, read live.
-developmentServer: false
-
 # Catalogues (docs/configuration/deployment.md). acceptedChannels and
 # channelMirrors are YAML-only server settings: the chart renders them into a
 # gbserver-deployment-config.yaml key of the configmap and delivers it via

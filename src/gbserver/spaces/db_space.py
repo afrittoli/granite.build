@@ -28,8 +28,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Iterator, Optional
 
 from gbcommon.uri.git import GitURI
-from gbserver.spaces.repo_identity import normalize_repo_uri, to_config_uri
+from gbserver.spaces.repo_identity import (
+    normalize_repo_uri,
+    repo_identity,
+    to_config_uri,
+)
 from gbserver.storage.stored_space import RepoSnapshot, StoredSpace
+from gbserver.types.deployment import is_standalone_server
 from gbserver.utils.archive import extract_archive
 from gbserver.utils.logger import get_logger
 
@@ -323,14 +328,15 @@ def _db_identity_uri(stored_space: StoredSpace) -> Optional[str]:
 def channel_state_key(stored_space: StoredSpace) -> str:
     """What the space's accepted channel indexes are stored under.
 
-    Spaces registered for the same repository are aliases of one space, as
-    standalone's ``public``, ``standalone`` and ``local`` are, so the key is
-    the repository.  The name in space.yaml is not unique and is not used.
+    The registered name, which is what access to a space is checked against.
+    A standalone server registers one space under several names (``public``,
+    ``standalone``, ``local``); there the key is the space's repository, so
+    an update under one name serves the builds under the others.  The name
+    in space.yaml is not unique and is not used.
     """
-    try:
-        return normalize_repo_uri(stored_space.git_repo_uri)
-    except ValueError:
-        return stored_space.name  # not a repo URI: nothing to share it by
+    if is_standalone_server() and stored_space.git_repo_uri:
+        return ":".join(repo_identity(stored_space.git_repo_uri))
+    return stored_space.name
 
 
 def create_space(

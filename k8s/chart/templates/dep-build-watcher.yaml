@@ -58,7 +58,6 @@ spec:
         {{- if $catalogues.stepSources }}
         {{- $_ := set $env "GBSERVER_STEP_SOURCES" (toString $catalogues.stepSources) }}
         {{- end }}
-        {{- $_ := set $env "GBSERVER_DEVELOPMENT_SERVER" (toString (default false .Values.developmentServer)) }}
         {{- /* The YAML-only catalogue settings ride in a configmap file named by GBSERVER_DEPLOYMENT_CONFIG. */}}
         {{- $catalogueConfigYaml := include "gbserver.catalogueConfigYaml" . }}
         {{- if $catalogueConfigYaml }}

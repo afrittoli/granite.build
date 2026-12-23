@@ -115,16 +115,15 @@ def _require_shared_settings() -> None:
             logger.warning("Shared mode: %s is unset; using %r.", name, value)
 
 
-def _validate_accepted_channels() -> None:
-    """Refuse to start with a malformed ``accepted_channels`` setting.
+def _validate_accepted_channels(subcommand: Optional[str]) -> None:
+    """Refuse to start a server component with a malformed ``accepted_channels`` setting.
 
     The setting is YAML-only and parsed on demand, so without this a bad
     entry surfaces as a 500 from the first channel endpoint or as a space
     load failure.  The message names the entry and the field.
     """
-    context = click.get_current_context(silent=True)
-    if context is not None and "--help" in context.args:
-        return
+    if subcommand != "standalone" and subcommand not in _SERVER_COMPONENTS:
+        return  # one-off admin commands do not use the channels
     from gbserver.catalogue.channels_config import accepted_channels
 
     try:
@@ -195,7 +194,9 @@ def gbserver(
     _require_explicit_mode()  # before any standalone setup
     check_and_init_for_standalone()
     _require_shared_settings()
-    _validate_accepted_channels()
+    context = click.get_current_context(silent=True)
+    if context is not None and "--help" not in context.args:
+        _validate_accepted_channels(context.invoked_subcommand)
 
     if gb_admin_table_prefix is not None:
         logger.warning(
