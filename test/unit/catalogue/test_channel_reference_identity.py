@@ -523,6 +523,11 @@ def test_a_lock_file_with_a_mismatched_name_is_refused(subscribed, tmp_path):
     assert "chan-smoke" in str(refused.value)
     assert "chan-smoke.lock.yaml" in str(refused.value)
 
+    # A lock file of another tool is not a recipe lock.
+    (build_dir / "renamed.lock.yaml").write_text("packages: [a, b]\n")
+    with override_catalogue_settings(settings):
+        assert install_recipe(build_dir) is not None
+
 
 def test_a_recipe_without_a_lock_names_its_unlocked_references(subscribed, tmp_path):
     """A recipe without a lock reports the references it does not pin.

@@ -752,6 +752,22 @@ whose schedule is due. The command needs an admin of the space or a
 super-admin. The space records the accepted index commit and the time of the
 update for each channel.
 
+### References in a build
+
+A build names a channel step as `space://steps/<channel>:<step>@<major>`. The
+major is required, and a reference without it is refused. The build takes the
+newest version of that major that the channel offers the space, the gate
+admitted and the space's `narrow` allows.
+
+The server stores the versions with the build at its first run. A retry or a
+restart runs the same versions, so a release admitted in between does not
+change it. If one of them can no longer run, for example because it was
+withdrawn, the build fails, and a new build resolves the step again.
+
+The server checks for withdrawals again before each target starts. A target
+whose version was withdrawn while the build ran does not start. A target that
+is already running is not stopped.
+
 ## Step sources
 
 The `step_sources` policy decides where a build's steps may come from:
@@ -760,8 +776,9 @@ The `step_sources` policy decides where a build's steps may come from:
   (`space://steps/<channel>:<step>@<major>`, the default `gb` channel
   included) or a builtin step (the `command` step, the default gbstep).
   Anything else — the space's own steps, a `file://` path, a direct
-  `git://` URI — is refused at build validation, with an error naming the
-  URI and the policy.
+  `git://` URI — is refused at build validation, before it is fetched, with
+  an error naming the URI and the policy. A step name without a channel is
+  looked up in the builtins only.
 - `any`: no restriction beyond the other settings.
 
 The server sets it with the `step_sources` deployment setting (env
@@ -838,7 +855,11 @@ reference resolves through the channel pool with the recipe's requirement,
 and a lock entry for the reference pins the release exactly — the locked
 version must still be one the channel offers the space, and its content
 hash must still match the release record, or the build fails asking for a
-lock update. The recipe and its lock file travel with the build archive; a
+lock update. A build with a recipe may use only the channel steps its recipe names under
+`steps:`. A reference without a lock entry resolves inside the requirement and
+gives a warning. A lock file with a name that does not match the recipe's is
+refused, because the build would run without the pins it holds. The recipe and
+its lock file travel with the build archive; a
 restart of the build serves the lock copy the server stored on the first
 run, never one read from the archive again.
 

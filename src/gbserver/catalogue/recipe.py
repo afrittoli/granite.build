@@ -397,11 +397,22 @@ def install_recipe(
     )
 
 
+def _looks_like_a_recipe_lock(path: Path) -> bool:
+    """Whether the file has the top-level keys of a recipe lock."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return False
+    return isinstance(data, dict) and {"version", "steps"} <= data.keys()
+
+
 def _refuse_mismatched_lock_files(build_dir: Path, recipe_name: str) -> None:
     """Refuse a ``*.lock.yaml`` whose name does not match the recipe.
 
     A lock file the recipe's name does not select would be silently
     ignored, and the build would resolve unlocked while looking locked.
+    A file of that name without the keys of a recipe lock belongs to another
+    tool and is left alone.
 
     Raises:
         CatalogueError: Naming the stray lock file, the recipe and the
@@ -411,7 +422,7 @@ def _refuse_mismatched_lock_files(build_dir: Path, recipe_name: str) -> None:
     stray = sorted(
         path.name
         for path in Path(build_dir).glob("*.lock.yaml")
-        if path.name != expected
+        if path.name != expected and _looks_like_a_recipe_lock(path)
     )
     if stray:
         raise CatalogueError(
