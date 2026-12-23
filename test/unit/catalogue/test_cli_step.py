@@ -891,6 +891,21 @@ class TestStepReleaseImage:
         result = self._release(tmp_path, repo)
         assert result.exit_code == 0, result.output
 
+    def test_the_authors_line_endings_do_not_change_the_hash(
+        self, tmp_path: Path
+    ) -> None:
+        hashes = set()
+        for name, setting in (("lf", "false"), ("crlf", "true")):
+            directory = tmp_path / name
+            directory.mkdir()
+            repo = _repo(directory)
+            git(repo, "config", "core.autocrlf", setting)
+            result = self._release(directory, repo)
+            assert result.exit_code == 0, result.output
+            record = (directory / "records/eval/unitxt/1.0.0.json").read_bytes()
+            hashes.add(StepReleaseRecord.from_json(record).content_hash)
+        assert len(hashes) == 1
+
     def test_release_refuses_a_file_that_was_not_added(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)
         (repo / "eval/unitxt" / "forgotten.py").write_text("x = 1\n", encoding="utf-8")

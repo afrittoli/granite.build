@@ -36,6 +36,7 @@ import fnmatch
 import gzip
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -286,7 +287,7 @@ def _validate_url(url: str, *, allow_loopback: bool = False) -> str:
             f"refusing URL {url!r}: user information is not allowed in a URL"
         )
     scheme, host, _port = _target(url)
-    if host in _LOCAL_HTTP_HOSTS and not allow_loopback:
+    if _is_loopback_host(host) and not allow_loopback:
         raise DistributionError(
             f"refusing URL {url!r}: a loopback host is allowed only when "
             "the configured base is loopback"
@@ -303,7 +304,22 @@ def _validate_url(url: str, *, allow_loopback: bool = False) -> str:
 
 def _loopback_base(url: str) -> bool:
     """Return whether ``url`` names a loopback host."""
-    return _url_host(url) in _LOCAL_HTTP_HOSTS
+    return _is_loopback_host(_url_host(url))
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return whether ``host`` is ``localhost`` or an address of this machine.
+
+    The unspecified addresses ``0.0.0.0`` and ``::`` connect to it too.
+    """
+    if host.rstrip(".") == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    return any(a.is_loopback or a.is_unspecified for a in (address, mapped) if a)
 
 
 def _url_host(url: str) -> str:

@@ -966,12 +966,18 @@ def test_extract_tree_tar_refuses_a_name_the_hash_skips(tmp_path: Path) -> None:
         distribution._extract_tree_tar(data, tmp_path / "dest")
 
 
-def test_a_remote_index_cannot_link_to_a_loopback_host(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "host",
+    ["127.0.0.1", "127.0.0.2", "0.0.0.0", "[::1]", "[::ffff:127.0.0.1]", "localhost."],
+)
+def test_a_remote_index_cannot_link_to_a_loopback_host(
+    tmp_path: Path, host: str
+) -> None:
     """A download link is followed only when the configured base is loopback."""
     with pytest.raises(DistributionError, match="loopback"):
         distribution._download_wheel(
             "https://index.example/simple/acme-eval-toy/",
-            "http://127.0.0.1:9/acme_eval_toy-1.2.0-py3-none-any.whl",
+            f"https://{host}:9/acme_eval_toy-1.2.0-py3-none-any.whl",
             tmp_path / "download",
             "",
             distribution.HttpAccess(),

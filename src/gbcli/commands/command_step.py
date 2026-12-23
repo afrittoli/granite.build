@@ -473,9 +473,9 @@ def _export_tree(repo: Path, ref: str, destination: Path) -> None:
     """Write the committed tree at ``ref`` into ``destination``.
 
     The files are checked out through a temporary index, as a clone checks
-    them out, so the content hash matches the one a server computes.  A
-    symbolic link elsewhere in the repository is written as a link; hashing
-    refuses one inside the step.  Exits with a one-line error when git fails.
+    them out, so the content hash matches the one a server computes.  The
+    author's own line-ending setting does not apply.  A symbolic link is
+    written as a link.  Exits with a one-line error when git fails.
     """
     with tempfile.TemporaryDirectory(prefix="gb-step-index-") as scratch:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
@@ -484,7 +484,7 @@ def _export_tree(repo: Path, ref: str, destination: Path) -> None:
             ["checkout-index", "--all", f"--prefix={destination.resolve()}/"],
         ):
             done = subprocess.run(
-                ["git", "-C", str(repo), *args],
+                ["git", "-C", str(repo), "-c", "core.autocrlf=false", *args],
                 env=env,
                 capture_output=True,
                 text=True,
