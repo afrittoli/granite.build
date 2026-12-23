@@ -589,7 +589,7 @@ def test_refresh_holds_a_version_whose_record_no_longer_verifies(
 
     # An approval re-verifies first and refuses while the record still
     # fails, with the reason it was held for.
-    with pytest.raises(ChannelCacheError, match="held and still does not verify"):
+    with pytest.raises(ChannelCacheError, match="held and does not verify"):
         cache.approve(accepted, STEP, "1.0.0")
     assert cache.admission(channel.name) == {STEP: {"1.0.0": HELD}}
 
@@ -1327,7 +1327,7 @@ def test_a_signer_change_keeps_approvals_and_held_states(tmp_path: Path) -> None
     # The pending version is approved under the new signer, and the held
     # one comes back only through an approval.
     assert cache.approve(accepted, STEP, "1.1.0") == ADMITTED
-    with pytest.raises(ChannelCacheError, match="still does not verify"):
+    with pytest.raises(ChannelCacheError, match="does not verify"):
         cache.approve(accepted, STEP, "1.2.0")
     record = (step.work / STEP / "1.2.0.json").read_bytes()
     (step.work / STEP / "1.2.0.sig").write_text(
@@ -1489,6 +1489,20 @@ def test_a_changed_gate_admits_only_a_version_that_verifies(tmp_path: Path) -> N
     signature.write_text(good)
     git(step.work, "commit", "-qam", "restore the signature")
     assert cache.refresh(wide, [wide]).versions == {STEP: {"1.0.0": ADMITTED}}
+
+
+def test_an_approval_verifies_a_pending_version(tmp_path: Path) -> None:
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    waiting = _accepted(channel, gate={"auto_admit": "<1", "manual_approval": True})
+    cache.refresh(waiting, [waiting])
+    next(step.work.rglob("1.0.0.sig")).write_text("bm90IGEgc2lnbmF0dXJl")
+    git(step.work, "commit", "-qam", "damage the signature")
+    with pytest.raises(ChannelCacheError, match="pending and does not verify"):
+        cache.approve(waiting, STEP, "1.0.0")
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": PENDING}}
 
 
 def test_an_approved_version_stays_admitted_when_the_gate_changes(

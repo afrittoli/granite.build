@@ -191,6 +191,12 @@ _SCHEDULES = {
     "@weekly": timedelta(weeks=1),
 }
 
+#: What an operator does about a damaged state file.
+_REPAIR = (
+    "restore the file from a backup, or delete it and refresh the channel; "
+    "deleting it loses the approvals and withdrawals it held"
+)
+
 
 class ChannelCacheError(RuntimeError):
     """Raised when a channel cannot be refreshed or its state changed."""
@@ -334,7 +340,8 @@ class ChannelCache:
             return None
         except (OSError, ValueError) as exc:
             raise ChannelCacheError(
-                f"channel {name!r}: cannot read the state file {path}: {exc}"
+                f"channel {name!r}: cannot read the state file {path}: "
+                f"{exc}; {_REPAIR}"
             ) from exc
 
     @staticmethod
@@ -342,7 +349,7 @@ class ChannelCache:
         """The error for a state file whose contents hold the wrong shape."""
         return ChannelCacheError(
             f"channel {name!r}: the state file {path} does not hold the "
-            "shape this server wrote"
+            f"shape this server wrote; {_REPAIR}"
         )
 
     def _index_state(self, name: str) -> Tuple[str, str]:
@@ -1336,11 +1343,11 @@ class ChannelCache:
     def approve(self, accepted: AcceptedChannel, step: str, version: str) -> str:
         """Approve a pending (or rejected, or held) version of a step.
 
-        A held version is re-verified first, against the cached index and
-        the keys it carries: an approval is the only way back from ``held``,
-        so it refuses while the release record still does not verify, with
-        the reason it was held for.  A version that verifies again is
-        admitted and its held reason cleared.
+        The version is verified first, against the cached index and the keys
+        it carries: the index may have changed since a waiting version was
+        verified, and an approval is the only way back from ``held``.  It
+        refuses while the release does not verify, with the reason.  A held
+        version's reason is cleared when it is admitted.
 
         Args:
             accepted: The accepted channel the version belongs to.
@@ -1356,8 +1363,8 @@ class ChannelCache:
                 not one the channel offered, the step is one the channel's
                 cached index no longer distributes (an approval is refused
                 while the index does not list it), the version was withdrawn
-                (a withdrawn version never comes back), or the version is
-                held and its release record still does not verify.
+                (a withdrawn version never comes back), or its release does
+                not verify.
         """
         channel = accepted.name
         _check_version(version)
@@ -1383,14 +1390,17 @@ class ChannelCache:
                     f"cannot approve {step} {version}: a withdrawn version "
                     "never comes back"
                 )
-            if current == HELD:
-                reason = self._reverify_held(accepted, channel, step, version)
+            if current != ADMITTED:
+                # The index may name another repository or signer than the
+                # one a waiting version was verified against.
+                reason = self._reverify(accepted, channel, step, version)
                 if reason is not None:
                     raise ChannelCacheError(
                         f"cannot approve {step} {version} of channel "
-                        f"{channel!r}: it is held and still does not verify "
+                        f"{channel!r}: it is {current} and does not verify "
                         f"({reason})"
                     )
+            if current == HELD:
                 held = self.held_reasons(channel)
                 if step in held:
                     held[step].pop(version, None)
@@ -1403,10 +1413,10 @@ class ChannelCache:
                 self._write_admission(channel, admission)
         return ADMITTED
 
-    def _reverify_held(
+    def _reverify(
         self, accepted: AcceptedChannel, channel: str, step: str, version: str
     ) -> Optional[str]:
-        """Why a held version still cannot be approved; None when it verifies.
+        """Why a version cannot be approved; None when it verifies.
 
         The version's release record is fetched and verified again, against
         the channel's cached index, the repository it distributes the step
@@ -1421,7 +1431,7 @@ class ChannelCache:
 
         Returns:
             None when the record verified; the reason it did not when the
-            version must stay held.
+            version must keep its state.
         """
         commit = self.index_commit(channel)
         index = self.cached_index(channel)
@@ -1637,22 +1647,26 @@ def pinned_offered_versions(state_path: Path) -> Dict[str, List[str]]:
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as exc:
-        raise ChannelCacheError(f"cannot read the state file {path}: {exc}") from exc
+        raise ChannelCacheError(
+            f"cannot read the state file {path}: {exc}; {_REPAIR}"
+        ) from exc
     if not isinstance(data, dict):
         raise ChannelCacheError(
-            f"the state file {path} does not hold the shape this server wrote"
+            f"the state file {path} does not hold the shape this server wrote; "
+            f"{_REPAIR}"
         )
     pinned: Dict[str, List[str]] = {}
     for step, versions in data.items():
         if not isinstance(step, str) or not isinstance(versions, list):
             raise ChannelCacheError(
-                f"the state file {path} does not hold the shape this server wrote"
+                f"the state file {path} does not hold the shape this server wrote; "
+                f"{_REPAIR}"
             )
         for version in versions:
             if not isinstance(version, str) or not _VERSION_RE.fullmatch(version):
                 raise ChannelCacheError(
                     f"the state file {path} does not hold the shape this "
-                    "server wrote"
+                    f"server wrote; {_REPAIR}"
                 )
         pinned[step] = sorted(versions, key=parse_version)
     return pinned

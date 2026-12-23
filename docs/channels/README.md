@@ -565,9 +565,10 @@ The channel's state lives in JSON files beside the cached index (the
 admission state, the sources, the held reasons, the withdrawal reasons, the
 recorded index commit and uri, the pinned offered lists). A state file that
 does not exist means the empty state. A state file that exists but cannot be
-read or parsed, or holds the wrong shape, is an error that stops the
-channel's refresh, approvals, withdrawals and resolutions, naming the file,
-rather than decide on a state the server could not read. The stored release
+read or parsed, or holds the wrong shape, stops the channel's refresh,
+approvals, withdrawals and resolutions. The error names the file. Restore it
+from a backup, or delete it and refresh the channel; deleting it loses the
+approvals and withdrawals it held. The stored release
 records are the exception: they are verified at each use, so an unreadable
 one is only skipped. State files are written atomically, with the file and
 its directory flushed to disk, so a crash of the host cannot leave a
@@ -608,13 +609,11 @@ never contacts the step repository to list tags.
 A version ends in one of five states: `admitted`, `pending`, `rejected`,
 `withdrawn` or `held`.
 
-- `gb channel approve NAME STEP VERSION` (admin) approves a pending or
-  rejected version, moving it to `admitted`. Approving a **held** version
-  re-verifies its release record first — against the channel's cached index
-  and the keys it carries — and refuses, with the reason, while the record
-  still does not verify; an approval is the only way back from `held`. An
-  approval is refused while the channel's cached index no longer
-  distributes the step.
+- `gb channel approve NAME STEP VERSION` (admin) moves a pending, rejected or
+  held version to `admitted`. It verifies the release first, against the
+  channel's cached index and the keys it carries, and refuses with the reason
+  while the release does not verify. An approval is the only way back from
+  `held`. It is refused while the cached index no longer distributes the step.
 - `gb channel withdraw NAME STEP VERSION --reason REASON` (admin) withdraws a
   version, recording the reason. The version must be one the channel offered,
   spelled canonically (`1.2.3`, not `01.2.3`): a withdrawal that would

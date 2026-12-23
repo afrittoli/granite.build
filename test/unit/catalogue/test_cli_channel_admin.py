@@ -500,7 +500,7 @@ def test_refresh_holds_a_version_and_approve_reverifies(tmp_path: Path, as_admin
         assert status["signer_pinned"] is True
 
         # The approval re-verifies and refuses while the record still fails.
-        with pytest.raises(HTTPException, match="held and still does not verify"):
+        with pytest.raises(HTTPException, match="held and does not verify"):
             channels_api.approve_version(
                 channel.name,
                 channels_api.VersionRequest(step=STEP, version="1.0.0"),
