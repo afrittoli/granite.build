@@ -296,6 +296,7 @@ class Build(BuildEntity):
             Callable[[str], Optional[dict[str, list[str]]]]
         ] = None,
         recorded_lock: Optional[Dict[str, Dict[str, str]]] = None,
+        recorded_resolution: Optional[Dict[str, Dict[str, str]]] = None,
         **kwargs,
     ) -> None:
         if build_id is None:
@@ -348,8 +349,15 @@ class Build(BuildEntity):
             # build only; a build without one clears a previous build's.
             # Its channel requirements and lock entries apply with it: the
             # lock a restart serves comes from server-side storage, never
-            # from the archive the client controls.
-            install_recipe(new_build_dir, recorded_lock=recorded_lock)
+            # from the archive the client controls.  The channel resolution
+            # an earlier attempt of this build recorded is served the same
+            # way, so a retry or a restart runs the versions the first
+            # resolution picked.
+            recipe = install_recipe(
+                new_build_dir,
+                recorded_lock=recorded_lock,
+                recorded_resolution=recorded_resolution,
+            )
             build_yaml_path = new_build_dir / BUILD_FILENAME
             logger.info("loading %s from path %s", BUILD_FILENAME, build_yaml_path)
             config = BuildConfig.from_yaml(
@@ -359,6 +367,13 @@ class Build(BuildEntity):
             _anchor_relative_file_uris(config, new_build_dir)
             config = self.prune_build(config, targets)
             logger.info("Running with targets : %s", list(config.targets.keys()))
+            # step_sources: channels-only refuses a step URI that is
+            # neither a channel reference nor a builtin here, over the
+            # parsed build config and before any target step is created, so
+            # a refused step is not fetched and its code does not run.
+            refusals = self.__unresolved_step_sources_refusals(config)
+            if refusals:
+                raise ValueError("; ".join(refusals))
             super().__init__(
                 build_id=self.build_id,
                 event_q=event_q,
@@ -369,6 +384,15 @@ class Build(BuildEntity):
                 dir=new_build_dir,
                 **kwargs,
             )
+            if recipe is not None and recipe.unlocked:
+                # A warning, not an error: the build runs unlocked.
+                self.val_errors.add_warning(
+                    warning=(
+                        f"the recipe {recipe.name} has no lock for: "
+                        f"{', '.join(recipe.unlocked)}; these references "
+                        "resolve as an unlocked build"
+                    )
+                )
             logger.info(
                 "build %s after super.__init__ self.event_q: %s %s",
                 self.build_id,
@@ -379,6 +403,32 @@ class Build(BuildEntity):
             logger.error("%s", traceback.format_exc())
             logger.error("error: %s", e)
             raise ValueError(f"Build {self.build_id} failed on creation") from e
+
+    @staticmethod
+    def __unresolved_step_sources_refusals(config: BuildConfig) -> List[str]:
+        """The step_sources refusals of the parsed config's steps, unresolved.
+
+        Runs the policy's unresolved pass over every step of every target
+        of the parsed build config: a ``file://`` or git step URI, or a
+        templated reference that renders to one, is refused before any
+        target step is created.  An unqualified ``space://steps/<step>``
+        reference is not decided here (the resolved pass in
+        :class:`TargetStep` decides it, and the resolver restricts it to
+        the builtins under the policy).
+
+        Args:
+            config: The parsed build config.
+
+        Returns:
+            The refusal messages, prefixed with the target's name.
+        """
+        refusals: List[str] = []
+        for target_name, target in config.targets.items():
+            for step in target.steps:
+                refusal = step_sources_refusal(step.step_uri or "")
+                if refusal is not None:
+                    refusals.append(f"Target `{target_name}`: {refusal}")
+        return refusals
 
     def assimilate(self: Self) -> None:
         """Processes a build"""

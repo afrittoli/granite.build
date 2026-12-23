@@ -342,9 +342,7 @@ class TestConfigCoercion:
         }
 
     def test_nested_literal_strings_are_converted(self):
-        step = _targetstep(
-            self._definition(), {"opts": {"depth": "3"}}, lineage=None
-        )
+        step = _targetstep(self._definition(), {"opts": {"depth": "3"}}, lineage=None)
         errors = step._validate_catalogue_config()
         assert errors.is_valid()
         assert step.catalogue_config["opts"] == {"depth": 3}
@@ -467,6 +465,7 @@ class TestCopyCatalogueSharedFiles:
     def _step(self, monkeypatch, root: Path, shared: tuple) -> TargetStep:
         step = object.__new__(TargetStep)
         step.step_uri = STEP_URI
+        step.catalogue_reference_key = STEP_URI
         step.catalogue_definition = SimpleNamespace(shared_files=shared)
         monkeypatch.setattr(
             "gbserver.build.targetstep.SpaceURI.catalogue_root",

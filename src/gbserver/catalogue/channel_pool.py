@@ -199,6 +199,36 @@ class ChannelPool:
         """Whether the space subscribes to ``channel``."""
         return channel in self._subscriptions
 
+    def admission_refusal(self, channel: str, step: str, version: str) -> Optional[str]:
+        """Why ``version`` of ``step`` is no longer admitted, or None.
+
+        A read-only check against the channel's current admission state,
+        for callers that hold an already-resolved release (a running
+        build) and need to know whether it is still admitted before they
+        use it.  None when it is still admitted.
+
+        Args:
+            channel: The channel's name.
+            step: The step's name.
+            version: The release's version.
+
+        Returns:
+            None when the version is still admitted; the withdrawal reason
+            when it was withdrawn; a message naming the state otherwise.
+        """
+        states = self.cache.admission(channel).get(step, {})
+        state = states.get(version)
+        if state == ADMITTED:
+            return None
+        if state == WITHDRAWN:
+            reason = self.cache.reasons(channel).get(f"{step}/{version}", "")
+            return f"channel {channel} withdrew {step} {version}" + (
+                f": {reason}" if reason else ""
+            )
+        if state is None:
+            return f"channel {channel} no longer lists {step} {version} as " "admitted"
+        return f"channel {channel} holds {step} {version} in state {state!r}"
+
     def lookup(
         self,
         channel: str,

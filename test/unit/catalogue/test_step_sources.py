@@ -82,9 +82,7 @@ def test_an_explicit_setting_overrides_the_default():
     """The setting wins over the deployment-derived default, both ways."""
     with override_catalogue_settings(_settings(step_sources=CHANNELS_ONLY)):
         assert system_step_sources() == CHANNELS_ONLY
-    settings = _settings(
-        mode="shared", deployment_name="prod", step_sources=ANY
-    )
+    settings = _settings(mode="shared", deployment_name="prod", step_sources=ANY)
     with override_catalogue_settings(settings):
         assert system_step_sources() == ANY
 
@@ -269,8 +267,14 @@ def _validate(tmp_path: Path, build_dir: Path, space_dir: Path, **settings):
                 workspace_dir=tmp_path / "ws",
             )
         except ValueError as exc:
-            # A refusal can surface while the build is created.
-            return [str(exc.__cause__ or exc)]
+            # A refusal can surface while the build is created; the message
+            # it names may sit anywhere down the wrapped cause chain.
+            messages = []
+            current = exc
+            while current is not None:
+                messages.append(str(current))
+                current = current.__cause__
+            return messages
         errors = build.validate()
     return [str(error.error) for error in errors.errors]
 
@@ -278,8 +282,7 @@ def _validate(tmp_path: Path, build_dir: Path, space_dir: Path, **settings):
 def _channels_only_error(step_uri: str) -> str:
     """The refusal message build validation reports for ``step_uri``."""
     return (
-        f"step_uri '{step_uri}': refused by the step_sources policy "
-        "(channels-only)"
+        f"step_uri '{step_uri}': refused by the step_sources policy " "(channels-only)"
     )
 
 
@@ -290,9 +293,7 @@ def test_validation_refuses_an_unqualified_space_step(tmp_path, monkeypatch):
     space_dir = _space_dir(tmp_path, base)
     build_dir = _build_dir(tmp_path, f"space://steps/{_TOY_ACCURACY}")
 
-    errors = _validate(
-        tmp_path, build_dir, space_dir, step_sources=CHANNELS_ONLY
-    )
+    errors = _validate(tmp_path, build_dir, space_dir, step_sources=CHANNELS_ONLY)
 
     assert any(
         _channels_only_error(f"space://steps/{_TOY_ACCURACY}") in error
@@ -319,13 +320,90 @@ def test_validation_refuses_a_git_step_uri(tmp_path, monkeypatch):
         return "repo"
 
     with mock.patch.object(Repo, "clone_from", side_effect=fake_clone):
-        errors = _validate(
-            tmp_path, build_dir, space_dir, step_sources=CHANNELS_ONLY
+        errors = _validate(tmp_path, build_dir, space_dir, step_sources=CHANNELS_ONLY)
+
+    assert any(_channels_only_error(uri) in error for error in errors), errors
+
+
+def test_a_refused_git_step_uri_is_not_fetched_and_runs_no_validator(
+    tmp_path, monkeypatch
+):
+    """A step the policy refuses is refused before its code can run (U-1).
+
+    The unresolved step_sources check runs over the parsed build config,
+    before any target step is created: a git step URI under channels-only
+    is refused without the server cloning the step, and the step's
+    validators (whose code a submitted step.yaml chooses) never run.
+    """
+    monkeypatch.setenv("GBSERVER_MODE", "standalone")
+    base = tmp_path / "base"
+    base.mkdir()
+    space_dir = _space_dir(tmp_path, base)
+    uri = "git+https://github.com/acme/eval-steps.git"
+    build_dir = _build_dir(tmp_path, uri)
+
+    clones: list[str] = []
+    validators: list[str] = []
+
+    def fake_clone(url, path, **kwargs):
+        clones.append(str(url))
+        shutil.copytree(_DEMO_STEPS / _TOY_ACCURACY, path, dirs_exist_ok=True)
+        return "repo"
+
+    from gbserver.validators.validator import GBValidator
+
+    def fake_validator(validator_config=None, context=None):
+        validators.append(validator_config)
+        return mock.Mock()
+
+    with (
+        mock.patch.object(Repo, "clone_from", side_effect=fake_clone),
+        mock.patch.object(GBValidator, "get_validator", side_effect=fake_validator),
+    ):
+        errors = _validate(tmp_path, build_dir, space_dir, step_sources=CHANNELS_ONLY)
+
+    assert any(_channels_only_error(uri) in error for error in errors), errors
+    assert clones == [], "a refused step must not be fetched"
+    assert validators == [], "a refused step's validators must not run"
+
+
+def test_channels_only_resolves_an_unqualified_step_from_the_builtins_only(
+    tmp_path, monkeypatch
+):
+    """Under channels-only, an unqualified name resolves from the builtins (U-12).
+
+    A space whose base_uris hold a copy of a builtin step name does not
+    shadow the builtin: the resolver serves unqualified step names from
+    the builtins only under the policy, so an implicit pull or push step
+    resolves the builtin the server ships, never a copy the space lists.
+    """
+    monkeypatch.setenv("GBSERVER_MODE", "standalone")
+    base = tmp_path / "base"
+    (base / "steps").mkdir(parents=True)
+    # A space copy of a builtin step name: not a builtin, and not a channel.
+    shutil.copytree(
+        _REPO / "src" / "gbserver" / "builtins" / "steps" / "bash" / "command",
+        base / "steps" / "command",
+    )
+    space_dir = _space_dir(tmp_path, base)
+    build_dir = _build_dir(
+        tmp_path,
+        "space://steps/command",
+        config={"command_config": {"command": "echo hi"}},
+    )
+
+    with override_catalogue_settings(_settings(step_sources=CHANNELS_ONLY)):
+        build = Build(
+            build_dir=build_dir,
+            space=Space(space_dir.resolve().as_uri()),
+            workspace_dir=tmp_path / "ws",
         )
 
-    assert any(
-        _channels_only_error(uri) in error for error in errors
-    ), errors
+    targetstep = build.targets["t"].targetsteps[0]
+    assert targetstep.step_resolution == "builtin", (
+        "the builtin must serve the step, not the space's copy: "
+        f"{targetstep.step_resolution}"
+    )
 
 
 def test_validation_refuses_a_file_step_uri(tmp_path, monkeypatch):
@@ -339,18 +417,12 @@ def test_validation_refuses_a_file_step_uri(tmp_path, monkeypatch):
     uri = step_dir.resolve().as_uri()
     build_dir = _build_dir(tmp_path, uri)
 
-    errors = _validate(
-        tmp_path, build_dir, space_dir, step_sources=CHANNELS_ONLY
-    )
+    errors = _validate(tmp_path, build_dir, space_dir, step_sources=CHANNELS_ONLY)
 
-    assert any(
-        _channels_only_error(uri) in error for error in errors
-    ), errors
+    assert any(_channels_only_error(uri) in error for error in errors), errors
 
 
-def test_validation_allows_a_builtin_step_under_channels_only(
-    tmp_path, monkeypatch
-):
+def test_validation_allows_a_builtin_step_under_channels_only(tmp_path, monkeypatch):
     """A builtin step (command) is allowed under channels-only."""
     monkeypatch.setenv("GBSERVER_MODE", "standalone")
     base = tmp_path / "base"
@@ -362,16 +434,12 @@ def test_validation_allows_a_builtin_step_under_channels_only(
         config={"command_config": {"command": "echo hi"}},
     )
 
-    errors = _validate(
-        tmp_path, build_dir, space_dir, step_sources=CHANNELS_ONLY
-    )
+    errors = _validate(tmp_path, build_dir, space_dir, step_sources=CHANNELS_ONLY)
 
     assert not any("step_sources policy" in error for error in errors), errors
 
 
-def test_validation_keeps_an_unqualified_space_step_under_any(
-    tmp_path, monkeypatch
-):
+def test_validation_keeps_an_unqualified_space_step_under_any(tmp_path, monkeypatch):
     """The default policy keeps the space-steps path."""
     monkeypatch.setenv("GBSERVER_MODE", "standalone")
     base = _base(tmp_path)
@@ -406,13 +474,10 @@ def test_a_space_widening_is_refused_at_load(tmp_path, monkeypatch):
     space_dir = _space_dir(tmp_path, base, step_sources=ANY)
     build_dir = _build_dir(tmp_path, "space://steps/command")
 
-    errors = _validate(
-        tmp_path, build_dir, space_dir, step_sources=CHANNELS_ONLY
-    )
+    errors = _validate(tmp_path, build_dir, space_dir, step_sources=CHANNELS_ONLY)
 
     assert any(
-        "step_sources" in error and "widens this server's" in error
-        for error in errors
+        "step_sources" in error and "widens this server's" in error for error in errors
     ), errors
 
 

@@ -15,6 +15,7 @@ from asyncio import Queue, Task, TaskGroup
 from dataclasses import asdict
 from typing import Any, Coroutine, Dict, List, Optional, Self, Set
 
+from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
 from gbserver.build.build import Build, unanchor_file_uri
 from gbserver.build.run import Run, RunFailed
@@ -335,6 +336,38 @@ class BuildRun(Run):
             )
             self.__dispatch_target(target_to_consider, tg)
 
+    def __channel_admission_refusal(self: Self, target: Target) -> Optional[str]:
+        """Why a channel step of ``target`` is no longer admitted, or None.
+
+        Checks, against the channel cache, the version of each step of the
+        target that resolved from a channel: the check runs before the
+        target starts, so a version withdrawn while the build was queued
+        or running refuses the target instead of running it.
+
+        Args:
+            target: The target about to start.
+
+        Returns:
+            The refusal (naming the target, the step and the withdrawal
+            reason when there is one), or None when every channel step of
+            the target is still admitted (or it has none).
+        """
+        pool = SpaceURI.current_channels()
+        if pool is None:
+            return None
+        for targetstep in getattr(target, "targetsteps", None) or []:
+            lineage = getattr(targetstep, "catalogue_lineage", None)
+            if not lineage or lineage.get("resolution") != "channel":
+                continue
+            refusal = pool.admission_refusal(
+                str(lineage.get("channel") or ""),
+                str(lineage.get("step") or ""),
+                str(lineage.get("version") or ""),
+            )
+            if refusal is not None:
+                return f"target {target.name}: {refusal}"
+        return None
+
     async def __handle_skipped_target(
         self: Self,
         target: Target,
@@ -410,7 +443,27 @@ class BuildRun(Run):
         Dispatches a target: schedules it to be skipped (if the same configuration has
         been run successfully before) or creates a TargetRun and schedules it.
         Adds the task to self.tasks.
+
+        A target one of whose channel steps is no longer admitted (a
+        version withdrawn while this build was queued or running) is not
+        started: a task that fails with the withdrawal reason is scheduled
+        in its place.  Targets that are already running are not stopped.
         """
+        refusal = self.__channel_admission_refusal(target)
+        if refusal is not None:
+            logger.error(
+                "not starting the target %s of build %s: %s",
+                target.name,
+                self.build_id,
+                refusal,
+            )
+
+            async def fail_refused_target() -> None:
+                raise ValueError(refusal)
+
+            asyncio_runner = tg if tg is not None else asyncio
+            self.tasks.add(asyncio_runner.create_task(fail_refused_target()))
+            return
         self.__resolve_output_uris(target)
         self_entity = self.entity
         assert isinstance(self_entity, Build)

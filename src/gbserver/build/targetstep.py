@@ -34,7 +34,11 @@ from gbserver.catalogue.stepconfig import (
     load_definition_for_step,
 )
 from gbserver.environment.environment import Environment
-from gbserver.types.buildconfig import BuildTargetConfig, BuildTargetStepConfig
+from gbserver.types.buildconfig import (
+    BuildTargetConfig,
+    BuildTargetStepConfig,
+    step_sources_refusal,
+)
 from gbserver.types.constants import (
     CODE_GBSERVER_BUILTINS_DIR,
     CODE_GBSERVER_BUILTINS_STEPS_GBSTEP_DIR,
@@ -409,15 +413,39 @@ class TargetStep(BuildEntity):
         # steps/ over shared copies, then the most specific shared copy), else
         # the env-agnostic fallback location.
         with SpaceURI.with_current_env(environment):
+            # The reference's canonical key: the resolver records a channel
+            # step's lineage, step directory, template and root under it,
+            # so a reference spelled with a template or another casing of
+            # the scheme reads the same record back.  A reference that is
+            # not a channel reference keeps the text as written.
+            step_uri_text = str(targetstep.step_uri or "")
+            try:
+                channel_key = SpaceURI.channel_reference_key(step_uri_text)
+            except (ValueError, RuntimeError):
+                channel_key = None
+            self.catalogue_reference_key = channel_key or step_uri_text
             self.step = Step(
-                stepuri=targetstep.step_uri, context=context, force_fetch=force_fetch  # type: ignore[arg-type]
+                stepuri=self.catalogue_reference_key,
+                context=context,
+                force_fetch=force_fetch,
             )
             self.step_uri = targetstep.step_uri
+            # step_sources: channels-only refuses a step that resolved
+            # outside the builtins here, before the step's validators are
+            # created (a validator's code must not run for a refused step).
+            refusal = step_sources_refusal(targetstep.step_uri, self.step.stepasset.uri)
+            if refusal is not None:
+                raise ValueError(refusal)
             # Where a catalogue step came from, for lineage (None otherwise).
             # Copy the record: the config hash is added to this step's copy
             # after validation, not to the resolver's thread-local record.
-            lineage = SpaceURI.catalogue_lineage(str(targetstep.step_uri))
+            lineage = SpaceURI.catalogue_lineage(self.catalogue_reference_key)
             self.catalogue_lineage = dict(lineage) if lineage else None
+            if channel_key is not None and self.catalogue_lineage is None:
+                raise ValueError(
+                    f"step_uri '{targetstep.step_uri}': the reference names a "
+                    "channel, but it resolved without channel lineage"
+                )
             # How the step resolved, for lineage: a catalogue step carries it
             # in its catalogue record (``resolution: catalogue``); a space,
             # file or builtin step records it alone (None for catalogue
@@ -825,7 +853,7 @@ class TargetStep(BuildEntity):
         defn = self.catalogue_definition
         if defn is None or not defn.shared_files:
             return
-        root_str = SpaceURI.catalogue_root(str(self.step_uri))
+        root_str = SpaceURI.catalogue_root(self.catalogue_reference_key)
         if root_str is None:
             return
         root = Path(root_str).resolve()
@@ -911,7 +939,7 @@ class TargetStep(BuildEntity):
                 f"catalogue step {self.step_uri} has incomplete lineage "
                 "(no step name or major)"
             )
-        step_dir = SpaceURI.catalogue_step_dir(str(self.step_uri))
+        step_dir = SpaceURI.catalogue_step_dir(self.catalogue_reference_key)
         if step_dir is None:
             resolved = getattr(self.step.stepasset.uri, "uri", None)
             path = getattr(resolved, "path", "") if resolved is not None else ""

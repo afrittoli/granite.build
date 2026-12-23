@@ -20,7 +20,9 @@ from gbcommon.catalogue.implementations import (
 from gbcommon.catalogue.lockfile import LockEntry
 from gbcommon.catalogue.steptemplate import image_ref_for
 from gbcommon.uri.uri import URI
+from gbserver.types.constants import CODE_GBSERVER_BUILTINS_DIR
 from gbserver.utils.logger import get_logger
+from gbserver.utils.template import fill_template
 
 GBSPACE_SCHEME = "gb"
 SPACE_SCHEME = "space"
@@ -127,6 +129,11 @@ class SpaceURI(URI):
         # beats shared ones, and among shared ones the fewest classes wins; a tie
         # raises ``Ambiguous space uri``.  See _resolve_step_by_base_order.
         pinned: Optional[str] = None
+        # Under ``step_sources: channels-only`` an unqualified ``steps/<step>``
+        # resolves from the builtins only, inside the resolver, so every
+        # path that resolves a step name (a build.yaml step, an implicit
+        # pull or push step) follows the same rule.
+        builtin_steps_only = False
         if uri_suffix.startswith(STEPS_PREFIX):
             # A ``steps/<channel>:<step>`` reference resolves through the
             # channel the space subscribes to.  An unqualified ``steps/<step>``
@@ -139,6 +146,7 @@ class SpaceURI(URI):
                     uri_suffix, uristr
                 )
                 return channel_step  # type: ignore[return-value]
+            builtin_steps_only = SpaceURI._unqualified_steps_builtin_only()
             try:
                 chosen = SpaceURI._resolve_step_by_base_order(uri_suffix)
             except _PinnedStepExcluded as excluded:
@@ -163,6 +171,8 @@ class SpaceURI(URI):
         # (as before sub-types existed).
         after = SpaceURI._steps_suffix(uri_suffix)
         for base_uri in SpaceURI._thread_local.base_uris:
+            if builtin_steps_only and not SpaceURI._is_builtin_base(base_uri):
+                continue
             resolved = URI.get_uri(
                 base_uri, "file", secrets=SpaceURI._thread_local.space_secrets
             )
@@ -171,6 +181,12 @@ class SpaceURI(URI):
                 continue
             if after is None or SpaceURI._fallback_steps_ok(base_uri, after, pinned):
                 return resolved  # type: ignore[return-value]
+        if builtin_steps_only:
+            raise ValueError(
+                f"step_uri '{uristr}': refused by the step_sources policy "
+                "(channels-only); an unqualified step reference resolves "
+                "only from the builtins, and no builtin holds this step"
+            )
         raise ValueError(f"Unresolvable space uri : {uristr}")
 
     @staticmethod
@@ -225,22 +241,22 @@ class SpaceURI(URI):
         return SpaceURI._resolve_channel_step(channels, namespace, after, uristr)
 
     @staticmethod
-    def _resolve_channel_step(
-        pool, channel: str, after: str, uristr: str
-    ) -> URI:
+    def _resolve_channel_step(pool, channel: str, after: str, uristr: str) -> URI:
         """Resolve a qualified ``steps/<channel>:<step>[@<major>][/<rest>]``.
 
         The namespace names a channel the space subscribes to; the step
         resolves through the channel's pool, at the versions the index the
         space accepted offers, narrowed by the requirement the build's
-        recipe states for the reference and pinned by its lock entry when
-        it holds one (see :meth:`set_recipe_channels`).  A step the recipe
-        constrains must be asked for by one of the majors it names for it
-        (:meth:`_recipe_channel_pin`).  The longest step
-        name is tried first; a
-        shorter one is tried only when the channel serves no step of the
-        longer name (the remainder is then a sub-asset path inside the
-        step).  A channel reference never falls back to ``base_uris``.
+        recipe states for the reference and pinned by its lock entry, or
+        by the resolution an earlier attempt of this build recorded, when
+        either holds one (see :meth:`set_recipe_channels`).  A step the
+        recipe constrains must be asked for by one of the majors it names
+        for it (:meth:`_recipe_channel_pin`).  A reference that names no
+        ``@<major>`` is refused outside a recipe.  The longest step name is
+        tried first; a shorter one is tried only when the channel serves no
+        step of the longer name (the remainder is then a sub-asset path
+        inside the step).  A channel reference never falls back to
+        ``base_uris``.
 
         Args:
             pool: The ``ChannelPool`` of the space's subscriptions.
@@ -260,34 +276,67 @@ class SpaceURI(URI):
         """
         failure: Optional[ValueError] = None
         for name, major, rest in SpaceURI._iter_step_name_major_rest(after, uristr):
-            requirement, locked = SpaceURI._recipe_channel_pin(channel, name, major)
+            requirement, pin, from_recorded = SpaceURI._recipe_channel_pin(
+                channel, name, major
+            )
+            if major is None and pin is None:
+                raise ValueError(
+                    f"Unresolvable space uri : the reference {channel}:{name} "
+                    "names no @<major>; a channel reference must name the "
+                    "major it resolves, written "
+                    f"space://steps/{channel}:{name}@<major>"
+                )
             try:
-                hit = pool.lookup(channel, name, major, requirement, locked)
+                hit = pool.lookup(channel, name, major, requirement, pin)
             except ValueError as exc:
-                # CatalogueError is already a ValueError; remember the
-                # longest name's failure for when every candidate misses.
+                # A shorter name is tried only when the channel serves no
+                # step of this name; any other failure (a withdrawn or
+                # unadmitted version, a refused lock) names a problem with
+                # the name the reference wrote, so it is raised as-is.
+                if not SpaceURI._channel_serves_no_step(exc):
+                    raise
                 if failure is None:
                     failure = exc
                 continue
-            return SpaceURI._channel_hit_uri(hit, rest, uristr)
+            return SpaceURI._channel_hit_uri(hit, rest, uristr, from_recorded)
         if failure is not None:
             raise failure
         raise ValueError(f"Unresolvable space uri : {uristr}")
 
     @staticmethod
+    def _channel_serves_no_step(exc: ValueError) -> bool:
+        """Whether ``exc`` says the channel offers no step of the tried name.
+
+        The pool's "no candidate" error names the versions the channel
+        offers; an empty offered list means it serves no step of the name
+        the lookup asked for, so a shorter name may be tried.  A non-empty
+        offered list means the step exists and something else refused it.
+        """
+        from gbserver.catalogue.errors import CatalogueError
+
+        return (
+            isinstance(exc, CatalogueError)
+            and exc.reason.startswith("no version of")
+            and "offers []" in exc.reason
+        )
+
+    @staticmethod
     def _recipe_channel_pin(
         channel: str, step: str, major: Optional[int]
-    ) -> Tuple[Optional[str], Optional["LockEntry"]]:
-        """The recipe's requirement and lock entry for a channel reference.
+    ) -> Tuple[Optional[str], Optional["LockEntry"], bool]:
+        """The recipe's requirement and pin for a channel reference.
 
         Reads what :meth:`set_recipe_channels` installed for this build:
         the version range its ``recipe.yaml`` states for
-        ``<channel>:<step>@<major>``, and the entry its lock file pins for
-        that reference.  A step no recipe key names at all resolves freely;
-        a step the recipe does name (under ``steps:``, or in its lock) must
-        be asked for by one of the majors the recipe names for it — a
-        reference without a major, or with one the recipe does not name,
-        is refused, or it would dodge the recipe's requirement and lock.
+        ``<channel>:<step>@<major>``, the entry its lock file pins for
+        that reference, and the release an earlier attempt of this build
+        resolved for it (the recorded resolution a retry or a restart
+        serves).  A step no recipe key names at all resolves freely when
+        no recipe is in force; a step the recipe does name (under
+        ``steps:``, or in its lock) must be asked for by one of the majors
+        the recipe names for it — a reference without a major, or with one
+        the recipe does not name, is refused, or it would dodge the
+        recipe's requirement and lock.
 
         Args:
             channel: The channel's name (the namespace of the reference).
@@ -295,31 +344,42 @@ class SpaceURI(URI):
             major: The major the reference asks for, or None.
 
         Returns:
-            ``(requirement, locked)`` — the version range string and the
-            lock entry, either possibly None.
+            ``(requirement, pin, from_recorded)`` — the version range
+            string, the entry that pins the release (the recipe's lock
+            entry, or the recorded resolution of an earlier attempt), and
+            whether the pin came from the recorded resolution (the lineage
+            of a recorded pin is not marked as locked); the first two
+            possibly None.
 
         Raises:
             ValueError: When the recipe names the step but the reference
                 carries no major, or a major the recipe does not name for
-                it.
+                it; and when a recipe is in force but its ``steps:`` does
+                not name the step at all.
         """
         tl = SpaceURI._thread_local
         requirements = getattr(tl, "recipe_requirements", None) or {}
         locked = getattr(tl, "recipe_lock", None) or {}
-        if not requirements and not locked:
-            return None, None
+        recorded = getattr(tl, "recorded_resolution", None) or {}
+        has_recipe = (
+            getattr(tl, "recipe_installed", False) or bool(requirements) or bool(locked)
+        )
         prefix = f"{channel}:{step}@"
-        named = {
-            ref[len(prefix) :]
-            for ref in requirements
-            if ref.startswith(prefix)
-        }
-        named |= {
-            ref[len(prefix):] for ref in locked if ref.startswith(prefix)
-        }
+        named = {ref[len(prefix) :] for ref in requirements if ref.startswith(prefix)}
+        named |= {ref[len(prefix) :] for ref in locked if ref.startswith(prefix)}
         if not named:
-            # The recipe constrains no major of this step: free resolution.
-            return None, None
+            if has_recipe:
+                raise ValueError(
+                    f"Unresolvable space uri : the build's recipe names no "
+                    f"{channel}:{step} under its steps:; every channel "
+                    "reference a build uses must be listed there"
+                )
+            # No recipe constrains this step; a resolution an earlier
+            # attempt of this build recorded still pins it.
+            if major is None:
+                return None, None, False
+            entry = recorded.get(f"{channel}:{step}@{major}")
+            return None, entry, entry is not None
         listed = ", ".join(sorted(named))
         if major is None:
             raise ValueError(
@@ -334,21 +394,34 @@ class SpaceURI(URI):
                 f"{channel}:{step} at major {listed}, not {major}"
             )
         ref = f"{channel}:{step}@{major}"
-        return requirements.get(ref), locked.get(ref)
+        pin = locked.get(ref)
+        from_recorded = False
+        if pin is None:
+            entry = recorded.get(ref)
+            if entry is not None:
+                pin, from_recorded = entry, True
+        return requirements.get(ref), pin, from_recorded
 
     @staticmethod
-    def _channel_hit_uri(hit, rest: str, uristr: str) -> URI:
+    def _channel_hit_uri(
+        hit, rest: str, uristr: str, recorded_pin: bool = False
+    ) -> URI:
         """Build the file URI of a channel hit and record its provenance.
 
         Picks the implementation directory that admits the active env
         (:meth:`_channel_implementation`), appends the sub-asset ``rest``
         inside it, and records the lineage, step directory and tree root
-        for ``uristr``, as a catalogue hit records them.
+        for the reference's canonical key (see
+        :meth:`channel_reference_key`), as a catalogue hit records them.
+        A hit pinned by the recorded resolution of an earlier attempt of
+        the build is not marked as locked in its lineage.
 
         Args:
             hit: The ``ChannelHit`` for the step.
             rest: The sub-asset path below the step (empty for a bare URI).
             uristr: The whole URI, for messages and provenance keys.
+            recorded_pin: Whether the hit was pinned by the recorded
+                resolution of an earlier attempt, not by the recipe's lock.
 
         Returns:
             The step's file URI.
@@ -361,9 +434,13 @@ class SpaceURI(URI):
         uri = SpaceURI._step_uri_from_dir(step_dir, rest)
         if uri is None:
             raise ValueError(f"Unresolvable space uri : {uristr}")
+        key = SpaceURI.channel_reference_key(uristr) or uristr
+        lineage = hit.lineage()
+        if recorded_pin:
+            lineage["locked"] = False
         SpaceURI._thread_local.catalogue_lineage = {
             **getattr(SpaceURI._thread_local, "catalogue_lineage", {}),
-            uristr: hit.lineage(),
+            key: lineage,
         }
         # For an implementation that has only a step-template.yaml, what
         # the server needs to render its step.yaml when it serves the
@@ -372,18 +449,18 @@ class SpaceURI(URI):
         if template is not None:
             SpaceURI._thread_local.catalogue_step_templates = {
                 **getattr(SpaceURI._thread_local, "catalogue_step_templates", {}),
-                uristr: template,
+                key: template,
             }
         # The step's directory in the channel's step tree, for callers that
         # need its definition.yaml (the build-time config validation).
         SpaceURI._thread_local.catalogue_step_dirs = {
             **getattr(SpaceURI._thread_local, "catalogue_step_dirs", {}),
-            uristr: str(hit.path),
+            key: str(hit.path),
         }
         # The step tree's root, for copying the step's shared files.
         SpaceURI._thread_local.catalogue_roots = {
             **getattr(SpaceURI._thread_local, "catalogue_roots", {}),
-            uristr: str(hit.tree),
+            key: str(hit.tree),
         }
         return uri
 
@@ -554,6 +631,65 @@ class SpaceURI(URI):
         """The ``ChannelPool`` in force on this thread, or None."""
         return getattr(cls._thread_local, "channels", None)
 
+    @staticmethod
+    def channel_reference_key(uri: str) -> Optional[str]:
+        """The canonical key of a channel reference, or None.
+
+        Renders the reference's templates and normalizes it the way the
+        resolver does (``fill_template``, then ``urlparse``), so a
+        reference spelled with a template, an upper-cased scheme or an
+        empty fragment yields the one key the resolver recorded its
+        lineage, step directory, template and root under.  The resolver
+        records under this key and the target step reads it back, so two
+        spellings of one reference share one record.
+
+        Args:
+            uri: The reference as written (a build.yaml ``step_uri``).
+
+        Returns:
+            The canonical ``space://steps/<channel>:<step>[@<major>]`` URI
+            string, or None when ``uri`` is not a channel-qualified
+            ``steps/`` reference.
+        """
+        if not uri:
+            return None
+        rendered = fill_template(uri, URI.get_space_config())
+        parsed = urlparse(rendered, "file")
+        if parsed.scheme not in (SPACE_SCHEME, GBSPACE_SCHEME):
+            return None
+        # The steps reference sits in the netloc (``steps``) and the path;
+        # an empty query or fragment is not part of the reference's identity.
+        after = SpaceURI._steps_suffix((parsed.netloc or "") + (parsed.path or ""))
+        if after is None or ":" not in after.split("/")[0]:
+            return None
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+
+    @staticmethod
+    def _unqualified_steps_builtin_only() -> bool:
+        """Whether the step_sources policy serves unqualified steps builtins-only.
+
+        Under ``channels-only`` an unqualified ``steps/<step>`` reference
+        resolves from the builtins the server ships only: the space's own
+        steps and its ``base_uris`` are not step sources the policy
+        admits.  Decided here, inside the resolver, so every path that
+        resolves a step name follows the same rule.
+        """
+        from gbserver.catalogue.step_sources import CHANNELS_ONLY, current_step_sources
+
+        return current_step_sources() == CHANNELS_ONLY
+
+    @staticmethod
+    def _is_builtin_base(base_uri: str) -> bool:
+        """Whether ``base_uri`` is the builtins base the server appends last."""
+        path = SpaceURI._uri_to_local_path(base_uri)
+        if path is None:
+            return False
+        try:
+            path.resolve().relative_to(Path(CODE_GBSERVER_BUILTINS_DIR).resolve())
+        except (OSError, ValueError):
+            return False
+        return True
+
     @classmethod
     def set_step_sources(cls, policy) -> None:
         """Set the space's ``step_sources`` policy override, or None.
@@ -578,8 +714,10 @@ class SpaceURI(URI):
     @classmethod
     def set_recipe_channels(
         cls,
-        requirements: Optional[Dict[str, str]],
-        locked: Optional[Mapping[str, "LockEntry"]],
+        requirements: Optional[Dict[str, str]] = None,
+        locked: Optional[Mapping[str, "LockEntry"]] = None,
+        recorded: Optional[Mapping[str, "LockEntry"]] = None,
+        has_recipe: bool = False,
     ) -> None:
         """Set the build's recipe for channel step lookups, or empty.
 
@@ -589,15 +727,25 @@ class SpaceURI(URI):
         (``<recipe-name>.lock.yaml``) that pins references exactly.  A
         channel step lookup of a reference the recipe names passes the
         requirement and, when the lock holds an entry for it, the locked
-        entry to the channel pool.  A build without a recipe passes empty
-        values, removing what a previous build on the thread left.
+        entry to the channel pool.  Beside the recipe, the resolution an
+        earlier attempt of the same build recorded (``recorded``) pins its
+        references the same way, without marking them as locked.  A build
+        without a recipe passes empty values, removing what a previous
+        build on the thread left.
 
         Args:
             requirements: The recipe's requirements, by reference.
             locked: The lock file's entries, by reference.
+            recorded: The recorded resolution of an earlier attempt of
+                this build, by reference, or None.
+            has_recipe: Whether a recipe is in force at all (a recipe
+                whose ``steps:`` and lock are empty still refuses a
+                reference it does not name).
         """
         cls._thread_local.recipe_requirements = dict(requirements or {})
         cls._thread_local.recipe_lock = dict(locked or {})
+        cls._thread_local.recorded_resolution = dict(recorded or {})
+        cls._thread_local.recipe_installed = bool(has_recipe)
 
     @classmethod
     def current_recipe_channels(
@@ -614,6 +762,16 @@ class SpaceURI(URI):
             dict(getattr(cls._thread_local, "recipe_requirements", None) or {}),
             dict(getattr(cls._thread_local, "recipe_lock", None) or {}),
         )
+
+    @classmethod
+    def current_recorded_resolution(cls) -> Dict[str, "LockEntry"]:
+        """The recorded resolution of this build's earlier attempt, or empty.
+
+        Returns:
+            The mapping ``<channel>:<step>@<major>`` to lock entry, empty
+            when no earlier attempt of this build recorded one.
+        """
+        return dict(getattr(cls._thread_local, "recorded_resolution", None) or {})
 
     @classmethod
     @contextmanager
@@ -1195,8 +1353,12 @@ class SpaceURI(URI):
 
         Returns:
             ``(step_dir, rest)`` when the space ships an admitting
-            ``steps/<name>``, else ``None``.
+            ``steps/<name>``, else ``None``.  Under ``step_sources:
+            channels-only`` the space's own steps are not a step source,
+            so None.
         """
+        if SpaceURI._unqualified_steps_builtin_only():
+            return None
         base_uris = getattr(SpaceURI._thread_local, "base_uris", None)
         if not base_uris:
             return None
@@ -1291,7 +1453,8 @@ class SpaceURI(URI):
         The bases are base_uris in order, with the builtins last.  When no base encloses the active env's dir (an
         env loaded from an absolute ``file://`` path, or a git repo not listed
         in base_uris), that dir is searched as an extra base right after the
-        space's own dir, so its own ``steps/`` are still found.
+        space's own dir, so its own ``steps/`` are still found.  Under
+        ``step_sources: channels-only`` only the builtins base remains.
 
         Returns:
             The lookup's :class:`_StepLookup`.
@@ -1301,6 +1464,8 @@ class SpaceURI(URI):
         env_path = SpaceURI._active_env_path()
         if env_path is not None and not SpaceURI._is_enclosed(env_path, bases):
             bases.insert(min(1, len(bases)), (env_path.as_uri(), env_path))
+        if SpaceURI._unqualified_steps_builtin_only():
+            bases = [b for b in bases if SpaceURI._is_builtin_base(b[0])]
         return _StepLookup(
             env_class=getattr(tl, "current_env_class_name", None),
             env_subtype=getattr(tl, "current_env_subtype", None),

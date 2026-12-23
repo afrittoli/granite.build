@@ -64,6 +64,14 @@ class StoredBuild(BaseStoredItem, TaggedItem):
     # overwrites it; a restart serves it (``install_recipe``), never a lock
     # file read from the client-controlled archive again.
     recipe_lock: Dict[str, Dict[str, str]] = Field(default_factory=dict)
+    # The channel resolution the build's first attempt picked,
+    # ``{canonical reference: {version, commit, content_hash,
+    # repository}}``: written once, on the first run of a build that uses
+    # channel steps, and never overwritten; a retry or a restart serves it
+    # (``install_recipe``), so one build runs one version of each channel
+    # step.  The entries are checked like lock entries: a version that was
+    # withdrawn since still refuses the build.
+    channel_resolution: Dict[str, Dict[str, str]] = Field(default_factory=dict)
     retry_count: int = (
         0  # Number of automatic retries that have been submitted for this build
     )

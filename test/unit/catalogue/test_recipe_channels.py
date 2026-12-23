@@ -272,14 +272,22 @@ def test_a_lock_outside_the_requirement_is_refused(subscribed):
     assert "update the lock" in str(refused.value)
 
 
-def test_a_reference_the_recipe_does_not_name_resolves_freely(subscribed):
+def test_a_reference_the_recipe_does_not_name_is_refused(subscribed):
+    """A reference the build's recipe does not list under ``steps:`` is refused.
+
+    Every channel reference a build uses must be listed under its recipe's
+    ``steps:``; without this, a step added to the build.yaml and forgotten
+    in the recipe.yaml would resolve freely, following the newest version.
+    """
     channel = _base(subscribed)
-    # A requirement for one reference does not narrow another.
+    # A requirement for one reference does not admit another.
     SpaceURI.set_recipe_channels({f"{channel.name}:train/other@1": ">=2"}, {})
 
-    resolved = _resolve(f"space://steps/{channel.name}:{STEP}@2")
+    with pytest.raises(ValueError, match="names no") as refused:
+        _resolve(f"space://steps/{channel.name}:{STEP}@2")
 
-    assert _marker(resolved) == f"{STEP}:2.4.1"
+    assert f"{channel.name}:{STEP}" in str(refused.value)
+    assert "steps:" in str(refused.value)
 
 
 def test_a_reference_without_a_major_cannot_dodge_the_recipe(subscribed):

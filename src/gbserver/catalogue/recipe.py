@@ -32,14 +32,15 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import yaml
 
 from gbcommon.catalogue.lockfile import (
     LOCK_VERSION,
-    LockFile,
+    LockEntry,
     LockError,
+    LockFile,
     parse_lock,
     parse_ref,
 )
@@ -65,12 +66,16 @@ class Recipe:
             (``<channel>:<step>@<major>``).
         sha256: The hex digest of the ``recipe.yaml`` bytes the server read;
             empty for a recipe no file backs (a test fixture).
+        unlocked: The references its lock file pins no entry for, sorted;
+            a build whose recipe leaves references unlocked resolves them
+            as an unlocked build, and says so in a validation warning.
     """
 
     name: str
     description: str
     requirements: Dict[str, str] = field(default_factory=dict)
     sha256: str = ""
+    unlocked: Tuple[str, ...] = ()
 
 
 def _parse_requirements(recipe: str, raw: Any) -> Dict[str, str]:
@@ -108,7 +113,7 @@ def _parse_requirements(recipe: str, raw: Any) -> Dict[str, str]:
             raise CatalogueError(
                 "recipe",
                 f"recipe {recipe}: the requirement of {ref!r} must be a "
-                "version range string, e.g. \">=2.3,<3\"",
+                'version range string, e.g. ">=2.3,<3"',
             )
         try:
             parse_range(requirement)
@@ -233,7 +238,9 @@ def lock_from_record(record: Dict[str, Dict[str, str]]) -> LockFile:
             {"version": LOCK_VERSION, "steps": record or {}}, source="recorded lock"
         )
     except LockError as exc:
-        raise CatalogueError("recipe", f"the recorded lock is malformed: {exc}") from exc
+        raise CatalogueError(
+            "recipe", f"the recorded lock is malformed: {exc}"
+        ) from exc
 
 
 def lock_record(lock: LockFile) -> Dict[str, Dict[str, str]]:
@@ -249,9 +256,38 @@ def lock_record(lock: LockFile) -> Dict[str, Dict[str, str]]:
     }
 
 
-def check_recipe_lock(
-    recipe: Recipe, lock: LockFile, ranges: bool = True
-) -> None:
+def resolution_entries(
+    record: Optional[Dict[str, Dict[str, str]]],
+) -> Dict[str, LockEntry]:
+    """A stored channel resolution as lock entries, by reference.
+
+    Args:
+        record: The stored record (``StoredBuild.channel_resolution``),
+            ``{reference: {version, commit, content_hash, repository}}``.
+
+    Returns:
+        The entries, by reference; empty when the record is None.
+
+    Raises:
+        CatalogueError: If an entry of the record lacks a field.
+    """
+    entries: Dict[str, LockEntry] = {}
+    for ref, entry in (record or {}).items():
+        try:
+            entries[str(ref)] = LockEntry(
+                version=entry["version"],
+                commit=entry["commit"],
+                content_hash=entry["content_hash"],
+                repository=entry["repository"],
+            )
+        except (KeyError, TypeError) as exc:
+            raise CatalogueError(
+                "recipe", f"the recorded channel resolution of {ref!r} is malformed"
+            ) from exc
+    return entries
+
+
+def check_recipe_lock(recipe: Recipe, lock: LockFile, ranges: bool = True) -> None:
     """Refuse lock entries the recipe's ``steps:`` does not admit.
 
     A lock entry must pin a reference the recipe's ``steps:`` names, at a
@@ -293,14 +329,19 @@ def check_recipe_lock(
 def install_recipe(
     build_dir: Path,
     recorded_lock: Optional[Dict[str, Dict[str, str]]] = None,
+    recorded_resolution: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> Optional[Recipe]:
     """Read the build's recipe and apply its channel requirements.
 
     The recipe's channel requirements and lock entries are set for the
     channel step lookups of this build
     (:meth:`SpaceURI.set_recipe_channels`); the lock entries are checked
-    against the requirements first (:func:`check_recipe_lock`).  A build
-    without a recipe removes one a previous build on the thread left.
+    against the requirements first (:func:`check_recipe_lock`).  Beside
+    them, the channel resolution an earlier attempt of this build recorded
+    (``recorded_resolution``) pins its references the same way, so a retry
+    or a restart of a build runs the versions its first resolution picked.
+    A build without a recipe removes one a previous build on the thread
+    left.
 
     Args:
         build_dir: The build's directory.
@@ -308,26 +349,33 @@ def install_recipe(
             recorded (``StoredBuild.recipe_lock``), served on a restart in
             place of the lock file the archive holds; None on a first run,
             which then reads ``<recipe-name>.lock.yaml`` from ``build_dir``.
+        recorded_resolution: The channel resolution an earlier attempt of
+            this build recorded (``StoredBuild.channel_resolution``), or
+            None on a first run.
 
     Returns:
-        The recipe installed, or None.
+        The recipe installed, with its ``unlocked`` references (those its
+        lock pins no entry for), or None.
 
     Raises:
         CatalogueError: If the recipe is malformed, a local recipe is
             refused on this server, its lock file (or the recorded lock)
-            does not follow the lock format, or a lock entry pins a
-            reference the recipe's ``steps:`` does not name, at a version
-            outside its requirement.
+            does not follow the lock format, a lock entry pins a reference
+            the recipe's ``steps:`` does not name, at a version outside its
+            requirement, or the directory holds a ``*.lock.yaml`` whose
+            name does not match the recipe.
     """
     from gbcommon.uri.space import SpaceURI
 
+    recorded = resolution_entries(recorded_resolution)
     recipe = read_recipe(build_dir)
     if recipe is None:
-        SpaceURI.set_recipe_channels({}, {})
+        SpaceURI.set_recipe_channels({}, {}, recorded=recorded)
         return None
     refusal = local_recipe_refusal(recipe)
     if refusal is not None:
         raise CatalogueError(recipe.name, refusal)
+    _refuse_mismatched_lock_files(build_dir, recipe.name)
     # The lock a restart serves comes from server-side storage, never from
     # the archive the client controls; a first run reads the recipe's file.
     lock = (
@@ -336,8 +384,41 @@ def install_recipe(
         else read_recipe_lock(build_dir, recipe.name)
     )
     check_recipe_lock(recipe, lock)
-    SpaceURI.set_recipe_channels(recipe.requirements, lock.steps)
-    return recipe
+    unlocked = tuple(sorted(set(recipe.requirements) - set(lock.steps)))
+    SpaceURI.set_recipe_channels(
+        recipe.requirements, lock.steps, recorded=recorded, has_recipe=True
+    )
+    return Recipe(
+        name=recipe.name,
+        description=recipe.description,
+        requirements=recipe.requirements,
+        sha256=recipe.sha256,
+        unlocked=unlocked,
+    )
+
+
+def _refuse_mismatched_lock_files(build_dir: Path, recipe_name: str) -> None:
+    """Refuse a ``*.lock.yaml`` whose name does not match the recipe.
+
+    A lock file the recipe's name does not select would be silently
+    ignored, and the build would resolve unlocked while looking locked.
+
+    Raises:
+        CatalogueError: Naming the stray lock file, the recipe and the
+            expected file name.
+    """
+    expected = lock_file_name(recipe_name)
+    stray = sorted(
+        path.name
+        for path in Path(build_dir).glob("*.lock.yaml")
+        if path.name != expected
+    )
+    if stray:
+        raise CatalogueError(
+            recipe_name,
+            f"recipe {recipe_name!r}: the lock file {stray[0]!r} does not "
+            f"match the recipe; expected {expected!r}",
+        )
 
 
 def local_recipe_refusal(recipe: Recipe) -> Optional[str]:
