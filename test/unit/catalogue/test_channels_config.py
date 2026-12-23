@@ -15,6 +15,7 @@ from gbserver.catalogue.channels_config import (
     ChannelGate,
     ChannelMirror,
     accepted_channels,
+    accepted_channels_with_project,
     admit_decision,
     channel_mirrors,
     mirror_candidates,
@@ -239,6 +240,27 @@ def test_setting_accessor():
         assert accepted_channels() == [
             AcceptedChannel(name="acme", uri=ACME["uri"], keys=())
         ]
+
+
+def test_accepted_channels_with_the_project_channel():
+    # The built-in gb channel is accepted whether or not the deployment
+    # configures it, and a configured gb replaces the built-in entry.
+    with override_catalogue_settings(GBServerDeploymentSettings()):
+        assert [c.name for c in accepted_channels_with_project()] == ["gb"]
+    with override_catalogue_settings(
+        GBServerDeploymentSettings(accepted_channels=[ACME])
+    ):
+        assert [c.name for c in accepted_channels_with_project()] == ["acme", "gb"]
+    configured_gb = {
+        "name": "gb",
+        "uri": PROJECT_CHANNEL_URI,
+        "keys": ["cd" * 32],
+    }
+    with override_catalogue_settings(
+        GBServerDeploymentSettings(accepted_channels=[configured_gb])
+    ):
+        (gb,) = accepted_channels_with_project()
+        assert gb.keys == ("cd" * 32,)
 
 
 # semver_range ------------------------------------------------------------
@@ -470,8 +492,18 @@ def test_space_name_must_be_accepted():
 
 
 def test_space_duplicate_names():
-    # Two subscriptions may name the same channel.
-    assert len(_space([{"name": "acme"}, {"name": "acme"}])) == 2
+    # A channel listed twice would drop the narrowing of one entry.
+    with pytest.raises(ValueError, match="duplicate channel 'acme'"):
+        _space([{"name": "acme"}, {"name": "acme"}])
+
+
+def test_space_unaccepted_can_be_kept():
+    # The space loader keeps a subscription to a channel the server does
+    # not accept, so the space still loads; a reference to it fails later.
+    (channel,) = parse_space_channels(
+        [{"name": "other"}], [_accepted()], allow_unaccepted=True
+    )
+    assert channel.name == "other"
 
 
 def test_space_priority_refused():
@@ -506,6 +538,13 @@ def test_space_narrow():
         {"steps": ["train"], "caps": {"train": 3}}
     )
     assert "train" in _narrow_reason({"steps": ["train"], "caps": {"train": "<three"}})
+
+
+def test_space_caps_must_name_a_listed_step():
+    # A cap on a step the narrowing does not list would be dead config.
+    assert "not in the steps list" in _narrow_reason(
+        {"steps": ["train"], "caps": {"evaluate": "<3"}}
+    )
 
 
 # channel_mirrors --------------------------------------------------------

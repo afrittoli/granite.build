@@ -22,9 +22,7 @@ caller's space access like the build listing APIs).
 
 import json
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import unquote, urlparse
 
 import yaml
 from fastapi import FastAPI, HTTPException, Request, status
@@ -47,12 +45,12 @@ from gbserver.catalogue.channel_pool import ChannelPool
 from gbserver.catalogue.channels_config import (
     AcceptedChannel,
     SpaceChannel,
-    accepted_channels,
+    accepted_channels_with_project,
     parse_space_channels,
 )
 from gbserver.catalogue.semver_range import parse as parse_range
-from gbserver.catalogue.store import FetchError, fetch_git_files
-from gbserver.spaces.db_space import get_space_config_uri
+from gbserver.spaces.db_space import channel_state_key, get_space_config_uri
+from gbserver.spaces.local_secrets_isolation import load_space_config
 from gbserver.spaces.user_spaces_list import space_access_check
 from gbserver.storage.singleton_storage import get_admin_storage
 
@@ -192,51 +190,38 @@ def _require_space_admin(request: Request, space_name: str) -> None:
         )
 
 
-def _accepted(name: str) -> AcceptedChannel:
-    """The accepted channel called ``name``; 404 when the server accepts none."""
-    for channel in accepted_channels():
+def _find_accepted(name: str) -> Optional[AcceptedChannel]:
+    """The accepted channel called ``name``, None when the server accepts none."""
+    for channel in accepted_channels_with_project():
         if channel.name == name:
             return channel
-    raise HTTPException(
-        status_code=status.HTTP_404_NOT_FOUND,
-        detail=f"No accepted channel '{name}'",
-    )
+    return None
 
 
-def _space_config_data(uri: str) -> Dict[str, Any]:
-    """The parsed ``space.yaml`` a space's config URI names.
+def _accepted(name: str) -> AcceptedChannel:
+    """The accepted channel called ``name``; 404 when the server accepts none.
 
-    A ``file://`` URI names the space's directory (or the file itself) on
-    this server — the standalone space — so its ``space.yaml`` is read from
-    disk.  Any other URI is a git repository, read at the tip of its
-    default branch.
-
-    Args:
-        uri: The space's config URI, as ``get_space_config_uri`` returns it.
-
-    Returns:
-        The parsed document, {} when it is empty or not a mapping.
-
-    Raises:
-        FetchError: If a git-served space.yaml cannot be fetched.
-        OSError: If a file-served space.yaml cannot be read.
-        UnicodeDecodeError: If the bytes are not UTF-8.
-        yaml.YAMLError: If the document does not parse.
+    The built-in project channel ``gb`` is accepted whether or not the
+    deployment configures it, so refreshing, updating, approving, status
+    and withdrawal all see the same channels as the space loader.
     """
-    if uri.startswith("file:"):
-        path = Path(unquote(urlparse(uri).path))
-        if path.is_dir():
-            path = path / "space.yaml"
-        text = path.read_text(encoding="utf-8")
-    else:
-        blob, = fetch_git_files(uri, ["space.yaml"])
-        text = blob.decode("utf-8")
-    data = yaml.safe_load(text)
-    return data if isinstance(data, dict) else {}
+    accepted = _find_accepted(name)
+    if accepted is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No accepted channel '{name}'",
+        )
+    return accepted
 
 
 def _space_subscriptions(space_name: str) -> List[SpaceChannel]:
-    """The space's channel subscriptions, read from its space.yaml.
+    """The space's channel subscriptions, read with the build space loader.
+
+    ``space.yaml`` is read the way a build reads it (``load_space_config``):
+    a ``db://`` space is served from its stored snapshot, and a git space
+    on a config branch is cloned at that branch.  A subscription to a
+    channel the server does not accept is kept, with a warning, so the
+    space's other channels stay usable; a step reference to it fails.
 
     Raises HTTPException with 404 when the space does not exist, 400 when
     its configuration cannot be read or lists an invalid subscription.
@@ -249,21 +234,28 @@ def _space_subscriptions(space_name: str) -> List[SpaceChannel]:
             detail=f"Space '{space_name}' not found",
         )
     try:
-        data = _space_config_data(get_space_config_uri(stored))
-    except (FetchError, OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        config = load_space_config(get_space_config_uri(stored), row=stored)
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Cannot read the channels of space '{space_name}' "
-                f"({exc}); name the channel to update explicitly"
-            ),
+            detail=f"Cannot read the channels of space '{space_name}' ({exc})",
         ) from exc
     try:
-        return parse_space_channels(data.get("channels"), accepted_channels())
+        return parse_space_channels(
+            config.channels,
+            accepted_channels_with_project(),
+            allow_unaccepted=True,
+        )
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
+
+
+def _state_key(space_name: str) -> str:
+    """What the accepted indexes of a registered space are stored under."""
+    stored = get_admin_storage().space_storage.get_by_name(space_name)
+    return channel_state_key(stored) if stored is not None else space_name
 
 
 def _last_update(cache: ChannelCache, space: str, channel: str) -> Optional[datetime]:
@@ -318,12 +310,8 @@ def refresh_channel(name: str, request: Request) -> dict:
         "channel": result.channel,
         "index_commit": result.index_commit,
         "previous_commit": result.previous_commit,
-        "versions": {
-            step: dict(states) for step, states in result.versions.items()
-        },
-        "held": {
-            step: dict(reasons) for step, reasons in result.held.items()
-        },
+        "versions": {step: dict(states) for step, states in result.versions.items()},
+        "held": {step: dict(reasons) for step, reasons in result.held.items()},
     }
 
 
@@ -577,35 +565,45 @@ def update_space_channels(
     """
     _require_space_admin(request, space_name)
     cache = ChannelCache.from_settings()
+    subscriptions = _space_subscriptions(space_name)
+    state_key = _state_key(space_name)
     if body.name:
-        subscriptions = _space_subscriptions(space_name)
         if not any(subscription.name == body.name for subscription in subscriptions):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=(
-                    f"Space '{space_name}' subscribes to no channel "
-                    f"'{body.name}'"
+                    f"Space '{space_name}' subscribes to no channel " f"'{body.name}'"
                 ),
             )
-        updated = [_move_to_cached(cache, space_name, _accepted(body.name))]
+        updated = [_move_to_cached(cache, state_key, _accepted(body.name))]
         return SpaceUpdateResponse(space=space_name, channels=updated)
-    updated = []
-    for subscription in _space_subscriptions(space_name):
+    # Compute every due channel before moving any: a bad schedule (or an
+    # unaccepted one) must not leave the earlier channels already moved.
+    now = datetime.now(timezone.utc)
+    due_subscriptions = []
+    for subscription in subscriptions:
         try:
             is_due = due(
                 subscription,
-                _last_update(cache, space_name, subscription.name),
-                datetime.now(timezone.utc),
+                _last_update(cache, state_key, subscription.name),
+                now,
             )
         except ChannelCacheError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
             ) from exc
-        if not is_due:
+        if is_due:
+            due_subscriptions.append(subscription)
+    moves: List[AcceptedChannel] = []
+    for subscription in due_subscriptions:
+        accepted = _find_accepted(subscription.name)
+        if accepted is None:
+            # A space may keep a subscription to a channel the server does
+            # not accept; it has no index to move to, and must not block
+            # the space's other channels.
             continue
-        updated.append(
-            _move_to_cached(cache, space_name, _accepted(subscription.name))
-        )
+        moves.append(accepted)
+    updated = [_move_to_cached(cache, state_key, accepted) for accepted in moves]
     return SpaceUpdateResponse(space=space_name, channels=updated)
 
 
@@ -665,6 +663,8 @@ def resolve_recipe_lock(
         space_name,
         _space_subscriptions(space_name),
         ChannelCache.from_settings(),
+        accepted_names={channel.name for channel in accepted_channels_with_project()},
+        state_key=_state_key(space_name),
     )
     steps: Dict[str, RecipeLockStep] = {}
     for ref in sorted(body.steps):

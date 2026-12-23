@@ -47,19 +47,15 @@ spec:
         {{- /* Catalogue settings from values.yaml, then shared deploymentSettings (empty or null skipped; false and 0 kept), then this component's env: the last wins. */}}
         {{- $env := dict }}
         {{- $catalogues := default (dict) .Values.catalogues }}
-        {{- $_ := set $env "GBSERVER_CATALOGUES_ENABLED" (toString (default false $catalogues.enabled)) }}
         {{- if $catalogues.storeDir }}
         {{- $_ := set $env "GBSERVER_CATALOGUE_STORE_DIR" $catalogues.storeDir }}
         {{- end }}
-        {{- with default (list) $catalogues.allowedHosts }}
-        {{- $_ := set $env "GBSERVER_CATALOGUE_ALLOWED_HOSTS" (join "," .) }}
-        {{- end }}
-        {{- $_ := set $env "GBSERVER_CATALOGUE_POLICY" (toString (default "fail" $catalogues.policy)) }}
         {{- $_ := set $env "GBSERVER_CATALOGUE_SPACE_STEPS" (toString (default "allow" $catalogues.spaceSteps)) }}
         {{- $_ := set $env "GBSERVER_CATALOGUE_LOCAL_RECIPES" (toString (default "allow" $catalogues.localRecipes)) }}
         {{- $_ := set $env "GBSERVER_CATALOGUE_CONFIG_COERCION" (toString (default "literal" $catalogues.configCoercion)) }}
-        {{- $_ := set $env "GBSERVER_CATALOGUE_REQUIRE_APPROVAL" (toString (default false $catalogues.requireApproval)) }}
-        {{- $_ := set $env "GBSERVER_DEVELOPMENT_SERVER" (toString (default false .Values.developmentServer)) }}
+        {{- if $catalogues.stepSources }}
+        {{- $_ := set $env "GBSERVER_STEP_SOURCES" (toString $catalogues.stepSources) }}
+        {{- end }}
         {{- /* The YAML-only catalogue settings ride in a configmap file named by GBSERVER_DEPLOYMENT_CONFIG. */}}
         {{- $catalogueConfigYaml := include "gbserver.catalogueConfigYaml" . }}
         {{- if $catalogueConfigYaml }}
@@ -99,11 +95,6 @@ spec:
           name: configmap-volume
           readOnly: true
         {{- end }}
-        {{- if $catalogues.signerKeysSecret }}
-        - mountPath: /etc/gbserver/catalogue-keys
-          name: catalogue-keys-volume
-          readOnly: true
-        {{- end }}
         - mountPath: /tmp
           name: lineage-indexer-tmp-volume
         - mountPath: /app/ibm-cloud-databases.cert
@@ -126,11 +117,6 @@ spec:
           items:
           - key: gbserver-deployment-config.yaml
             path: gbserver-deployment-config.yaml
-      {{- end }}
-      {{- if $catalogues.signerKeysSecret }}
-      - name: catalogue-keys-volume
-        secret:
-          secretName: '{{ $catalogues.signerKeysSecret }}'
       {{- end }}
       - name: lineage-indexer-tmp-volume
         emptyDir: {}

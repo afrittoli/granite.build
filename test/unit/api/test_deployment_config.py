@@ -4,12 +4,18 @@
 
 """GET /api/v1/deployment-config: unauthenticated, built from settings + auth mode."""
 
+import logging
+from pathlib import Path
+
 import pytest
+import yaml
 
 from gbcommon.types.deploymentconfig import DeploymentConfig
 from gbserver.api.auth import _is_public_path
 from gbserver.api.deployment_config import build_deployment_config
 from gbserver.types.deployment import load_deployment_settings
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 pytestmark = pytest.mark.standalone
 
@@ -112,3 +118,74 @@ def test_route_is_public_and_round_trips():
     response = TestClient(root_api).get("/api/v1/deployment-config")
     assert response.status_code == 200
     assert DeploymentConfig.model_validate(response.json()).schema_version == 1
+
+
+def test_unknown_catalogue_keys_warn(tmp_path, caplog):
+    """An old chart key is ignored, but the operator is told."""
+    config = tmp_path / "deployment.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "accepted_channels": [],
+                "catalogue_trusted_signers": [],
+                "catalogue_policy": "fail",
+            }
+        )
+    )
+    with caplog.at_level(logging.WARNING):
+        settings = load_deployment_settings(
+            environ={"GBSERVER_DEPLOYMENT_CONFIG": str(config)}
+        )
+
+    assert settings.accepted_channels == []
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("catalogue_trusted_signers" in message for message in messages)
+    assert any("catalogue_policy" in message for message in messages)
+    assert not any("'accepted_channels'" in message for message in messages)
+
+
+def test_chart_catalogue_values_load_as_deployment_settings(tmp_path):
+    """The chart's catalogue values map to settings the server reads.
+
+    helm is not needed: the values file names the server's YAML keys
+    (acceptedChannels -> accepted_channels, channelMirrors ->
+    channel_mirrors), and stepSources is the GBSERVER_STEP_SOURCES value.
+    """
+    values = yaml.safe_load((REPO_ROOT / "k8s/chart/values.yaml").read_text())
+    catalogues = values["catalogues"]
+    assert set(catalogues) == {
+        "acceptedChannels",
+        "channelMirrors",
+        "configCoercion",
+        "localRecipes",
+        "spaceSteps",
+        "stepSources",
+        "storeDir",
+    }
+    rendered = {
+        "accepted_channels": [
+            {
+                "name": "acme",
+                "uri": "https://github.com/acme/channel.git",
+                "keys": ["ab" * 32],
+            }
+        ],
+        "channel_mirrors": [
+            {"from": "https://github.com/acme", "to": "https://mirror.example/acme"}
+        ],
+    }
+    config = tmp_path / "deployment.yaml"
+    config.write_text(yaml.safe_dump(rendered))
+    settings = load_deployment_settings(
+        environ={
+            "GBSERVER_DEPLOYMENT_CONFIG": str(config),
+            "GBSERVER_STEP_SOURCES": catalogues["stepSources"],
+            "GBSERVER_CATALOGUE_SPACE_STEPS": catalogues["spaceSteps"],
+            "GBSERVER_CATALOGUE_LOCAL_RECIPES": catalogues["localRecipes"],
+            "GBSERVER_CATALOGUE_CONFIG_COERCION": catalogues["configCoercion"],
+        }
+    )
+
+    assert settings.accepted_channels[0]["name"] == "acme"
+    assert settings.channel_mirrors[0]["from"] == "https://github.com/acme"
+    assert settings.step_sources == "any"

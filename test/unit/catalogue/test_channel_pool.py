@@ -10,8 +10,8 @@ as in ``test_channel_cache.py``; nothing here touches the network.
 """
 
 from pathlib import Path
-from urllib.parse import urlparse
 from unittest.mock import patch
+from urllib.parse import urlparse
 
 import pytest
 import yaml
@@ -21,6 +21,7 @@ from gbcommon.catalogue.lockfile import LockEntry
 from gbcommon.catalogue.signing import public_key_fingerprint
 from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
+from gbserver.build.space import Space
 from gbserver.catalogue import channel_cache
 from gbserver.catalogue.channel_cache import ADMITTED, PENDING, ChannelCache
 from gbserver.catalogue.channel_pool import ChannelPool
@@ -35,6 +36,8 @@ from gbserver.catalogue.channels_config import (
 )
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.semver_range import parse as parse_range
+from gbserver.catalogue.settings import override_catalogue_settings
+from gbserver.types.deployment import GBServerDeploymentSettings
 
 pytestmark = pytest.mark.standalone
 
@@ -282,7 +285,65 @@ def test_no_candidate_error_names_offered_and_admitted(tmp_path: Path) -> None:
     assert f"no version of {channel.name}/{STEP}@2 in this space" in message
     assert f"channel {channel.name} offers [1.0.0, 2.0.0]" in message
     assert "admitted [1.0.0]" in message
-    assert "gb space channels update / gb channel approve" in message
+    assert "2.0.0 is pending approval" in message
+    assert "a system admin can approve with: gb channel approve" in message
+    # The space already accepted the newest index: updating changes nothing.
+    assert "gb space channels update" not in message
+
+
+def test_no_candidate_error_suggests_an_update_when_the_index_moved(
+    tmp_path: Path,
+) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    pool, channel, _accepted_channel, cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0"]}, gate={"auto_admit": ">=1"}
+    )
+    with (
+        patch.object(cache, "index_commit", return_value="0" * 40),
+        pytest.raises(CatalogueError, match="no version of") as refused,
+    ):
+        pool.lookup(channel.name, STEP, 2)
+    assert f"gb space channels update {SPACE} {channel.name}" in str(refused.value)
+
+
+def test_no_candidate_error_names_withdrawn_versions_and_reasons(
+    tmp_path: Path,
+) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0", "2.0.0"))
+    pool, channel, _accepted_channel, cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0", "2.0.0"]}, gate={"auto_admit": ">=1"}
+    )
+    cache.withdraw(channel.name, STEP, "1.0.0", "broken upstream")
+    cache.withdraw(channel.name, STEP, "2.0.0", "security")
+
+    with pytest.raises(CatalogueError, match="no version of") as refused:
+        pool.lookup(channel.name, STEP, 2)
+
+    message = str(refused.value)
+    assert "2.0.0 is withdrawn: security" in message
+    assert "1.0.0 is withdrawn: broken upstream" in message
+    # A withdrawn version never comes back: no approval suggestion.
+    assert "gb channel approve" not in message
+
+
+def test_no_candidate_error_says_when_the_space_narrowing_excludes(
+    tmp_path: Path,
+) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path,
+        step,
+        {"versions": ["1.0.0"]},
+        gate={"auto_admit": ">=1"},
+        narrow=Narrow(steps=("other/step",)),
+    )
+
+    with pytest.raises(CatalogueError, match="no version of") as refused:
+        pool.lookup(channel.name, STEP, 1)
+
+    message = str(refused.value)
+    assert "1.0.0 is excluded by the space's narrowing" in message
+    assert "gb channel approve" not in message
 
 
 def test_a_locked_version_is_used_when_still_a_candidate(tmp_path: Path) -> None:
@@ -427,6 +488,63 @@ def test_the_project_channel_is_accepted_by_default() -> None:
     )
 
 
+def test_a_space_loads_with_a_subscription_the_server_does_not_accept(
+    tmp_path: Path,
+) -> None:
+    """A space subscribed to an unaccepted channel still loads.
+
+    The subscription is kept, and only a step reference to that channel
+    fails, naming the server's refusal; the built-in gb channel resolves
+    through the same pool.
+    """
+    space_dir = tmp_path / "space"
+    space_dir.mkdir()
+    (space_dir / "space.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "yaml-name",
+                "secret_manager": {"type": "local", "config": {}},
+                "channels": [{"name": "gb"}, {"name": "acme"}],
+            }
+        )
+    )
+    settings = GBServerDeploymentSettings(
+        catalogue_store_dir=str(tmp_path / "store"), accepted_channels=[]
+    )
+    with override_catalogue_settings(settings):
+        Space(space_dir.resolve().as_uri(), registered_name="registered")
+        pool = SpaceURI.current_channels()
+
+    assert [subscription.name for subscription in pool.accepted] == [
+        "gb",
+        "acme",
+    ]
+    with pytest.raises(CatalogueError, match="does not accept"):
+        pool.lookup("acme", STEP, 1)
+    # gb is accepted (built in), so its lookup gets as far as the missing
+    # accepted index, not the server's refusal.
+    with pytest.raises(CatalogueError, match="accepted no index"):
+        pool.lookup("gb", STEP, 1)
+
+
+def test_a_space_with_an_invalid_schedule_fails_at_load(tmp_path: Path) -> None:
+    """An unsupported schedule is a space load error, not an update error."""
+    space_dir = tmp_path / "space"
+    space_dir.mkdir()
+    (space_dir / "space.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "yaml-name",
+                "secret_manager": {"type": "local", "config": {}},
+                "channels": [{"name": "gb", "schedule": "banana"}],
+            }
+        )
+    )
+    with override_catalogue_settings(GBServerDeploymentSettings()):
+        with pytest.raises(CatalogueError, match="unsupported schedule 'banana'"):
+            Space(space_dir.resolve().as_uri())
+
+
 def _resolve(uri: str, env: str = "Bash"):
     """Resolve ``uri`` under an env class, as a build's targetstep does."""
     with SpaceURI.with_current_env_class_name(env):
@@ -543,9 +661,10 @@ def _released_record(step) -> "tuple[bytes, str]":
     """The newest released version's record bytes and signature."""
     version = step.versions[-1]
     record_path = step.work / step.step / f"{version}.json"
-    return record_path.read_bytes(), (
-        step.work / step.step / f"{version}.sig"
-    ).read_text().strip()
+    return (
+        record_path.read_bytes(),
+        (step.work / step.step / f"{version}.sig").read_text().strip(),
+    )
 
 
 def _tag_tree(step, tmp_path: Path) -> Path:
@@ -574,9 +693,10 @@ def _tag_tree(step, tmp_path: Path) -> Path:
 
 def _oci_artifact(step, tmp_path: Path, monkeypatch, base: str) -> None:
     """Push the step's newest release to a fake registry under ``base``."""
+    from libgbtest.oci import FakeRegistry, serve
+
     from gbcommon.catalogue.channel import ChannelDistribution, oci_distribution_target
     from gbcommon.catalogue.distribution import build_step_oci_layout, push_oci
-    from libgbtest.oci import FakeRegistry, serve
 
     record_json, signature = _released_record(step)
     layout = build_step_oci_layout(
@@ -640,8 +760,9 @@ def test_git_unreachable_falls_back_to_an_oci_copy(tmp_path, monkeypatch) -> Non
 
 
 def test_git_unreachable_falls_back_to_a_pypi_copy(tmp_path) -> None:
-    from gbcommon.catalogue.distribution import build_step_wheel
     from libgbtest.pypi import PyPIServer
+
+    from gbcommon.catalogue.distribution import build_step_wheel
 
     step = _step_repo(tmp_path, versions=("1.0.0",))
     record_json, signature = _released_record(step)
@@ -735,16 +856,14 @@ def test_a_distribution_copy_of_another_release_is_refused(
         pool.lookup(channel.name, STEP, 1)
 
 
-def test_a_mirror_rule_is_tried_before_the_distribution(
-    tmp_path, monkeypatch
-) -> None:
+def test_a_mirror_rule_is_tried_before_the_distribution(tmp_path, monkeypatch) -> None:
     """A ``channel_mirrors:`` rewrite of a distribution base serves first."""
-    from gbserver.catalogue.settings import override_catalogue_settings
-    from gbserver.types.deployment import GBServerDeploymentSettings
+    from libgbtest.oci import FakeRegistry, serve
 
     from gbcommon.catalogue.channel import ChannelDistribution, oci_distribution_target
     from gbcommon.catalogue.distribution import build_step_oci_layout, push_oci
-    from libgbtest.oci import FakeRegistry, serve
+    from gbserver.catalogue.settings import override_catalogue_settings
+    from gbserver.types.deployment import GBServerDeploymentSettings
 
     step = _step_repo(tmp_path, versions=("1.0.0",))
     record_json, signature = _released_record(step)

@@ -729,7 +729,7 @@ runs then comes from a channel the deployment accepted (verified against
 its release record) or from the builtins the server ships. Unreleased
 steps — one still being developed, not yet cut as a release — are tested
 on a development server, where the `any` policy admits them by `git://`
-URI, by `file://` path, or with the CLI's `--with-step` override.
+URI or by `file://` path.
 
 ## Lock files
 
@@ -750,6 +750,10 @@ under `steps` pins the release's `version` (its major equals the major number
 of the reference it is locked for), the git `commit`, the `content_hash` of
 the step tree, and the `repository` the release was resolved from. Entries
 with the same content always serialise to the same bytes.
+
+The `commit` and `repository` fields are informational. The server checks
+the locked `version` and its `content_hash` against the release record; it
+does not compare the commit or the repository.
 
 ### Recipes: requirements and locks
 
@@ -772,10 +776,11 @@ gb recipe lock <recipe-dir> --space SPACE
 It asks the server to resolve every reference the recipe's `steps:` names,
 through the channels that space subscribes to and narrowed by each
 requirement, and folds the releases into `<recipe-name>.lock.yaml` with the
-lock format's `update` (entries no reference names any more are kept until
-removed by hand). The endpoint it calls is read-only and needs a member or
-an admin of the space. With `--check` nothing is written and the exit code
-is 1 when the lock file would change.
+lock format's `update`. An entry the recipe's `steps:` no longer names is
+dropped and printed. The endpoint it calls is read-only and needs a member
+or an admin of the space. With `--check` nothing is written and the exit
+code is 1 when the lock file would change, including when it holds an entry
+the recipe no longer names or a version outside the requirement.
 
 When a build of the recipe runs, each `space://steps/<channel>:<step>@<major>`
 reference resolves through the channel pool with the recipe's requirement,
@@ -790,7 +795,9 @@ run, never one read from the archive again.
 commit, content hash, that it verified, whether a lock entry pinned it, and
 which location served the verified copy; `--show-withdrawn` decorates a
 record whose version the channel has since withdrawn (see
-[Withdrawal and past builds](#withdrawal-and-past-builds)):
+[Withdrawal and past builds](#withdrawal-and-past-builds)). The command does
+not run in standalone mode; there, read the stored lineage through the REST
+API (`GET /builds/{id}` and the step-lineage endpoints):
 
 ```
 eval/score@2: resolution=channel channel=acme version=2.4.1 commit=<sha> content_hash=deadbeef verified=True locked=True location=git https://github.com/acme/eval-steps.git

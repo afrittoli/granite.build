@@ -28,8 +28,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Iterator, Optional
 
 from gbcommon.uri.git import GitURI
-from gbserver.spaces.repo_identity import normalize_repo_uri, to_config_uri
+from gbserver.spaces.repo_identity import (
+    normalize_repo_uri,
+    repo_identity,
+    to_config_uri,
+)
 from gbserver.storage.stored_space import RepoSnapshot, StoredSpace
+from gbserver.types.deployment import is_standalone_server
 from gbserver.utils.archive import extract_archive
 from gbserver.utils.logger import get_logger
 
@@ -320,6 +325,20 @@ def _db_identity_uri(stored_space: StoredSpace) -> Optional[str]:
         return None  # not a repo URI; Space falls back to the snapshot source
 
 
+def channel_state_key(stored_space: StoredSpace) -> str:
+    """What the space's accepted channel indexes are stored under.
+
+    The registered name, which is what access to a space is checked against.
+    A standalone server registers one space under several names (``public``,
+    ``standalone``, ``local``); there the key is the space's repository, so
+    an update under one name serves the builds under the others.  The name
+    in space.yaml is not unique and is not used.
+    """
+    if is_standalone_server() and stored_space.git_repo_uri:
+        return ":".join(repo_identity(stored_space.git_repo_uri))
+    return stored_space.name
+
+
 def create_space(
     stored_space: StoredSpace,
     username: Optional[str] = None,
@@ -340,7 +359,15 @@ def create_space(
             force_fetch=force_fetch,
             identity_uri=_db_identity_uri(stored_space),
             stored_space=stored_space,  # holds the archives: no re-read
+            registered_name=stored_space.name,
+            channel_state_key=channel_state_key(stored_space),
         )
     uri = get_space_config_uri(stored_space, token=token)
     logger.info("for the space name %s using the URI: %s", stored_space.name, uri)
-    return Space(uri=uri, username=username, force_fetch=force_fetch)
+    return Space(
+        uri=uri,
+        username=username,
+        force_fetch=force_fetch,
+        registered_name=stored_space.name,
+        channel_state_key=channel_state_key(stored_space),
+    )

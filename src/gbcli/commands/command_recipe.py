@@ -69,6 +69,9 @@ def _read_lock(recipe_dir: Path, recipe_name: str):
 
 def _resolve_steps(token: str, space: str, recipe) -> dict:
     """Ask the server to resolve the recipe's channel steps; the hits by ref."""
+    from requests.exceptions import ConnectionError
+
+    from gbcli.utils.context import server_url
     from gbcli.utils.gbserver import gbserver_error_reason, recipe_lock_resolve
     from gbcli.utils.gbserver_errors import GBServerHTTPError
 
@@ -80,6 +83,11 @@ def _resolve_steps(token: str, space: str, recipe) -> dict:
         _fail(
             f"cannot resolve the channel steps of recipe {recipe.name!r} in "
             f"space {space!r}: {gbserver_error_reason(exc.status_code, exc.detail)}"
+        )
+    except ConnectionError:
+        _fail(
+            f"cannot resolve the channel steps of recipe {recipe.name!r} in "
+            f"space {space!r}: cannot connect to gbserver at {server_url()}"
         )
     return result["steps"] or {}
 
@@ -103,11 +111,10 @@ def _hits(resolved: Dict[str, dict]):
 def _check_lock_entries(recipe, lock, check: bool):
     """Refuse lock entries the recipe's ``steps:`` does not admit.
 
-    An entry for a reference the recipe's ``steps:`` does not name is
-    refused in both modes — the command would otherwise carry it into the
-    lock it writes, and the server refuses it when the build runs.  With
-    ``check``, an entry whose version is outside the requirement is refused
-    too; without it the command re-resolves and replaces the entry.
+    With ``check``, an entry for a reference the recipe's ``steps:`` does
+    not name, or a version outside its requirement, is refused: the lock
+    file is not written.  Without it the command has already dropped the
+    entries the recipe no longer names and re-resolves the rest.
     """
     from gbserver.catalogue import CatalogueError, check_recipe_lock
 
@@ -115,6 +122,29 @@ def _check_lock_entries(recipe, lock, check: bool):
         check_recipe_lock(recipe, lock, ranges=check)
     except CatalogueError as exc:
         _fail(exc)
+
+
+def _drop_stale_entries(recipe, lock):
+    """The lock without entries the recipe's ``steps:`` does not name.
+
+    Write mode repairs a stale lock instead of refusing it: each dropped
+    reference is printed, and the server would refuse the entry when the
+    build runs.  ``--check`` keeps the refusal (see
+    :func:`_check_lock_entries`).
+    """
+    stale = sorted(set(lock.steps) - set(recipe.requirements))
+    if not stale:
+        return lock
+    from gbcommon.catalogue.lockfile import LockFile
+
+    for ref in stale:
+        click.echo(
+            f"dropped {ref} from the lock: the recipe's steps: no longer names it"
+        )
+    return LockFile(
+        version=lock.version,
+        steps={ref: entry for ref, entry in lock.steps.items() if ref not in stale},
+    )
 
 
 @click.group("recipe")
@@ -143,9 +173,9 @@ def lock(recipe_dir, space, check):
     requirements name, in SPACE, then writes/updates
     ``<recipe-name>.lock.yaml`` next to the recipe.  With ``--check``,
     nothing is written and the exit code is 1 when the lock file would
-    change; in both modes an entry the recipe's ``steps:`` does not admit
-    (a reference it does not name, or with ``--check`` a version outside
-    its requirement) is refused.
+    change, including an entry the recipe's ``steps:`` does not name or a
+    version outside its requirement.  In write mode such a stale entry is
+    dropped (and printed) before the remaining references are re-resolved.
     """
     from gbcli.utils.gbcredentials import get_user_token
 
@@ -156,7 +186,10 @@ def lock(recipe_dir, space, check):
         return
 
     lock = _read_lock(recipe_dir, recipe.name)
-    _check_lock_entries(recipe, lock, check)
+    if check:
+        _check_lock_entries(recipe, lock, True)
+    else:
+        lock = _drop_stale_entries(recipe, lock)
     resolved = _resolve_steps(get_user_token(), space, recipe)
     if set(resolved) != set(recipe.requirements):
         _fail(

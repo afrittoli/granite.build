@@ -246,7 +246,9 @@ def test_the_lock_pins_the_resolution_inside_the_requirement(subscribed):
     _base(subscribed)
     ref = f"{channel.name}:{STEP}@2"
     # The requirement admits both candidates; the lock pins 2.3.0.
-    SpaceURI.set_recipe_channels({ref: ">=2.3,<3"}, {ref: _entry(pool, channel, "2.3.0")})
+    SpaceURI.set_recipe_channels(
+        {ref: ">=2.3,<3"}, {ref: _entry(pool, channel, "2.3.0")}
+    )
 
     resolved = _resolve(f"space://steps/{ref}")
 
@@ -441,9 +443,7 @@ def test_a_lock_outside_the_requirement_fails_the_build(subscribed, tmp_path):
     assert "update the lock" in str(refused.value)
 
 
-def test_a_lock_entry_the_recipe_does_not_name_fails_the_build(
-    subscribed, tmp_path
-):
+def test_a_lock_entry_the_recipe_does_not_name_fails_the_build(subscribed, tmp_path):
     _step, channel, settings, pool = subscribed
     _base(subscribed)
     ref = f"{channel.name}:{STEP}@2"
@@ -618,7 +618,7 @@ def _as_member():
     """Patch the endpoint module's access checks and storage to admit a member."""
     storage = SimpleNamespace(
         space_storage=SimpleNamespace(
-            get_by_name=lambda name: SimpleNamespace(name=name)
+            get_by_name=lambda name: SimpleNamespace(name=name, git_repo_uri="")
         )
     )
     patchers = [
@@ -713,7 +713,7 @@ def test_recipe_lock_endpoint_needs_a_member(subscribed):
     _step, channel, settings, _pool = subscribed
     storage = SimpleNamespace(
         space_storage=SimpleNamespace(
-            get_by_name=lambda name: SimpleNamespace(name=name)
+            get_by_name=lambda name: SimpleNamespace(name=name, git_repo_uri="")
         )
     )
     with (
@@ -745,7 +745,7 @@ def test_recipe_lock_endpoint_needs_an_existing_space(subscribed, as_member):
 class _StubPool:
     """A channel pool whose every lookup succeeds (cap testing only)."""
 
-    def __init__(self, space, accepted, cache):
+    def __init__(self, space, accepted, cache, **kwargs):
         pass
 
     def lookup(self, channel, step, major, requirement=None, locked=None):

@@ -29,37 +29,40 @@ helm delete --namespace $LLMB_NAMESPACE $LLMB_RELEASE_NAME
 
 ## Catalogues
 
-The `catalogues:` values configure catalogue resolution
-([docs](../../docs/configuration/deployment.md)). `enabled`, `storeDir`, `allowedHosts`,
-`policy` and `requireApproval` reach every gbserver component as `GBSERVER_CATALOGUE_*` env;
-a `deploymentSettings` entry or a component's own `env` wins on a clash.
+The `catalogues:` values configure channel resolution
+([docs](../../docs/configuration/deployment.md)):
 
-`trustedSigners`, `recordSources` and `approvers` are YAML-only server settings: they cannot
-be env vars, so the chart renders them into a `gbserver-deployment-config.yaml` key of the
-configmap, mounts that file in every component and points `GBSERVER_DEPLOYMENT_CONFIG` at
-it — which needs `configmaps.enable: true`. Their entries use the server's YAML keys
-verbatim:
+- `stepSources`, `storeDir`, `spaceSteps`, `localRecipes` and `configCoercion` reach every
+  gbserver component as `GBSERVER_*` env.
+- `acceptedChannels` and `channelMirrors` are YAML-only server settings: they cannot be
+  env vars, so the chart renders them into a `gbserver-deployment-config.yaml` key of the
+  configmap, mounts that file in every component and points `GBSERVER_DEPLOYMENT_CONFIG`
+  at it, which needs `configmaps.enable: true`. Their entries use the server's YAML keys
+  verbatim:
 
-```yaml
-catalogues:
-  trustedSigners:
-    - name: acme-ci
-      public_key_file: /etc/gbserver/catalogue-keys/acme-ci.pub
-      catalogues: [git+https://github.com/acme/eval-steps]
-  recordSources:
-    - uri: git+https://github.com/acme/eval-steps
-      sources:
-        - kind: git
-          uri: git+https://github.com/acme/eval-steps-releases
-  approvers:
-    - name: org-security
-      public_key_file: /etc/gbserver/catalogue-keys/org-security.pub
-```
+  ```yaml
+  catalogues:
+    acceptedChannels:
+      - name: acme
+        uri: git+https://github.com/acme/channel.git
+        keys: [<public key fingerprint>]
+        gate:
+          auto_admit: ">=1,<2"
+          manual_approval: true
+    channelMirrors:
+      - from: https://github.com/acme
+        to: https://git.internal.example/acme
+  ```
 
-`catalogues.signerKeysSecret` names an existing Kubernetes Secret (the chart does not
-create it) whose keys are the signers' and approvers' PEM public keys; every component
-mounts it read-only at `/etc/gbserver/catalogue-keys`, so `public_key_file` entries point
-there — one file per key of the Secret.
+A `deploymentSettings` entry or a component's own `env` wins on a clash.
+
+### Upgrade note: step sources
+
+Earlier chart versions did not set `step_sources`. A shared server defaults it to
+`channels-only`, so an upgrade would refuse every step that is not a channel release or a
+builtin. The chart now sets `catalogues.stepSources: any`, which keeps space steps, git
+URIs and `file://` paths working. Set it to `channels-only` once the deployment's accepted
+channels and the spaces' subscriptions are in place.
 
 ## Release name
 

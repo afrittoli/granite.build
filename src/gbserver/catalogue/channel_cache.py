@@ -127,7 +127,7 @@ from gbserver.catalogue.channels_config import (
     AcceptedChannel,
     ChannelMirror,
     SpaceChannel,
-    accepted_channels,
+    accepted_channels_with_project,
     admit_decision,
     channel_mirrors,
     mirror_candidates,
@@ -251,9 +251,7 @@ class ChannelCache:
         configured = catalogue_settings().catalogue_store_dir
         if configured:
             return cls(Path(configured))
-        data_dir = os.environ.get("GBSERVER_DATA_DIR") or str(
-            Path.home() / ".gbserver"
-        )
+        data_dir = os.environ.get("GBSERVER_DATA_DIR") or str(Path.home() / ".gbserver")
         return cls(Path(data_dir) / "catalogues")
 
     # ── paths ────────────────────────────────────────────────────────────
@@ -346,9 +344,7 @@ class ChannelCache:
         """The channel's admission state, ``{step: {version: state}}``."""
         try:
             data = json.loads(
-                (self._channel_dir(name) / "admission.json").read_text(
-                    encoding="utf-8"
-                )
+                (self._channel_dir(name) / "admission.json").read_text(encoding="utf-8")
             )
         except (OSError, ValueError):
             return {}
@@ -373,9 +369,7 @@ class ChannelCache:
         """
         try:
             data = json.loads(
-                (self._channel_dir(name) / "sources.json").read_text(
-                    encoding="utf-8"
-                )
+                (self._channel_dir(name) / "sources.json").read_text(encoding="utf-8")
             )
         except (OSError, ValueError):
             return {}
@@ -607,7 +601,7 @@ class ChannelCache:
                 signer key is missing from the channel repo.
         """
         if all_accepted is None:
-            all_accepted = accepted_channels()
+            all_accepted = accepted_channels_with_project()
         mirrors = channel_mirrors()
         try:
             fetched = fetch_channel_index(
@@ -654,9 +648,7 @@ class ChannelCache:
             self._admit(accepted, index, tree, admission, offered)
             # A step the index offers but nothing was decided for (every
             # version withdrawn or unverifiable) leaves no empty entry behind.
-            admission = {
-                step: states for step, states in admission.items() if states
-            }
+            admission = {step: states for step, states in admission.items() if states}
             # The held reasons track the held versions: a version no longer
             # held (relocated to another source, say) leaves no reason
             # behind.
@@ -677,9 +669,7 @@ class ChannelCache:
             _atomic_write(
                 channel_dir / "index.json", _json_bytes({"index_commit": commit})
             )
-            _atomic_write(
-                channel_dir / "admission.json", _json_bytes(admission)
-            )
+            _atomic_write(channel_dir / "admission.json", _json_bytes(admission))
             _atomic_write(channel_dir / "sources.json", _json_bytes(sources))
             _atomic_write(channel_dir / "held.json", _json_bytes(held))
             _atomic_write(
@@ -706,9 +696,7 @@ class ChannelCache:
         already warned, and the signature must still verify.
         """
         try:
-            signature = (tree / "channel.yaml.sig").read_text(
-                encoding="utf-8"
-            ).strip()
+            signature = (tree / "channel.yaml.sig").read_text(encoding="utf-8").strip()
         except (OSError, UnicodeDecodeError) as exc:
             raise ChannelCacheError(
                 f"channel {accepted.name!r}: cannot read the index signature: {exc}"
@@ -811,9 +799,7 @@ class ChannelCache:
                 recorded = sources.get(step_name)
                 if recorded is not None and (
                     recorded.get("signer") != repository.signer
-                    or not same_source(
-                        recorded.get("repository", ""), repository.uri
-                    )
+                    or not same_source(recorded.get("repository", ""), repository.uri)
                 ):
                     admission[step_name] = {
                         version: state
@@ -901,9 +887,7 @@ class ChannelCache:
             offered: The pinned offered versions per step, from
                 :meth:`_pinned_offered`.
         """
-        keys = {
-            fingerprint: pem for pem, fingerprint in _carried_keys(tree)
-        }
+        keys = {fingerprint: pem for pem, fingerprint in _carried_keys(tree)}
         for repository in index.repositories:
             for step_name, step in sorted(repository.steps.items()):
                 states = admission.setdefault(step_name, {})
@@ -969,9 +953,7 @@ class ChannelCache:
                 updated in place with a fresh reason per newly held
                 version.
         """
-        keys = {
-            fingerprint: pem for pem, fingerprint in _carried_keys(tree)
-        }
+        keys = {fingerprint: pem for pem, fingerprint in _carried_keys(tree)}
         for repository in index.repositories:
             for step_name in sorted(repository.steps):
                 states = admission.get(step_name, {})
@@ -1054,9 +1036,7 @@ class ChannelCache:
                 f"{where}: the channel repo carries no key for the "
                 f"repository's signer {repository.signer!r}"
             )
-        stored = (
-            self.stored_release(accepted.name, step, version) if admitted else None
-        )
+        stored = self.stored_release(accepted.name, step, version) if admitted else None
         try:
             fetched = fetch_step_release(
                 repository,
@@ -1099,17 +1079,13 @@ class ChannelCache:
     ) -> bool:
         """Whether a stored release verifies against ``repository`` and ``pem``."""
         try:
-            verify_stored_release(
-                stored, repository, step, version, pem, self._store
-            )
+            verify_stored_release(stored, repository, step, version, pem, self._store)
         except (FetchError, ReleaseError, SignatureError):
             return False
         return True
 
     @staticmethod
-    def _changed_release(
-        stored: StoredStepRelease, record: StepReleaseRecord
-    ) -> str:
+    def _changed_release(stored: StoredStepRelease, record: StepReleaseRecord) -> str:
         """The reason a version is held when its release was replaced."""
         try:
             before = StepReleaseRecord.from_json(stored.record_json)
@@ -1173,9 +1149,7 @@ class ChannelCache:
                 held = self.held_reasons(channel)
                 if step in held:
                     held[step].pop(version, None)
-                held = {
-                    name: reasons for name, reasons in held.items() if reasons
-                }
+                held = {name: reasons for name, reasons in held.items() if reasons}
                 _atomic_write(
                     self._channel_dir(channel) / "held.json", _json_bytes(held)
                 )
@@ -1217,9 +1191,7 @@ class ChannelCache:
             for pem, fingerprint in _carried_keys(self._index_tree(channel, commit))
         }
         try:
-            return self._verify_step_release(
-                accepted, repository, step, version, keys
-            )
+            return self._verify_step_release(accepted, repository, step, version, keys)
         except ChannelCacheError as exc:
             return str(exc)
 
@@ -1264,9 +1236,7 @@ class ChannelCache:
                         f"channel {channel!r} offers no step {step!r}"
                     )
                 states = admission[step] = {}
-            if version not in states and not self._is_offered(
-                channel, step, version
-            ):
+            if version not in states and not self._is_offered(channel, step, version):
                 raise ChannelCacheError(
                     f"channel {channel!r} offers no {step} {version}: a "
                     "withdrawal refuses a version the channel never offered"
@@ -1283,9 +1253,7 @@ class ChannelCache:
             held = self.held_reasons(channel)
             if step in held:
                 held[step].pop(version, None)
-                held = {
-                    name: reasons_ for name, reasons_ in held.items() if reasons_
-                }
+                held = {name: reasons_ for name, reasons_ in held.items() if reasons_}
                 _atomic_write(
                     self._channel_dir(channel) / "held.json", _json_bytes(held)
                 )
@@ -1299,9 +1267,7 @@ class ChannelCache:
             raise ChannelCacheError(f"channel {channel!r} was never refreshed")
         admission = self.admission(channel)
         if step not in admission:
-            raise ChannelCacheError(
-                f"channel {channel!r} offers no step {step!r}"
-            )
+            raise ChannelCacheError(f"channel {channel!r} offers no step {step!r}")
         return admission, admission[step]
 
     def _is_offered(self, channel: str, step: str, version: str) -> bool:
@@ -1331,9 +1297,7 @@ class ChannelCache:
     ) -> None:
         _atomic_write(
             self._channel_dir(channel) / "admission.json",
-            _json_bytes(
-                {step: dict(states) for step, states in admission.items()}
-            ),
+            _json_bytes({step: dict(states) for step, states in admission.items()}),
         )
 
 
@@ -1395,8 +1359,10 @@ def pinned_offered_versions(state_path: Path) -> Dict[str, List[str]]:
         return {}
     pinned: Dict[str, List[str]] = {}
     for step, versions in data.items():
-        if isinstance(step, str) and isinstance(versions, list) and all(
-            isinstance(version, str) for version in versions
+        if (
+            isinstance(step, str)
+            and isinstance(versions, list)
+            and all(isinstance(version, str) for version in versions)
         ):
             pinned[step] = list(versions)
     return pinned

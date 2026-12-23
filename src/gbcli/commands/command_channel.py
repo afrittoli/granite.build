@@ -37,6 +37,9 @@ def _call(action: str, call, token: str):
         call: The ``gbcli.utils.gbserver`` function to run.
         token: The caller's gbserver token.
     """
+    from requests.exceptions import ConnectionError
+
+    from gbcli.utils.context import server_url
     from gbcli.utils.gbserver import gbserver_error_reason
     from gbcli.utils.gbserver_errors import GBServerHTTPError
 
@@ -44,6 +47,8 @@ def _call(action: str, call, token: str):
         return call(token)
     except GBServerHTTPError as exc:
         _fail(f"cannot {action}: {gbserver_error_reason(exc.status_code, exc.detail)}")
+    except ConnectionError:
+        _fail(f"cannot {action}: cannot connect to gbserver at {server_url()}")
 
 
 @click.group("channel")
@@ -292,7 +297,9 @@ def verify(directory, trust_file):
         verify_channel_index(index, signature, public_pem)
     except SignatureError as exc:
         _fail(str(exc))
-    click.echo(f"verified channel {index.channel}; {len(index.repositories)} repositories")
+    click.echo(
+        f"verified channel {index.channel}; {len(index.repositories)} repositories"
+    )
 
 
 def _token() -> str:
@@ -456,7 +463,9 @@ def refresh(name):
         lambda token: channel_refresh(token, name),
         _token(),
     )
-    states = [state for versions in result["versions"].values() for state in versions.values()]
+    states = [
+        state for versions in result["versions"].values() for state in versions.values()
+    ]
     counts = {
         state: states.count(state)
         for state in ("admitted", "pending", "rejected", "withdrawn", "held")
@@ -525,6 +534,9 @@ def _print_builds_that_used(name: str, step: str, version: str) -> None:
     build).  The listing is informational: the withdrawal already succeeded,
     so a listing that fails prints a warning and never fails the command.
     """
+    from requests.exceptions import ConnectionError
+
+    from gbcli.utils.context import server_url
     from gbcli.utils.gbserver import (
         channel_step_lineage_builds,
         gbserver_error_reason,
@@ -540,6 +552,14 @@ def _print_builds_that_used(name: str, step: str, version: str) -> None:
             "warning: cannot list the builds that used "
             f"{name} {step} {version}: "
             f"{gbserver_error_reason(exc.status_code, exc.detail)}",
+            err=True,
+        )
+        return
+    except ConnectionError:
+        click.echo(
+            "warning: cannot list the builds that used "
+            f"{name} {step} {version}: cannot connect to gbserver at "
+            f"{server_url()}",
             err=True,
         )
         return

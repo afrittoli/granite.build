@@ -350,6 +350,24 @@ def _yaml_values(path: Path) -> Dict[str, Any]:
     return data
 
 
+def _warn_unknown_catalogue_keys(values: Dict[str, Any]) -> None:
+    """Warn about ``catalogue_*`` keys the settings do not read.
+
+    The chart used to render settings of an earlier design
+    (``catalogue_trusted_signers``, ``catalogue_policy`` and others).  They
+    are ignored like any unknown key, but an operator who still sets one
+    must be told: a signature policy they believe is in force is not.
+    """
+    known = set(GBServerDeploymentSettings.model_fields)
+    for key in sorted(values):
+        if key.startswith("catalogue_") and key not in known:
+            logger.warning(
+                "deployment setting %r is not a setting of this server; "
+                "it is ignored",
+                key,
+            )
+
+
 def load_deployment_settings(environ=None) -> GBServerDeploymentSettings:
     """Resolve the settings from defaults, the YAML file and env."""
     environ = os.environ if environ is None else environ
@@ -358,6 +376,7 @@ def load_deployment_settings(environ=None) -> GBServerDeploymentSettings:
         environ.get(ENV_VAR_DEPLOYMENT_CONFIG_JSON),
     )
     values.update(_env_values(environ))
+    _warn_unknown_catalogue_keys(values)
 
     legacy = legacy_gb_environment(environ) or _legacy_name(values.get("env"))
     if legacy and ("deployment_name" not in values or "mode" not in values):
