@@ -465,6 +465,52 @@ def test_a_release_record_of_another_step_or_version_is_refused(
     assert result.versions == {STEP: {"1.0.0": ADMITTED}}
 
 
+def test_a_version_whose_description_does_not_match_is_left_out(
+    tmp_path: Path,
+) -> None:
+    step = release_step(tmp_path, step=STEP, versions=())
+    # The release's tree carries a bash implementation of the step.
+    impl = step.work / STEP / "bash-v1"
+    impl.mkdir(parents=True)
+    (impl / "step.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "score",
+                "implements": f"{STEP}@1",
+                "environment_configs": {"Bash": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    step.release("1.0.0")
+    # The record is rewritten with a description that drops the
+    # implementation, re-signed with the repository's own key: the
+    # signature verifies, but the description no longer describes the tree
+    # the commit names, so the version is left out as for a content hash
+    # mismatch.
+    record = json.loads((step.work / STEP / "1.0.0.json").read_bytes())
+    record["description"]["implementations"] = []
+    tampered = json.dumps(
+        record, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    (step.work / STEP / "1.0.0.json").write_bytes(tampered)
+    (step.work / STEP / "1.0.0.sig").write_text(
+        sign_blob(tampered, step.private_key.read_bytes()), encoding="utf-8"
+    )
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "drop the description")
+
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+
+    result = cache.refresh(accepted, [accepted])
+
+    assert result.versions == {}
+    assert cache.admission(channel.name) == {}
+
+
 def test_a_head_commit_that_is_not_hex_is_refused(tmp_path: Path) -> None:
     channel = release_channel(tmp_path)
     accepted = _accepted(channel)

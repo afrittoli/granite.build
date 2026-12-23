@@ -8,6 +8,7 @@ Each test builds a small git repository holding one step, drives the click
 group with CliRunner, and checks what the commands print, write and tag.
 """
 
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,10 @@ from libgbtest.catalogue import git, new_keypair
 
 from gbcli.commands.command_step import cli
 from gbcommon.catalogue.signing import verify_blob
-from gbcommon.catalogue.steprelease import StepReleaseRecord
+from gbcommon.catalogue.steprelease import (
+    ImplementationDescription,
+    StepReleaseRecord,
+)
 
 pytestmark = pytest.mark.standalone
 
@@ -223,10 +227,52 @@ class TestStepRelease:
         )
         # The annotated tag exists and names the released commit.
         assert git(repo, "tag", "--list", "eval/unitxt/v1.0.0")
-        assert (
-            git(repo, "rev-list", "-n", "1", "eval/unitxt/v1.0.0") == record.commit
-        )
+        assert git(repo, "rev-list", "-n", "1", "eval/unitxt/v1.0.0") == record.commit
         assert "tagged eval/unitxt/v1.0.0" in result.output
+
+    def test_release_writes_the_description(self, tmp_path: Path) -> None:
+        repo = _repo(tmp_path)
+        impl = repo / "eval/unitxt/skypilot"
+        impl.mkdir(parents=True)
+        (impl / "step.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": "unitxt",
+                    "implements": "eval/unitxt@1",
+                    "environment_configs": {"Skypilot": {"subtypes": ["slurm"]}},
+                    "requires_environment_variables": ["GPU_TYPE"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "add implementation")
+        private, _public = new_keypair(tmp_path, "sign")
+        out = tmp_path / "records"
+        result = _invoke(
+            [
+                "release",
+                str(repo),
+                "eval/unitxt",
+                "--key",
+                str(private),
+                "--out",
+                str(out),
+                "--source",
+                _SOURCE,
+            ]
+        )
+        assert result.exit_code == 0, result.output
+        record = StepReleaseRecord.from_json(
+            (out / "eval/unitxt/1.0.0.json").read_bytes()
+        )
+        assert record.description.implementations == (
+            ImplementationDescription(
+                dir="skypilot",
+                environments={"Skypilot": ("slurm",)},
+                requires_environment_variables=("GPU_TYPE",),
+            ),
+        )
 
     def test_release_twice_refuses_the_tag(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)
@@ -337,9 +383,7 @@ class TestStepRelease:
         assert result.exit_code == 1
         assert "working tree is dirty" in result.stderr
 
-    def test_release_refuses_step_dir_with_pathspec_magic(
-        self, tmp_path: Path
-    ) -> None:
+    def test_release_refuses_step_dir_with_pathspec_magic(self, tmp_path: Path) -> None:
         # A step dir starting with ':' is git pathspec magic (and a
         # backslash a Windows separator): both are refused outright, so the
         # dirty check can never be retargeted at another path.
@@ -425,6 +469,87 @@ class TestStepRelease:
         assert "no --source" in result.stderr
 
 
+class TestStepReleaseImage:
+    """``gb step release --image``."""
+
+    _IMAGE = "localhost:5001/acme/toy@sha256:" + "cd" * 32
+
+    def _release(self, tmp_path: Path, repo: Path, *extra: str):
+        private, _public = new_keypair(tmp_path, "sign")
+        return _invoke(
+            [
+                "release",
+                str(repo),
+                "eval/unitxt",
+                "--key",
+                str(private),
+                "--out",
+                str(tmp_path / "records"),
+                "--source",
+                _SOURCE,
+                *extra,
+            ]
+        )
+
+    def test_release_records_the_image(self, tmp_path: Path) -> None:
+        repo = _repo(tmp_path)
+        result = self._release(tmp_path, repo, "--image", self._IMAGE)
+        assert result.exit_code == 0, result.output
+        record = StepReleaseRecord.from_json(
+            (tmp_path / "records/eval/unitxt/1.0.0.json").read_bytes()
+        )
+        assert record.images == (self._IMAGE,)
+
+    def test_release_refuses_an_image_that_is_not_a_digest(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _repo(tmp_path)
+        result = self._release(tmp_path, repo, "--image", "ubuntu:latest")
+        assert result.exit_code == 1
+        assert "sha256:<64 lowercase hex" in result.stderr
+        assert not (tmp_path / "records/eval/unitxt/1.0.0.json").exists()
+        assert not git(repo, "tag", "--list", "eval/unitxt/v1.0.0")
+
+    def test_release_refuses_a_template_that_needs_an_image(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _repo(tmp_path)
+        impl = repo / "eval/unitxt" / "tpl"
+        impl.mkdir(parents=True)
+        (impl / "step-template.yaml").write_text(
+            "name: unitxt\n"
+            "implements: eval/unitxt@1\n"
+            f"docker:\n  image: ${{IMAGE_REF}}\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "add template")
+        result = self._release(tmp_path, repo)
+        assert result.exit_code == 1
+        assert "step-template.yaml" in result.stderr
+        assert "pass --image" in result.stderr
+        assert not (tmp_path / "records/eval/unitxt/1.0.0.json").exists()
+        assert not git(repo, "tag", "--list", "eval/unitxt/v1.0.0")
+
+    def test_release_reports_a_contract_date_without_a_traceback(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _repo(tmp_path)
+        definition = _definition(version="1.0.0")
+        definition["config"]["properties"]["since"] = {
+            "type": "string",
+            "description": "The start date.",
+            "default": date(2024, 1, 1),
+        }
+        _write_definition(repo, definition)
+        result = self._release(tmp_path, repo)
+        assert result.exit_code == 1
+        assert "holds a date" in result.stderr
+        assert "Traceback" not in result.stderr
+        assert "Traceback" not in result.output
+        assert isinstance(result.exception, SystemExit)
+
+
 class TestStepPackage:
     """``gb step package``: wheel and OCI layout of a released step."""
 
@@ -485,9 +610,7 @@ class TestStepPackage:
         )
         from gbcommon.catalogue.steprelease import StepReleaseRecord
 
-        record_json = (
-            tmp_path / "records/eval/unitxt/1.0.0.json"
-        ).read_bytes()
+        record_json = (tmp_path / "records/eval/unitxt/1.0.0.json").read_bytes()
         record = StepReleaseRecord.from_json(record_json)
         bundle = unpack_step_wheel(wheel, tmp_path / "unpacked")
         assert bundle.record_json == record_json
@@ -569,9 +692,10 @@ class TestStepPackage:
             "1.0.0",
             tmp_path / "pull",
         )
-        assert bundle.record_json == (
-            tmp_path / "records/eval/unitxt/1.0.0.json"
-        ).read_bytes()
+        assert (
+            bundle.record_json
+            == (tmp_path / "records/eval/unitxt/1.0.0.json").read_bytes()
+        )
 
     def test_push_oci_refuses_a_public_registry(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)
@@ -592,11 +716,10 @@ class TestStepPackage:
         assert pushed.exit_code == 1
         assert "public service" in pushed.stderr
 
-    def test_publish_pypi_uploads_the_wheel(
-        self, tmp_path: Path, monkeypatch
-    ) -> None:
-        import gbcommon.catalogue.distribution as distribution
+    def test_publish_pypi_uploads_the_wheel(self, tmp_path: Path, monkeypatch) -> None:
         from libgbtest.oci import FakeResponse
+
+        import gbcommon.catalogue.distribution as distribution
 
         repo = _repo(tmp_path)
         result = self._package(tmp_path, repo, "--no-oci")

@@ -125,7 +125,7 @@ command runs without a gbserver.
 ### `gb step release`
 
 ```shell
-gb step release REPO_ROOT STEP_DIR --key KEY --out OUT [--source SOURCE]
+gb step release REPO_ROOT STEP_DIR --key KEY --out OUT [--source SOURCE] [--image REF]
 ```
 
 Runs the same checks as `gb step check`, then builds and signs the step
@@ -141,14 +141,65 @@ Options:
 - `--source`: the git URI of the repository the release is cut from. It
   defaults to the `origin` remote and is stored in canonical form in the
   signed record.
+- `--image`: the step's image by digest, `<reference>@sha256:<64 hex
+  characters>`. It is stored in the signed record and its content hash, and
+  it fills a template's `${IMAGE_REF}` placeholder. Give it at most once.
 
 The command refuses a working tree that is dirty for the step directory or any
 of the step's declared shared files, because the record names the HEAD commit
 but hashes the tree as it stands.
 
+A release is refused when a `step.yaml` in the step directory cannot be used.
+A release is refused when a template includes a file outside the step
+directory that the definition does not list in `shared_files`.
+
 The signed record holds the step name, version, source URI, commit, step
-directory, content hash (`sha256` over the step tree, shared files included)
-and the image references by digest the step runs.
+directory, content hash (`sha256` over the step tree, shared files included),
+the image references by digest the step runs, and a description of the step:
+
+```json
+{
+  "schema": "gb-step-release/v1",
+  "step": "eval/unitxt",
+  "version": "1.2.0",
+  "source": "https://git.example.com/acme/eval-steps",
+  "commit": "<40 hex characters>",
+  "dir": "eval/unitxt",
+  "content_hash": "sha256:<64 hex characters>",
+  "images": [],
+  "description": {
+    "contract": {
+      "config": {"type": "object", "properties": {}},
+      "inputs": {"model": {"type": "model", "required": false, "description": ""}},
+      "outputs": {"results": {"type": "dataset", "required": false, "description": ""}}
+    },
+    "implementations": [
+      {
+        "dir": "skypilot",
+        "environments": {"Skypilot": ["slurm", "kubernetes", "aws"]},
+        "requires_environment_variables": ["CPU_PARTITION", "GPU_TYPE"]
+      }
+    ]
+  }
+}
+```
+
+The description is derived from the step tree the release is cut from, so a
+recipe author, or a tool that composes recipes, reads which environments a
+step supports from the record alone, without fetching the tree. Its parts:
+
+- `contract` holds the step definition's `config` JSON Schema and its `inputs`
+  and `outputs` (each entry: `type`, `required`, `description`).
+- `implementations` lists every implementation of the step, sorted by its
+  directory name under the step directory. `environments` maps each
+  environment class name the implementation declares to the list of subtypes
+  it admits; an empty list means every subtype.
+  `requires_environment_variables` lists the environment variables the
+  implementation requires, sorted.
+
+Whenever the record is verified against a tree (on every channel refresh),
+the description is derived again from the tree and compared with the
+record's; a difference refuses the record, as a content hash difference does.
 
 ## Channel index
 

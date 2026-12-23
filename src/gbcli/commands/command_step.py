@@ -615,7 +615,14 @@ def check(repo_root, step_dir):
     help="The git URI of the repo the release is cut from; defaults to the "
     "origin remote. Stored canonical in the signed record.",
 )
-def release(repo_root, step_dir, key, out, source):
+@click.option(
+    "--image",
+    metavar="REF",
+    help="The step's image by digest, <reference>@sha256:<64 hex characters>. "
+    "It is stored in the signed record and fills a template's ${IMAGE_REF}. "
+    "Give it at most once.",
+)
+def release(repo_root, step_dir, key, out, source, image):
     """Build, sign and tag a release of the step at STEP_DIR.
 
     Runs the same checks as ``gb step check``, builds and signs the step
@@ -626,6 +633,7 @@ def release(repo_root, step_dir, key, out, source):
     from gbcommon.catalogue.release import ReleaseError
     from gbcommon.catalogue.signing import SignatureError, sign_blob
     from gbcommon.catalogue.steprelease import build_step_release_record
+    from gbcommon.catalogue.steptemplate import IMAGE_REF_TOKEN
 
     repo = Path(repo_root)
     definition, _previous_version, tag = _run_check(repo, step_dir)
@@ -650,10 +658,19 @@ def release(repo_root, step_dir, key, out, source):
             _fail("no --source given and the repo has no origin remote")
         source = _git(repo, "remote", "get-url", "origin")
     try:
-        record = build_step_release_record(repo, step_dir, commit, source=source)
+        record = build_step_release_record(
+            repo,
+            step_dir,
+            commit,
+            source=source,
+            images=(image,) if image is not None else (),
+        )
         private_pem = Path(key).read_bytes()
     except ReleaseError as exc:
-        _fail(str(exc))
+        message = str(exc)
+        if image is None and IMAGE_REF_TOKEN in message:
+            message = f"{message}; pass --image <reference>@sha256:<64 hex characters>"
+        _fail(message)
     except OSError as exc:
         _fail(f"cannot read private key: {exc}")
     record_path = Path(out) / record.step / f"{record.version}.json"

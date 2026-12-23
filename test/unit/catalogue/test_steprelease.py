@@ -5,6 +5,8 @@
 """Tests for :mod:`gbcommon.catalogue.steprelease`."""
 
 import json
+import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -12,7 +14,8 @@ import yaml
 
 from gbcommon.catalogue.contenthash import step_content_hash
 from gbcommon.catalogue.contractdiff import Change, ContractDiff, Severity
-from gbcommon.catalogue.definition import StepDefinition, parse_definition
+from gbcommon.catalogue.definition import IOSpec, StepDefinition, parse_definition
+from gbcommon.catalogue.implementations import find_implementations
 from gbcommon.catalogue.release import ReleaseError
 from gbcommon.catalogue.signing import (
     SignatureError,
@@ -21,7 +24,11 @@ from gbcommon.catalogue.signing import (
 )
 from gbcommon.catalogue.steprelease import (
     STEP_RELEASE_SCHEMA,
+    ContractDescription,
+    ImplementationDescription,
+    StepDescription,
     StepReleaseRecord,
+    _description_mismatch,
     build_step_release_record,
     bump_of,
     check_bump,
@@ -38,6 +45,7 @@ from gbcommon.catalogue.steprelease import (
 
 _COMMIT = "0123456789abcdef0123456789abcdef01234567"
 _SOURCE = "https://git.example.com/acme/eval-steps"
+_IMAGE = "localhost:5001/acme/toy@sha256:" + "cd" * 32
 
 
 def _definition(
@@ -45,22 +53,23 @@ def _definition(
     major: int = 1,
     version: str | None = "1.0.0",
     limit_default: int = 0,
+    extra_field: bool = False,
 ) -> str:
     """Render a minimal valid definition.yaml."""
+    properties: dict = {
+        "limit": {
+            "type": "integer",
+            "description": "Instances per task.",
+            "default": limit_default,
+        }
+    }
+    if extra_field:
+        properties["batch"] = {"type": "integer", "description": "Batch size."}
     data: dict = {
         "name": name,
         "major": major,
         "description": "A test step.",
-        "config": {
-            "type": "object",
-            "properties": {
-                "limit": {
-                    "type": "integer",
-                    "description": "Instances per task.",
-                    "default": limit_default,
-                }
-            },
-        },
+        "config": {"type": "object", "properties": properties},
     }
     if version is not None:
         data["version"] = version
@@ -87,6 +96,96 @@ def _step(
     (root / directory / "main.py").write_text(implementation, encoding="utf-8")
 
 
+def _implementation(
+    root: Path,
+    directory: str,
+    implements: str = "eval/unitxt@1",
+    environments: dict | None = None,
+    requires: list | None = None,
+    template: bool = False,
+) -> None:
+    """Add an implementation directory to the step at ``root``.
+
+    The implementation carries the fields the description reads
+    (``implements``, ``environment_configs``,
+    ``requires_environment_variables``); a template one is written as a
+    ``step-template.yaml`` the record build renders.
+    """
+    impl = root / "eval/unitxt" / directory
+    impl.mkdir(parents=True, exist_ok=True)
+    data: dict = {"name": "unitxt", "implements": implements}
+    if environments is not None:
+        data["environment_configs"] = environments
+    if requires is not None:
+        data["requires_environment_variables"] = requires
+    name = "step-template.yaml" if template else "step.yaml"
+    (impl / name).write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+
+
+def _raw_implementation(root: Path, directory: str, text: str) -> Path:
+    """Write a ``step.yaml`` in ``directory`` verbatim; return its path."""
+    impl = root / "eval/unitxt" / directory
+    impl.mkdir(parents=True, exist_ok=True)
+    path = impl / "step.yaml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _definition_with_shared(shared_files: list[str]) -> str:
+    """Render a valid definition.yaml that declares ``shared_files``."""
+    data = yaml.safe_load(_definition())
+    data["shared_files"] = shared_files
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+def _impl(
+    directory: str,
+    environments: dict[str, tuple[str, ...]] | None = None,
+    requires: tuple[str, ...] = (),
+) -> ImplementationDescription:
+    """A minimal implementation description with a fixed ``dir``."""
+    return ImplementationDescription(
+        dir=directory,
+        environments=environments or {},
+        requires_environment_variables=requires,
+    )
+
+
+def _description(
+    implementations: tuple[ImplementationDescription, ...] = (),
+    config: dict | None = None,
+    inputs: dict[str, IOSpec] | None = None,
+    outputs: dict[str, IOSpec] | None = None,
+) -> StepDescription:
+    """The description of the step ``_definition`` and ``_implementation`` build.
+
+    The contract defaults to ``_definition``'s config schema and no inputs
+    or outputs; the parts can be overridden.
+    """
+    return StepDescription(
+        contract=ContractDescription(
+            config=config if config is not None else _definition_config(),
+            inputs=inputs or {},
+            outputs=outputs or {},
+        ),
+        implementations=implementations,
+    )
+
+
+def _definition_config() -> dict:
+    """The config schema ``_definition`` writes, as a parsed mapping."""
+    return {
+        "type": "object",
+        "properties": {
+            "limit": {
+                "type": "integer",
+                "description": "Instances per task.",
+                "default": 0,
+            }
+        },
+    }
+
+
 def _record(**overrides: object) -> StepReleaseRecord:
     """Build a valid step release record, with optional overrides."""
     data: dict = {
@@ -97,6 +196,7 @@ def _record(**overrides: object) -> StepReleaseRecord:
         "dir": "eval/unitxt",
         "content_hash": "sha256:" + "ab" * 32,
         "images": (),
+        "description": _description(),
     }
     data.update(overrides)
     return StepReleaseRecord(**data)  # type: ignore[arg-type]
@@ -118,9 +218,7 @@ def test_parse_version_rejects_bad(version: object) -> None:
         parse_version(version)
 
 
-@pytest.mark.parametrize(
-    "version", ["01.2.3", "1.02.3", "1.2.03", "00.0.1", "1.2.030"]
-)
+@pytest.mark.parametrize("version", ["01.2.3", "1.02.3", "1.2.03", "00.0.1", "1.2.030"])
 def test_parse_version_rejects_leading_zeros(version: str) -> None:
     # A version has exactly one spelling: "01.2.3" must not parse as an
     # alias of "1.2.3" that a string comparison or tag lookup could miss.
@@ -348,9 +446,7 @@ def test_record_canonical_json_is_deterministic() -> None:
         ({"images": ("ubuntu:latest",)}, "images:"),
     ],
 )
-def test_record_from_json_rejects_bad_fields(
-    overrides: dict, match: str
-) -> None:
+def test_record_from_json_rejects_bad_fields(overrides: dict, match: str) -> None:
     record = _record(**overrides)
     with pytest.raises(ReleaseError, match=match):
         StepReleaseRecord.from_json(record.to_canonical_json())
@@ -382,6 +478,125 @@ def test_record_from_json_rejects_bad_json() -> None:
         StepReleaseRecord.from_json(b"{nope")
     with pytest.raises(ReleaseError, match="not valid UTF-8"):
         StepReleaseRecord.from_json(b"\xff\xfe")
+
+
+def test_record_round_trips_the_description() -> None:
+    record = _record(
+        description=_description(
+            implementations=(
+                ImplementationDescription(
+                    dir="skypilot",
+                    environments={"Skypilot": ("slurm", "kubernetes")},
+                    requires_environment_variables=("CPU_PARTITION", "GPU_TYPE"),
+                ),
+            ),
+            inputs={"model": IOSpec(type="model", required=False, description="")},
+            outputs={
+                "results": IOSpec(
+                    type="dataset", required=True, description="The scores."
+                )
+            },
+        )
+    )
+    parsed = StepReleaseRecord.from_json(record.to_canonical_json())
+    assert parsed == record
+
+
+def test_record_from_json_rejects_missing_description() -> None:
+    data = json.loads(_record().to_canonical_json())
+    del data["description"]
+    with pytest.raises(ReleaseError, match="missing key 'description'"):
+        StepReleaseRecord.from_json(json.dumps(data).encode("utf-8"))
+
+
+def _full_description_json() -> dict:
+    """The JSON object form of a description with one implementation."""
+    return json.loads(
+        _record(
+            description=_description(
+                implementations=(
+                    ImplementationDescription(
+                        dir="skypilot",
+                        environments={"Skypilot": ("slurm",)},
+                        requires_environment_variables=("GPU_TYPE",),
+                    ),
+                ),
+                inputs={"model": IOSpec(type="model")},
+            )
+        ).to_canonical_json()
+    )["description"]
+
+
+@pytest.mark.parametrize(
+    "mutate,match",
+    [
+        (lambda d: d.__setitem__("contract", "x"), "description.contract:"),
+        (lambda d: d.__setitem__("extra", 1), "unknown key 'extra'"),
+        (lambda d: d.pop("implementations"), "missing key 'implementations'"),
+        (lambda d: d["contract"].__setitem__("config", "x"), "contract.config:"),
+        (lambda d: d["contract"].pop("inputs"), "missing key 'inputs'"),
+        (lambda d: d["contract"]["inputs"].__setitem__("model", "x"), "inputs.model:"),
+        (
+            lambda d: d["contract"]["inputs"]["model"].__setitem__("type", "wand"),
+            "inputs.model.type:",
+        ),
+        (
+            lambda d: d["contract"]["inputs"]["model"].__setitem__("required", "yes"),
+            "inputs.model.required:",
+        ),
+        (
+            lambda d: d["contract"]["inputs"]["model"].__setitem__("extra", 1),
+            "unknown key 'extra'",
+        ),
+        (lambda d: d.__setitem__("implementations", "x"), "implementations:"),
+        # The list holds one implementation, so the appended entry is the
+        # second: the parser names its index, 1.
+        (lambda d: d["implementations"].append("x"), "implementations\\[1\\]:"),
+        (
+            lambda d: d["implementations"][0].pop("dir"),
+            "missing key 'dir'",
+        ),
+        (
+            lambda d: d["implementations"][0].__setitem__("dir", "a/b"),
+            "implementations\\[0\\].dir:",
+        ),
+        (
+            lambda d: d["implementations"][0].__setitem__("environments", "x"),
+            "must map class names to lists of strings",
+        ),
+        (
+            lambda d: d["implementations"][0]["environments"].__setitem__(
+                "Skypilot", "slurm"
+            ),
+            "must map class names to lists of strings",
+        ),
+        (
+            lambda d: d["implementations"][0]["environments"].__setitem__(
+                "Skypilot", ["slurm", 1]
+            ),
+            "must map class names to lists of strings",
+        ),
+        (
+            lambda d: d["implementations"][0].__setitem__(
+                "requires_environment_variables", "GPU_TYPE"
+            ),
+            "requires_environment_variables:",
+        ),
+        (
+            lambda d: d["implementations"][0].__setitem__(
+                "requires_environment_variables", ["GPU_TYPE", 1]
+            ),
+            "requires_environment_variables:",
+        ),
+    ],
+)
+def test_record_from_json_rejects_malformed_descriptions(mutate, match: str) -> None:
+    description = _full_description_json()
+    mutate(description)
+    data = json.loads(_record().to_canonical_json())
+    data["description"] = description
+    with pytest.raises(ReleaseError, match=match):
+        StepReleaseRecord.from_json(json.dumps(data).encode("utf-8"))
 
 
 # ---------------------------------------------------------------------------
@@ -443,9 +658,7 @@ def test_find_definition_file_rejects_backslash_and_colon(step_dir: str) -> None
         ({"dir": ":(glob)eval"}, "dir:"),
     ],
 )
-def test_record_from_json_rejects_bad_step_dirs(
-    overrides: dict, match: str
-) -> None:
+def test_record_from_json_rejects_bad_step_dirs(overrides: dict, match: str) -> None:
     record = _record(**overrides)
     with pytest.raises(ReleaseError, match=match):
         StepReleaseRecord.from_json(record.to_canonical_json())
@@ -453,12 +666,13 @@ def test_record_from_json_rejects_bad_step_dirs(
 
 def test_build_step_release_record(tmp_path: Path) -> None:
     _step(tmp_path)
-    record = build_step_release_record(
-        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
-    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
     expected = step_content_hash(tmp_path, "eval/unitxt", (), ())
     assert record == _record(
-        version="1.0.0", content_hash=expected, images=()
+        version="1.0.0",
+        content_hash=expected,
+        images=(),
+        description=_description(),
     )
 
 
@@ -485,19 +699,172 @@ def test_build_step_release_record_canonicalises_source(tmp_path: Path) -> None:
     assert record.source == _SOURCE
 
 
+# ---------------------------------------------------------------------------
+# the description
+# ---------------------------------------------------------------------------
+
+
+def test_build_describes_the_implementations_sorted(tmp_path: Path) -> None:
+    _step(tmp_path)
+    _implementation(
+        tmp_path,
+        "skypilot",
+        environments={"Skypilot": {"subtypes": ["slurm", "kubernetes"]}},
+        requires=["GPU_TYPE", "CPU_PARTITION"],
+    )
+    _implementation(tmp_path, "bash", environments={"Bash": None})
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    assert record.description == _description(
+        implementations=(
+            ImplementationDescription(
+                dir="bash",
+                environments={"Bash": ()},
+                requires_environment_variables=(),
+            ),
+            ImplementationDescription(
+                dir="skypilot",
+                environments={"Skypilot": ("slurm", "kubernetes")},
+                requires_environment_variables=("CPU_PARTITION", "GPU_TYPE"),
+            ),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "entry,expected",
+    [
+        (None, ()),  # a null class entry
+        ({}, ()),  # an entry with no subtypes
+        ({"subtypes": []}, ()),  # an empty subtypes list
+        ({"subtypes": "kubernetes"}, ("kubernetes",)),  # a scalar
+        ({"subtypes": ["aws", "kubernetes"]}, ("aws", "kubernetes")),
+    ],
+)
+def test_build_reads_subtypes_as_declared(
+    tmp_path: Path, entry: object, expected: tuple
+) -> None:
+    _step(tmp_path)
+    _implementation(tmp_path, "impl", environments={"Skypilot": entry})
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    (implementation,) = record.description.implementations
+    assert implementation.environments == {"Skypilot": expected}
+
+
+def test_build_reads_requires_environment_variables_sorted(tmp_path: Path) -> None:
+    _step(tmp_path)
+    _implementation(tmp_path, "a", requires=["B", "A"])
+    _implementation(tmp_path, "b")
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    assert [
+        (impl.dir, impl.requires_environment_variables)
+        for impl in record.description.implementations
+    ] == [("a", ("A", "B")), ("b", ())]
+
+
+def test_build_describes_a_template_only_implementation(tmp_path: Path) -> None:
+    _step(tmp_path)
+    _implementation(
+        tmp_path,
+        "tpl",
+        environments={"Skypilot": {"subtypes": ["slurm"]}},
+        requires=["GPU_TYPE"],
+        template=True,
+    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    assert record.description.implementations == (
+        ImplementationDescription(
+            dir="tpl",
+            environments={"Skypilot": ("slurm",)},
+            requires_environment_variables=("GPU_TYPE",),
+        ),
+    )
+
+
+def test_build_renders_a_template_with_the_declared_image(tmp_path: Path) -> None:
+    _step(tmp_path)
+    template = tmp_path / "eval/unitxt/tpl/step-template.yaml"
+    template.parent.mkdir(parents=True)
+    template.write_text(
+        "name: unitxt\n"
+        "implements: eval/unitxt@1\n"
+        "environment_configs:\n"
+        "  Skypilot:\n"
+        "    subtypes:\n"
+        "      - slurm\n"
+        f"docker:\n  image: ${{IMAGE_REF}}\n",
+        encoding="utf-8",
+    )
+    record = build_step_release_record(
+        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE, images=(_IMAGE,)
+    )
+    assert record.description.implementations == (
+        ImplementationDescription(
+            dir="tpl",
+            environments={"Skypilot": ("slurm",)},
+            requires_environment_variables=(),
+        ),
+    )
+
+
+def test_build_refuses_a_template_that_cannot_be_rendered(
+    tmp_path: Path,
+) -> None:
+    _step(tmp_path)
+    template = tmp_path / "eval/unitxt/tpl/step-template.yaml"
+    template.parent.mkdir(parents=True)
+    # The template needs an image reference, but the step declares none.
+    template.write_text(
+        "name: unitxt\n"
+        "implements: eval/unitxt@1\n"
+        f"docker:\n  image: ${{IMAGE_REF}}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ReleaseError, match="step-template.yaml"):
+        build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+
+
+@pytest.mark.parametrize(
+    "directory,implements",
+    [
+        ("other-step", "eval/other@1"),
+        ("other-major", "eval/unitxt@2"),
+    ],
+)
+def test_build_lists_no_implementation_of_another_step(
+    tmp_path: Path, directory: str, implements: str
+) -> None:
+    _step(tmp_path)
+    _implementation(tmp_path, directory, implements=implements)
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    assert record.description.implementations == ()
+
+
+def test_build_prefers_a_step_yaml_over_a_template_beside_it(
+    tmp_path: Path,
+) -> None:
+    _step(tmp_path)
+    # The directory holds both forms: the step.yaml (naming another step)
+    # is read and the template (naming this one) is ignored.
+    _implementation(tmp_path, "both", implements="eval/other@1")
+    _implementation(
+        tmp_path,
+        "both",
+        environments={"Skypilot": {"subtypes": ["slurm"]}},
+        template=True,
+    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    assert record.description.implementations == ()
+
+
 def test_verify_step_tree_matches(tmp_path: Path) -> None:
     _step(tmp_path)
-    record = build_step_release_record(
-        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
-    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
     verify_step_tree(tmp_path, record)
 
 
 def test_verify_step_tree_refuses_tampered_tree(tmp_path: Path) -> None:
     _step(tmp_path)
-    record = build_step_release_record(
-        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
-    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
     (tmp_path / "eval/unitxt" / "main.py").write_text(
         "print('tampered')\n", encoding="utf-8"
     )
@@ -507,19 +874,130 @@ def test_verify_step_tree_refuses_tampered_tree(tmp_path: Path) -> None:
 
 def test_verify_step_tree_refuses_other_version(tmp_path: Path) -> None:
     _step(tmp_path)
-    record = build_step_release_record(
-        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
-    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
     _step(tmp_path, definition=_definition(version="1.0.1"))
     with pytest.raises(ReleaseError, match="names version"):
         verify_step_tree(tmp_path, record)
 
 
+def test_verify_step_tree_accepts_a_described_step(tmp_path: Path) -> None:
+    _step(tmp_path)
+    _implementation(
+        tmp_path,
+        "skypilot",
+        environments={"Skypilot": {"subtypes": ["slurm"]}},
+        requires=["GPU_TYPE"],
+    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    verify_step_tree(tmp_path, record)
+
+
+def test_verify_step_tree_refuses_an_added_implementation(tmp_path: Path) -> None:
+    _step(tmp_path)
+    _implementation(
+        tmp_path, "skypilot", environments={"Skypilot": {"subtypes": ["slurm"]}}
+    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    _implementation(tmp_path, "bash", environments={"Bash": None})
+    with pytest.raises(ReleaseError) as excinfo:
+        verify_step_tree(tmp_path, record)
+    message = str(excinfo.value)
+    assert message.startswith("step description mismatch for step eval/unitxt")
+    assert "the tree has an implementation the record does not list: 'bash'" in message
+
+
+def test_verify_step_tree_refuses_a_removed_implementation(tmp_path: Path) -> None:
+    _step(tmp_path)
+    _implementation(
+        tmp_path, "skypilot", environments={"Skypilot": {"subtypes": ["slurm"]}}
+    )
+    _implementation(tmp_path, "bash", environments={"Bash": None})
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    shutil.rmtree(tmp_path / "eval/unitxt/bash")
+    with pytest.raises(ReleaseError) as excinfo:
+        verify_step_tree(tmp_path, record)
+    message = str(excinfo.value)
+    assert message.startswith("step description mismatch for step eval/unitxt")
+    assert "the record lists an implementation the tree lacks: 'bash'" in message
+
+
+def test_verify_step_tree_refuses_a_changed_environment(tmp_path: Path) -> None:
+    _step(tmp_path)
+    _implementation(
+        tmp_path, "skypilot", environments={"Skypilot": {"subtypes": ["slurm"]}}
+    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    _implementation(
+        tmp_path,
+        "skypilot",
+        environments={"Skypilot": {"subtypes": ["slurm", "kubernetes"]}},
+    )
+    with pytest.raises(ReleaseError) as excinfo:
+        verify_step_tree(tmp_path, record)
+    message = str(excinfo.value)
+    assert message.startswith("step description mismatch for step eval/unitxt")
+    assert "implementation 'skypilot' declares different environments" in message
+    assert "the record says {Skypilot: [slurm]}" in message
+    assert "the tree says {Skypilot: [slurm, kubernetes]}" in message
+
+
+def test_verify_step_tree_names_both_sides_of_a_subtype_mismatch(
+    tmp_path: Path,
+) -> None:
+    _step(tmp_path)
+    _implementation(
+        tmp_path,
+        "multi",
+        environments={"K8s": None, "Skypilot": {"subtypes": ["slurm"]}},
+    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    _implementation(
+        tmp_path,
+        "multi",
+        environments={
+            "K8s": {"subtypes": ["gated"]},
+            "Skypilot": {"subtypes": ["aws"]},
+        },
+    )
+    with pytest.raises(ReleaseError) as excinfo:
+        verify_step_tree(tmp_path, record)
+    message = str(excinfo.value)
+    assert message.startswith("step description mismatch for step eval/unitxt")
+    # Both sides are rendered in full, classes sorted, so the reader sees
+    # every class and subtype that differs.
+    assert "the record says {K8s: [], Skypilot: [slurm]}" in message
+    assert "the tree says {K8s: [gated], Skypilot: [aws]}" in message
+
+
+def test_verify_step_tree_refuses_changed_variables(tmp_path: Path) -> None:
+    _step(tmp_path)
+    _implementation(tmp_path, "skypilot", requires=["GPU_TYPE"])
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    _implementation(tmp_path, "skypilot", requires=["GPU_TYPE", "CPU_PARTITION"])
+    with pytest.raises(ReleaseError) as excinfo:
+        verify_step_tree(tmp_path, record)
+    message = str(excinfo.value)
+    assert message.startswith("step description mismatch for step eval/unitxt")
+    assert (
+        "implementation 'skypilot' requires different environment variables" in message
+    )
+
+
+def test_verify_step_tree_refuses_a_changed_contract(tmp_path: Path) -> None:
+    _step(tmp_path)
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    _step(tmp_path, definition=_definition(version="1.0.0", extra_field=True))
+    with pytest.raises(ReleaseError) as excinfo:
+        verify_step_tree(tmp_path, record)
+    message = str(excinfo.value)
+    assert message.startswith("step description mismatch for step eval/unitxt")
+    assert "the contract differs" in message
+    assert "adds optional config field `batch`" in message
+
+
 def test_sign_and_verify_step_release(tmp_path: Path) -> None:
     _step(tmp_path)
-    record = build_step_release_record(
-        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
-    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
     private, public = tmp_path / "k.pem", tmp_path / "k.pub"
     generate_keypair(private, public)
     signature = sign_step_release(record, private.read_bytes())
@@ -531,9 +1009,7 @@ def test_sign_and_verify_step_release(tmp_path: Path) -> None:
 
 def test_verify_step_release_refuses_wrong_key(tmp_path: Path) -> None:
     _step(tmp_path)
-    record = build_step_release_record(
-        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
-    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
     private, public = tmp_path / "k.pem", tmp_path / "k.pub"
     other_private, other_public = tmp_path / "o.pem", tmp_path / "o.pub"
     generate_keypair(private, public)
@@ -547,9 +1023,7 @@ def test_verify_step_release_refuses_wrong_key(tmp_path: Path) -> None:
 
 def test_verify_step_release_refuses_tampered_record(tmp_path: Path) -> None:
     _step(tmp_path)
-    record = build_step_release_record(
-        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
-    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
     private, public = tmp_path / "k.pem", tmp_path / "k.pub"
     generate_keypair(private, public)
     signature = sign_step_release(record, private.read_bytes())
@@ -568,9 +1042,7 @@ def test_verify_step_release_requires_the_canonical_form(tmp_path: Path) -> None
     two byte-different spellings of one record must never both be accepted.
     """
     _step(tmp_path)
-    record = build_step_release_record(
-        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE
-    )
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
     private, public = tmp_path / "k.pem", tmp_path / "k.pub"
     generate_keypair(private, public)
     malleable = json.dumps(
@@ -593,3 +1065,369 @@ def test_definition_from_yaml_rejects_bad_yaml() -> None:
         definition_from_yaml("name: [unclosed\n", "tag:x")
     with pytest.raises(ReleaseError, match="unknown key"):
         definition_from_yaml("name: 1\nextra: x\n", "tag:x")
+
+
+# ---------------------------------------------------------------------------
+# implementation order (duplicates and sorting)
+# ---------------------------------------------------------------------------
+
+
+def test_record_from_json_rejects_duplicate_implementation_dirs() -> None:
+    implementation = _impl("bash")
+    record = _record(
+        description=_description(implementations=(implementation, implementation))
+    )
+    with pytest.raises(
+        ReleaseError,
+        match=r"implementations\[1\]\.dir: must come after 'bash' "
+        r"\(sorted by dir, no duplicates\)",
+    ):
+        StepReleaseRecord.from_json(record.to_canonical_json())
+
+
+def test_record_from_json_rejects_reversed_implementation_dirs() -> None:
+    record = _record(
+        description=_description(
+            implementations=(_impl("skypilot"), _impl("bash")),
+        )
+    )
+    with pytest.raises(
+        ReleaseError,
+        match=r"implementations\[1\]\.dir: must come after 'skypilot'",
+    ):
+        StepReleaseRecord.from_json(record.to_canonical_json())
+
+
+def test_description_mismatch_reports_a_duplicate_dir() -> None:
+    actual = _description(implementations=(_impl("bash"), _impl("skypilot")))
+    recorded = _description(implementations=(_impl("bash"), _impl("bash")))
+    mismatch = _description_mismatch(recorded, actual)
+    assert mismatch is not None
+    assert "lists implementation 'bash' more than once" in mismatch
+
+
+def test_description_mismatch_reports_a_different_order() -> None:
+    actual = _description(implementations=(_impl("bash"), _impl("skypilot")))
+    recorded = _description(implementations=(_impl("skypilot"), _impl("bash")))
+    mismatch = _description_mismatch(recorded, actual)
+    assert mismatch is not None
+    assert "different order" in mismatch
+    assert "['skypilot', 'bash']" in mismatch
+    assert "['bash', 'skypilot']" in mismatch
+
+
+def test_build_sorts_implementations_by_dir(tmp_path: Path) -> None:
+    _step(tmp_path)
+    # Created out of order on purpose: the description must be sorted by dir.
+    _implementation(tmp_path, "zulu")
+    _implementation(tmp_path, "alpha")
+    _implementation(tmp_path, "mike")
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    assert [impl.dir for impl in record.description.implementations] == [
+        "alpha",
+        "mike",
+        "zulu",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# an implementation the record cannot describe
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text,match",
+    [
+        (
+            "name: unitxt\nimplements: eval/unitxt@1\nenvironment_configs: nope\n",
+            "environment_configs: must be a mapping",
+        ),
+        (
+            "name: unitxt\nimplements: eval/unitxt@1\n"
+            "environment_configs:\n  1: {}\n",
+            "class name 1 must be a non-empty string",
+        ),
+        (
+            "name: unitxt\nimplements: eval/unitxt@1\n"
+            "environment_configs:\n  Skypilot:\n    subtypes: 5\n",
+            "subtypes: must be absent, null, a string, or a list of strings",
+        ),
+        (
+            "name: unitxt\nimplements: eval/unitxt@1\n"
+            "environment_configs:\n  Skypilot:\n    subtypes: [slurm, 1]\n",
+            "subtypes: must be absent, null, a string, or a list of strings",
+        ),
+        (
+            "name: unitxt\nimplements: eval/unitxt@1\n"
+            "environment_configs:\n  Skypilot: kubernetes\n",
+            "environment_configs\\['Skypilot'\\]: must be a mapping or null",
+        ),
+        (
+            "name: unitxt\nimplements: eval/unitxt@1\n"
+            "requires_environment_variables: GPU_TYPE\n",
+            "requires_environment_variables: must be a list of strings",
+        ),
+        (
+            "name: unitxt\nimplements: eval/unitxt@1\n"
+            "requires_environment_variables: [GPU_TYPE, 1]\n",
+            "requires_environment_variables: must be a list of strings",
+        ),
+    ],
+)
+def test_build_refuses_an_implementation_it_cannot_describe(
+    tmp_path: Path, text: str, match: str
+) -> None:
+    _step(tmp_path)
+    path = _raw_implementation(tmp_path, "impl", text)
+    with pytest.raises(ReleaseError, match=match) as excinfo:
+        build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    assert str(path) in str(excinfo.value)
+
+
+def test_build_refuses_a_directory_name_the_record_cannot_hold(
+    tmp_path: Path,
+) -> None:
+    _step(tmp_path)
+    _raw_implementation(
+        tmp_path, "bad\\name", "name: unitxt\nimplements: eval/unitxt@1\n"
+    )
+    with pytest.raises(ReleaseError) as excinfo:
+        build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    assert repr("bad\\name") in str(excinfo.value)
+
+
+_DATE_DEFINITION = """\
+name: eval/unitxt
+major: 1
+version: 1.0.0
+description: A test step.
+config:
+  type: object
+  properties:
+    since:
+      type: string
+      description: The start date.
+      default: 2024-01-01
+"""
+
+_INFINITY_DEFINITION = """\
+name: eval/unitxt
+major: 1
+version: 1.0.0
+description: A test step.
+config:
+  type: object
+  properties:
+    ratio:
+      type: number
+      description: A ratio.
+      default: .inf
+"""
+
+_NON_STRING_KEY_DEFINITION = """\
+name: eval/unitxt
+major: 1
+version: 1.0.0
+description: A test step.
+config:
+  type: object
+  properties:
+    labels:
+      type: object
+      description: Labels.
+      default:
+        1: one
+"""
+
+
+@pytest.mark.parametrize(
+    "definition,match",
+    [
+        (
+            _DATE_DEFINITION,
+            r"step eval/unitxt: config\.properties\.since\.default holds a "
+            r"date; quote it so that it is a string",
+        ),
+        (
+            _INFINITY_DEFINITION,
+            r"step eval/unitxt: config\.properties\.ratio\.default holds a "
+            r"non-finite number",
+        ),
+        (
+            _NON_STRING_KEY_DEFINITION,
+            r"step eval/unitxt: config\.properties\.labels\.default holds a "
+            r"key that is not a string",
+        ),
+    ],
+)
+def test_build_refuses_a_contract_value_that_is_not_json(
+    tmp_path: Path, definition: str, match: str
+) -> None:
+    _step(tmp_path, definition=definition)
+    with pytest.raises(ReleaseError, match=match):
+        build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+
+
+# ---------------------------------------------------------------------------
+# an unusable step.yaml
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "name: [unclosed\n",  # invalid YAML
+        "- one\n- two\n",  # a mapping is required
+    ],
+)
+def test_build_refuses_an_unusable_step_yaml(tmp_path: Path, text: str) -> None:
+    _step(tmp_path)
+    path = _raw_implementation(tmp_path, "broken", text)
+    with pytest.raises(ReleaseError) as excinfo:
+        build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    assert str(path) in str(excinfo.value)
+
+
+def test_build_refuses_a_step_yaml_that_is_not_utf8(tmp_path: Path) -> None:
+    _step(tmp_path)
+    impl = tmp_path / "eval/unitxt/broken"
+    impl.mkdir(parents=True)
+    path = impl / "step.yaml"
+    path.write_bytes(b"\xff\xfenot utf-8")
+    with pytest.raises(ReleaseError) as excinfo:
+        build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    assert str(path) in str(excinfo.value)
+
+
+def test_find_implementations_skips_an_unusable_step_yaml(tmp_path: Path) -> None:
+    _step(tmp_path)
+    _raw_implementation(tmp_path, "broken", "name: [unclosed\n")
+    assert find_implementations(tmp_path / "eval/unitxt", "eval/unitxt@1") == []
+
+
+def test_find_implementations_reports_an_unusable_step_yaml(tmp_path: Path) -> None:
+    _step(tmp_path)
+    path = _raw_implementation(tmp_path, "broken", "name: [unclosed\n")
+    messages: list[str] = []
+    found = find_implementations(
+        tmp_path / "eval/unitxt", "eval/unitxt@1", on_unreadable=messages.append
+    )
+    assert found == []
+    assert len(messages) == 1
+    assert str(path) in messages[0]
+
+
+def test_find_implementations_does_not_report_another_step(tmp_path: Path) -> None:
+    _step(tmp_path)
+    _implementation(tmp_path, "other", implements="eval/other@1")
+    messages: list[str] = []
+    found = find_implementations(
+        tmp_path / "eval/unitxt", "eval/unitxt@1", on_unreadable=messages.append
+    )
+    assert found == []
+    assert messages == []
+
+
+# ---------------------------------------------------------------------------
+# images
+# ---------------------------------------------------------------------------
+
+_OTHER_IMAGE = "localhost:5001/acme/other@sha256:" + "ef" * 32
+
+
+def test_build_rejects_a_malformed_image(tmp_path: Path) -> None:
+    _step(tmp_path)
+    with pytest.raises(ReleaseError, match=r"@sha256:<64 lowercase hex"):
+        build_step_release_record(
+            tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE, images=("ubuntu:latest",)
+        )
+
+
+def test_build_carries_the_image_and_verification_covers_it(tmp_path: Path) -> None:
+    _step(tmp_path)
+    template = tmp_path / "eval/unitxt/tpl/step-template.yaml"
+    template.parent.mkdir(parents=True)
+    template.write_text(
+        "name: unitxt\n"
+        "implements: eval/unitxt@1\n"
+        f"docker:\n  image: ${{IMAGE_REF}}\n",
+        encoding="utf-8",
+    )
+    private, public = tmp_path / "k.pem", tmp_path / "k.pub"
+    generate_keypair(private, public)
+    record = build_step_release_record(
+        tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE, images=(_IMAGE,)
+    )
+    assert record.images == (_IMAGE,)
+    signature = sign_step_release(record, private.read_bytes())
+    verify_step_release(
+        record.to_canonical_json(), signature, public.read_bytes(), tmp_path
+    )
+
+    # A different image in the record is a different release: verification
+    # renders with the record's images and the content hash covers them.
+    changed = replace(record, images=(_OTHER_IMAGE,))
+    changed_signature = sign_step_release(changed, private.read_bytes())
+    with pytest.raises(ReleaseError, match="content hash mismatch"):
+        verify_step_release(
+            changed.to_canonical_json(),
+            changed_signature,
+            public.read_bytes(),
+            tmp_path,
+        )
+
+
+# ---------------------------------------------------------------------------
+# template includes
+# ---------------------------------------------------------------------------
+
+
+def _include_template(tmp_path: Path, include: str) -> Path:
+    """Write a renderable template whose block scalar includes ``include``."""
+    template = tmp_path / "eval/unitxt/tpl/step-template.yaml"
+    template.parent.mkdir(parents=True)
+    template.write_text(
+        "name: unitxt\n"
+        "implements: eval/unitxt@1\n"
+        "notes: |\n"
+        f"  {{#- gb-include {include} -#}}\n",
+        encoding="utf-8",
+    )
+    return template
+
+
+def test_build_allows_an_include_inside_the_step_directory(tmp_path: Path) -> None:
+    _step(tmp_path)
+    template = _include_template(tmp_path, "helper.txt")
+    (template.parent / "helper.txt").write_text("hello\n", encoding="utf-8")
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    assert [impl.dir for impl in record.description.implementations] == ["tpl"]
+
+
+def test_build_allows_an_include_listed_in_shared_files(tmp_path: Path) -> None:
+    _step(
+        tmp_path,
+        definition=_definition_with_shared(["common/helper.txt"]),
+    )
+    template = _include_template(tmp_path, "../../../common/helper.txt")
+    shared = tmp_path / "common" / "helper.txt"
+    shared.parent.mkdir(parents=True)
+    shared.write_text("hello\n", encoding="utf-8")
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    assert [impl.dir for impl in record.description.implementations] == ["tpl"]
+
+
+def test_build_refuses_an_include_not_covered_by_shared_files(
+    tmp_path: Path,
+) -> None:
+    _step(tmp_path)
+    template = _include_template(tmp_path, "../../../common/helper.txt")
+    shared = tmp_path / "common" / "helper.txt"
+    shared.parent.mkdir(parents=True)
+    shared.write_text("hello\n", encoding="utf-8")
+    with pytest.raises(ReleaseError) as excinfo:
+        build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    message = str(excinfo.value)
+    assert str(template) in message
+    assert "common/helper.txt" in message
+    assert "list it in shared_files" in message

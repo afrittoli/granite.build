@@ -146,6 +146,69 @@ def render_step_template(
     return data
 
 
+def included_files(path: Path, root: Optional[Path] = None) -> tuple[Path, ...]:
+    """Return the files a ``step-template.yaml`` includes, resolved.
+
+    The ``gb-include`` markers are parsed exactly as the render parses them,
+    and each path is resolved against the template as the render resolves
+    it.  The result is what a release must cover in its content: the files
+    the template's ``step.yaml`` is built from.
+
+    Args:
+        path: The ``step-template.yaml`` to read.
+        root: The tree the template's ``gb-include`` paths must resolve into,
+            after symlinks.  Defaults to the template's own directory, as in
+            :func:`render_step_template_text`.
+
+    Returns:
+        The resolved included files, in the order their markers appear.
+
+    Raises:
+        StepTemplateError: If an include line is malformed, names a file
+            outside ``root`` or a missing file, or a file is not valid UTF-8.
+            Every message names the offending file.
+        OSError: If a file cannot be read.
+    """
+    template = Path(path)
+    resolved_root = (
+        Path(root).resolve() if root is not None else template.parent.resolve()
+    )
+    included: List[Path] = []
+    for number, line in enumerate(_read(template).splitlines(keepends=True), start=1):
+        if not _ATTEMPT.search(line):
+            continue
+        where = f"{template}:{number}"
+        marker = _include_marker(line, where)
+        included.append(_include_target(marker["path"], template, resolved_root, where))
+    return tuple(included)
+
+
+def _include_marker(line: str, where: str) -> "re.Match[str]":
+    """Parse a ``gb-include`` line, refusing a malformed marker.
+
+    Args:
+        line: The source line that holds the marker.
+        where: ``"<template>:<line>"``, for the error message.
+
+    Returns:
+        The marker match, whose ``indent`` and ``path`` groups describe it.
+
+    Raises:
+        StepTemplateError: If the line is not a well-formed include marker.
+    """
+    # Trailing whitespace and a CRLF ending are invisible; leading tabs
+    # are not stripped, so they are still refused.
+    marker = _MARKER.match(line.rstrip())
+    if marker is None:
+        raise StepTemplateError(
+            f"{where}: malformed gb-include line "
+            f"{line.rstrip(chr(13) + chr(10))!r}; write it as "
+            "`{#- gb-include <path> -#}` on a line of its own, indented "
+            "with spaces"
+        )
+    return marker
+
+
 def _expand_includes(template: Path, root: Path) -> str:
     """Return ``template``'s text with its ``gb-include`` lines expanded.
 
@@ -170,16 +233,7 @@ def _expand_includes(template: Path, root: Path) -> str:
             out.append(line)
             continue
         where = f"{template}:{number}"
-        # Trailing whitespace and a CRLF ending are invisible; leading tabs
-        # are not stripped, so they are still refused.
-        marker = _MARKER.match(line.rstrip())
-        if marker is None:
-            raise StepTemplateError(
-                f"{where}: malformed gb-include line "
-                f"{line.rstrip(chr(13) + chr(10))!r}; write it as "
-                "`{#- gb-include <path> -#}` on a line of its own, indented "
-                "with spaces"
-            )
+        marker = _include_marker(line, where)
         target = _include_target(marker["path"], template, root, where)
         body = _read(target).splitlines()
         if any(_ATTEMPT.search(inner) for inner in body):

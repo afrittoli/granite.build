@@ -26,6 +26,7 @@ import yaml
 from gbcommon.catalogue.steptemplate import (
     StepTemplateError,
     image_ref_for,
+    included_files,
     render_step_template,
     render_step_template_text,
 )
@@ -140,6 +141,14 @@ def test_image_ref_for_requires_exactly_one_image():
     assert image_ref_for([]) is None
     assert image_ref_for(("one",)) == "one"
     assert image_ref_for(("one", "two")) is None
+
+
+def test_included_files_returns_the_resolved_targets(tmp_path):
+    root = _bfcl_catalogue(tmp_path)
+    template = root / "eval" / "bfcl" / "skypilot" / "step-template.yaml"
+    assert included_files(template, root=root) == (
+        (root / "eval" / "shared" / "output_dir.j2").resolve(),
+    )
 
 
 def test_unresolvable_include_fails_naming_the_template(tmp_path):
