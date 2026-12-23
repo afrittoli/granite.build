@@ -77,7 +77,7 @@ def load_step_yaml(step_yaml: Path) -> Optional[dict[str, Any]]:
 
 def find_implementations(
     step_dir: Path,
-    implements: str,
+    implements: Optional[str],
     root: Optional[Path] = None,
     images: Sequence[str] = (),
     on_broken_template: Optional[Callable[[str], None]] = None,
@@ -89,12 +89,13 @@ def find_implementations(
     every ``*/step-template.yaml`` whose directory holds no ``step.yaml``
     (a directory holding both is read from its ``step.yaml``; the template
     is ignored).  A candidate is kept when its ``implements`` equals
-    ``implements``.  The result is sorted by implementation directory.
+    ``implements``; with ``implements`` None every candidate is kept.  The
+    result is sorted by implementation directory.
 
     Args:
         step_dir: The step directory.
         implements: The step reference the implementations must name,
-            ``<name>@<major>``.
+            ``<name>@<major>``, or None to return every candidate.
         root: The tree a template's ``gb-include`` paths must resolve
             into; defaults to the template's own directory.
         images: The image references declared for the step; exactly one
@@ -139,7 +140,9 @@ def find_implementations(
                 if on_broken_template is not None:
                     on_broken_template(str(exc))
                 continue
-        if data is None or data.get("implements") != implements:
+        if data is None:
+            continue
+        if implements is not None and data.get("implements") != implements:
             continue
         found.append(Implementation(dir=impl_dir, data=data, template=template))
     return found

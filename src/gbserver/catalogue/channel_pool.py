@@ -15,8 +15,10 @@ space's subscription; the requested major and the recipe's requirement
 (CH-4) narrow the choice further, and a lock entry
 (:class:`~gbcommon.catalogue.lockfile.LockEntry`) pins it exactly — at a
 version the requirement, when the recipe states one for the reference,
-still admits.  The step tree of the release a lookup picks is fetched and
-its content hash verified before the hit is returned.
+still admits.  The release a lookup picks is the one the last refresh
+verified and stored: its signature and the content hash of its tree are
+checked again before the hit is returned, without the network.  A release
+that is not stored, or no longer verifies, is fetched and verified.
 """
 
 from dataclasses import dataclass
@@ -25,7 +27,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from gbcommon.catalogue.channel import ChannelError, load_channel_index
 from gbcommon.catalogue.lockfile import LockEntry
-from gbcommon.catalogue.steprelease import StepReleaseRecord
+from gbcommon.catalogue.signing import SignatureError
+from gbcommon.catalogue.steprelease import ReleaseError, StepReleaseRecord
 from gbserver.catalogue.channel_cache import (
     ADMITTED,
     WITHDRAWN,
@@ -35,12 +38,17 @@ from gbserver.catalogue.channel_cache import (
 from gbserver.catalogue.channel_fetch import (
     StepReleaseFetchError,
     fetch_step_release,
+    verify_stored_release,
 )
 from gbserver.catalogue.channels_config import SpaceChannel
 from gbserver.catalogue.errors import CatalogueError
-from gbserver.catalogue.semver_range import Range, parse_version
+from gbserver.catalogue.semver_range import Range
 from gbserver.catalogue.semver_range import parse as parse_range
-from gbserver.catalogue.store import CatalogueStore, fetch_uri
+from gbserver.catalogue.semver_range import parse_version
+from gbserver.catalogue.store import CatalogueStore, FetchError, fetch_uri
+from gbserver.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 
 def _requirement_range(channel: str, requirement: str) -> Range:
@@ -432,9 +440,11 @@ class ChannelPool:
         step: str,
         version: str,
     ) -> "Tuple[StepReleaseRecord, Path, str]":
-        """Fetch and verify the step release of one version.
+        """The verified step release of one version.
 
-        The release is read from the repository the channel's index
+        The release the last refresh verified and stored is used when it
+        still verifies against the index the space accepted; this reads no
+        network.  Otherwise the release is read from the repository the channel's index
         distributes the step from (or its ``records`` location), or — when
         git cannot be reached — from the distributions the index lists for
         the repository, in order.  Every copy is verified the same way,
@@ -463,6 +473,21 @@ class ChannelPool:
                 f"the channel repo carries no key for the signer of "
                 f"{repository.uri!r} ({repository.signer!r})",
             )
+        stored = self.cache.stored_release(channel, step, version)
+        if stored is not None:
+            try:
+                kept = verify_stored_release(
+                    stored, repository, step, version, pem, self._store
+                )
+                return kept.record, kept.tree, kept.location
+            except (FetchError, ReleaseError, SignatureError) as exc:
+                logger.warning(
+                    "channel %r: the stored release of %s %s is not used: %s",
+                    channel,
+                    step,
+                    version,
+                    exc,
+                )
         try:
             fetched = fetch_step_release(
                 repository, channel, step, version, pem, self._store

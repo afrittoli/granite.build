@@ -210,11 +210,11 @@ def test_an_unlistable_range_entry_does_not_abort_the_refresh(
 
     # The repository goes away again: the pinned list of the unchanged
     # commit is kept — the refresh does not narrow what the index offers
-    # because a listing failed (the admitted versions are held instead,
-    # their records no longer being verifiable, which is the usual rule).
+    # because a listing failed, and the admitted versions stay admitted on
+    # their stored releases.
     shutil.move(step.work, away)
     result = cache.refresh(accepted, [accepted])
-    assert result.versions[STEP] == {"1.0.0": HELD, "1.1.0": HELD}
+    assert result.versions[STEP] == {"1.0.0": ADMITTED, "1.1.0": ADMITTED}
     assert cache.pinned_offered(channel.name, commit) == {
         STEP: ["1.0.0", "1.1.0"],
         "eval/other": ["1.0.0"],

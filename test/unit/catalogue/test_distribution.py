@@ -228,24 +228,24 @@ def test_step_wheel_is_byte_identical(tmp_path: Path) -> None:
         assert "gb_step_acme_eval_toy/tree/eval/toy/run.sh" in names
         assert (
             stat.S_IMODE(
-                archive.getinfo("gb_step_acme_eval_toy/tree/eval/toy/run.sh")
-                .external_attr
+                archive.getinfo(
+                    "gb_step_acme_eval_toy/tree/eval/toy/run.sh"
+                ).external_attr
                 >> 16
             )
             == 0o755
         )
         assert (
             stat.S_IMODE(
-                archive.getinfo("gb_step_acme_eval_toy/tree/eval/toy/main.py")
-                .external_attr
+                archive.getinfo(
+                    "gb_step_acme_eval_toy/tree/eval/toy/main.py"
+                ).external_attr
                 >> 16
             )
             == 0o644
         )
         assert archive.read("gb_step_acme_eval_toy/release.json") == record_json
-        assert (
-            archive.read("gb_step_acme_eval_toy/release.sig").decode() == signature
-        )
+        assert archive.read("gb_step_acme_eval_toy/release.sig").decode() == signature
 
 
 def test_step_wheel_metadata_and_record(tmp_path: Path) -> None:
@@ -421,9 +421,7 @@ def test_channel_packaging_excludes_the_offered_state(tmp_path: Path) -> None:
         ),
         mode="r:gz",
     ) as archive:
-        assert not any(
-            member.name == "offered.json" for member in archive.getmembers()
-        )
+        assert not any(member.name == "offered.json" for member in archive.getmembers())
 
 
 # ---------------------------------------------------------------------------
@@ -703,9 +701,7 @@ def test_channel_oci_round_trip(
     index = load_channel_index(tree)
     assert index.channel == _CHANNEL
     signature = (tree / "channel.yaml.sig").read_text(encoding="ascii").strip()
-    verify_channel_index(
-        index, signature, (tmp_path / "chan.pub").read_bytes()
-    )
+    verify_channel_index(index, signature, (tmp_path / "chan.pub").read_bytes())
     # The private key never travelled.
     assert not (tree / ".keys").exists()
 
@@ -941,3 +937,94 @@ def test_pull_refuses_plain_http_off_localhost(tmp_path: Path) -> None:
         pull_step_oci(
             "http://registry.example", "acme/eval-toy", "1.2.0", tmp_path / "pull"
         )
+
+
+# ---------------------------------------------------------------------------
+# Fixes from the channels review
+
+
+def test_unpack_wheel_refuses_a_name_the_hash_skips(tmp_path: Path) -> None:
+    """A wheel cannot carry a ``__pycache__`` or ``*.pyc`` the hash skips."""
+    repo = _step_repo(tmp_path)
+    _record, record_json, signature, _public = _release(repo, tmp_path)
+    wheel = build_step_wheel(repo, record_json, signature, _CHANNEL, tmp_path / "dist")
+    with zipfile.ZipFile(wheel, "a") as archive:
+        _zip_member(
+            archive,
+            "gb_step_acme_eval_toy/tree/eval/toy/__pycache__/helper.pyc",
+            b"\x00bytecode",
+            0o100644,
+        )
+    with pytest.raises(DistributionError, match="content hash skips"):
+        unpack_step_wheel(wheel, tmp_path / "dest")
+
+
+def test_extract_tree_tar_refuses_a_name_the_hash_skips(tmp_path: Path) -> None:
+    """An OCI tree layer cannot carry a name the content hash skips."""
+    data = _tree_tar([("eval/toy/__pycache__/helper.pyc", "file", b"\x00bytecode")])
+    with pytest.raises(DistributionError, match="content hash skips"):
+        distribution._extract_tree_tar(data, tmp_path / "dest")
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["127.0.0.1", "127.0.0.2", "0.0.0.0", "[::1]", "[::ffff:127.0.0.1]", "localhost."],
+)
+def test_a_remote_index_cannot_link_to_a_loopback_host(
+    tmp_path: Path, host: str
+) -> None:
+    """A download link is followed only when the configured base is loopback."""
+    with pytest.raises(DistributionError, match="loopback"):
+        distribution._download_wheel(
+            "https://index.example/simple/acme-eval-toy/",
+            f"https://{host}:9/acme_eval_toy-1.2.0-py3-none-any.whl",
+            tmp_path / "download",
+            "",
+            distribution.HttpAccess(),
+        )
+
+
+def test_an_error_does_not_echo_the_response_body(tmp_path: Path) -> None:
+    """An HTTP error names the status only, never the remote body."""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with PyPIServer(empty) as index:
+        with pytest.raises(DistributionError) as caught:
+            fetch_wheel(index.simple_url, "acme-eval-toy", "1.2.0", tmp_path / "d")
+    assert "HTTP 404" in str(caught.value)
+    assert "not found" not in str(caught.value)
+
+
+def test_validate_url_refuses_the_delete_character() -> None:
+    """The DEL character is a control character the URL policy refuses."""
+    with pytest.raises(DistributionError, match="control"):
+        distribution._validate_url("https://h/\x7fx")
+
+
+def test_channel_package_carries_only_the_channel_files(tmp_path: Path) -> None:
+    """A channel wheel carries the index, its signature, public keys and docs."""
+    root = _channel_repo(tmp_path)
+    (root / "signing.key").write_text("private key material\n", encoding="utf-8")
+    (root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (root / "README.md").write_text("readme\n", encoding="utf-8")
+    (root / "LICENSE").write_text("license\n", encoding="utf-8")
+
+    wheel = build_channel_wheel(root, _CHANNEL, "1.0.0", tmp_path / "dist")
+    with zipfile.ZipFile(wheel) as archive:
+        names = set(archive.namelist())
+    tree = "gb_channel_acme/tree/"
+    assert f"{tree}channel.yaml" in names
+    assert f"{tree}channel.yaml.sig" in names
+    assert f"{tree}keys/{'ab' * 32}.pem" in names
+    assert f"{tree}README.md" in names
+    assert f"{tree}LICENSE" in names
+    assert f"{tree}signing.key" not in names
+    assert f"{tree}.env" not in names
+
+
+def test_channel_package_refuses_a_private_key_in_keys(tmp_path: Path) -> None:
+    """A PEM under ``keys/`` that holds a private key is refused."""
+    root = _channel_repo(tmp_path)
+    (root / "keys" / "acme.pem").write_bytes((tmp_path / "chan.key").read_bytes())
+    with pytest.raises(DistributionError, match="private key"):
+        build_channel_wheel(root, _CHANNEL, "1.0.0", tmp_path / "dist")

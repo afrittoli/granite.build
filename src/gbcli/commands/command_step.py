@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, List, NoReturn
+from typing import TYPE_CHECKING, Dict, Iterator, List, NoReturn
 
 import click
 from tabulate import tabulate
@@ -27,6 +31,16 @@ from gbcli.utils.gbconstants import (
 )
 from gbcli.utils.gbcredentials import get_user_token
 from gbcli.utils.utils import render_plain, render_pretty, step_uri_notation
+
+# Fills ``${IMAGE_REF}`` where a check reads an implementation and the image
+# itself does not matter: no digest exists before the image is built.
+_CHECK_IMAGE = "check.invalid/image@sha256:" + "0" * 64
+
+if TYPE_CHECKING:
+    # Type-only: the catalogue modules are imported inside the commands so
+    # they never add to gb's startup cost.
+    from gbcommon.catalogue.definition import StepDefinition
+    from gbcommon.catalogue.steprelease import StepDescription
 
 
 @click.group("step")
@@ -433,19 +447,74 @@ def _git(repo: Path, *args: str) -> str:
     return done.stdout.strip()
 
 
+@contextmanager
+def _exported_commit(repo: Path, ref: str) -> Iterator[Path]:
+    """Export the tree at ``ref`` into a temporary directory.
+
+    The export holds exactly the committed files of ``ref``: no ignored or
+    untracked file, and no git metadata.  It is removed on exit.
+
+    Args:
+        repo: The git repository.
+        ref: The commit or tag to export.
+
+    Yields:
+        The temporary directory holding the exported tree.
+    """
+    destination = Path(tempfile.mkdtemp(prefix="gb-step-tree-"))
+    try:
+        _export_tree(repo, ref, destination)
+        yield destination
+    finally:
+        shutil.rmtree(destination, ignore_errors=True)
+
+
+def _export_tree(repo: Path, ref: str, destination: Path) -> None:
+    """Write the committed tree at ``ref`` into ``destination``.
+
+    The files are checked out through a temporary index, as a clone checks
+    them out, so the content hash matches the one a server computes.  The
+    author's own line-ending setting does not apply.  A symbolic link is
+    written as a link.  Exits with a one-line error when git fails.
+    """
+    with tempfile.TemporaryDirectory(prefix="gb-step-index-") as scratch:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        for args in (
+            ["read-tree", ref],
+            ["checkout-index", "--all", f"--prefix={destination.resolve()}/"],
+        ):
+            done = subprocess.run(
+                ["git", "-C", str(repo), "-c", "core.autocrlf=false", *args],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if done.returncode != 0:
+                detail = (done.stderr or done.stdout).strip() or "(no output)"
+                _fail(f"cannot read the tree at {ref} in {repo}: {detail}")
+
+
 def _previous_release(
-    repo: Path, step: str, step_dir: str
-) -> "tuple[str, object] | None":
-    """The highest previous release of ``step`` in ``repo``.
+    repo: Path, step: str, step_dir: str, major: int
+) -> "tuple[str, StepDefinition] | None":
+    """The previous release of ``step`` for a definition of ``major``.
+
+    The previous release is the highest release of the same major.  A new
+    major with no release yet is compared against the highest release of a
+    lower major, so a first release of the new major still enforces its
+    bump.  A release of a higher major is ignored, which lets an older
+    major keep receiving patch releases.
 
     Args:
         repo: The git repository.
         step: The step name.
         step_dir: The step's directory, where the tagged definition is read.
+        major: The major number of the definition being released.
 
     Returns:
-        ``(version, StepDefinition)`` of the highest ``<step>/v*`` tag, or
-        None when the step has no release yet.  The definition is read from
+        ``(version, StepDefinition)`` of the chosen release, or None when no
+        release at or below ``major`` exists.  The definition is read from
         the tag's tree.
 
     Exits with a one-line error when git fails or the tagged tree holds no
@@ -460,6 +529,8 @@ def _previous_release(
         parsed = parse_tag(tag)
         if parsed and parsed[0] == step:
             version = parsed[1]
+            if _version_key(version)[0] > major:
+                continue
             if not best_version or _version_key(version) > _version_key(best_version):
                 best_version, best_tag = version, tag
     if not best_tag:
@@ -477,7 +548,7 @@ def _version_key(version: str) -> "tuple[int, int, int]":
         _fail(str(exc))
 
 
-def _definition_at(repo: Path, tag: str, step_dir: str) -> object:
+def _definition_at(repo: Path, tag: str, step_dir: str) -> "StepDefinition":
     """Load a step's definition from a tagged tree.
 
     Args:
@@ -518,12 +589,136 @@ def _definition_at(repo: Path, tag: str, step_dir: str) -> object:
         _fail(str(exc))
 
 
-def _run_check(repo: Path, step_dir: str) -> "tuple[object, str, str]":
+def _implementation_target(data: dict, path: object) -> "tuple[str, int]":
+    """Return the step name and major an implementation's ``implements`` names.
+
+    Exits with a one-line error when ``implements`` is missing or is not a
+    ``<name>@<major>`` reference.
+    """
+    target = data.get("implements")
+    if not isinstance(target, str) or "@" not in target:
+        _fail(f"{path}: implements must be <step>@<major>, got {target!r}")
+    name, _, major_text = target.rpartition("@")
+    if not name or not major_text.isdigit():
+        _fail(f"{path}: implements must be <step>@<major>, got {target!r}")
+    return name, int(major_text)
+
+
+def _check_implementations(
+    tree: Path, step_dir: str, definition: "StepDefinition"
+) -> None:
+    """Check the implementations of the step in the committed tree.
+
+    Every candidate implementation either names this step at this major,
+    names another major of this step and is ignored, or is refused for
+    naming another step.  At least one implementation of the released major
+    is required, and every config key an implementation sets by default
+    must exist in the definition.
+
+    Exits with a one-line error when a check fails.
+    """
+    from gbcommon.catalogue.implementations import find_implementations
+    from gbcommon.catalogue.release import ReleaseError
+
+    def broken(message: str) -> None:
+        raise ReleaseError(message)
+
+    def unreadable(message: str) -> None:
+        raise ReleaseError(message)
+
+    try:
+        candidates = find_implementations(
+            tree / step_dir,
+            None,
+            root=tree,
+            images=(_CHECK_IMAGE,),
+            on_broken_template=broken,
+            on_unreadable=unreadable,
+        )
+    except ReleaseError as exc:
+        _fail(f"cannot read the step implementations: {exc}")
+    properties = definition.config.get("properties")
+    if not isinstance(properties, dict):
+        properties = {}
+    released: list[object] = []
+    for implementation in candidates:
+        path = implementation.template or implementation.dir / "step.yaml"
+        target = implementation.data.get("implements")
+        if target != definition.ref:
+            name, major = _implementation_target(implementation.data, path)
+            if name != definition.name:
+                _fail(
+                    f"{path}: implements names step {name!r}, but this step is "
+                    f"{definition.name!r}"
+                )
+            # Another major of this step may stay in the tree; it is not an
+            # implementation of the major being released.
+            if major != definition.major:
+                continue
+            # The same major must use the canonical spelling resolution
+            # compares against.
+            _fail(f"{path}: implements must be {definition.ref!r}, got {target!r}")
+        config = implementation.data.get("config")
+        if isinstance(config, dict):
+            unknown = sorted(key for key in config if key not in properties)
+            if unknown:
+                _fail(
+                    f"{path}: config sets {', '.join(repr(key) for key in unknown)}, "
+                    f"not declared in the definition of {definition.ref}"
+                )
+        released.append(implementation)
+    if not released:
+        _fail(
+            f"step {definition.ref} has no implementation; add a "
+            "<implementation>/step.yaml whose implements is "
+            f"{definition.ref}"
+        )
+
+
+def _check_environment_collisions(description: "StepDescription") -> None:
+    """Refuse two implementations that admit the same environment.
+
+    Class names are compared case-insensitively, as step resolution compares
+    them.  An empty subtype list admits every subtype, so it collides with
+    any other implementation of the same class.
+
+    Exits with a one-line error naming both implementation directories.
+    """
+    # ``list`` is the module's click command, so do not call it here.
+    implementations = [implementation for implementation in description.implementations]
+    for index, first in enumerate(implementations):
+        for second in implementations[index + 1 :]:
+            for class_name, subtypes in first.environments.items():
+                match = next(
+                    (
+                        other
+                        for other in second.environments
+                        if other.lower() == class_name.lower()
+                    ),
+                    None,
+                )
+                if match is None:
+                    continue
+                other_subtypes = second.environments[match]
+                if (
+                    not subtypes
+                    or not other_subtypes
+                    or set(subtypes) & set(other_subtypes)
+                ):
+                    _fail(
+                        f"implementations {first.dir!r} and {second.dir!r} "
+                        f"both admit environment {class_name!r}"
+                    )
+
+
+def _run_check(repo: Path, step_dir: str) -> "tuple[StepDefinition, str, str]":
     """Check that the step at ``step_dir`` is ready to release.
 
-    Loads the definition, requires its version, refuses an existing tag for
-    it, and checks the version bump against the highest previous release of
-    the step.
+    The checks run on the committed tree at HEAD.  They load the definition,
+    require its version, refuse an existing tag for it, check the
+    implementations, and check the version bump against the previous release
+    of the same major.  A release that drops an environment requires a major
+    bump.
 
     Returns:
         ``(definition, previous_version, tag)``; ``previous_version`` is ""
@@ -534,43 +729,83 @@ def _run_check(repo: Path, step_dir: str) -> "tuple[object, str, str]":
     from gbcommon.catalogue.contractdiff import diff_definitions
     from gbcommon.catalogue.release import ReleaseError
     from gbcommon.catalogue.steprelease import (
+        bump_of,
         check_bump,
+        describe_step,
+        dropped_environments,
         load_step_definition,
+        refuse_excluded_names,
         required_bump,
         tag_for,
     )
 
     try:
-        definition = load_step_definition(repo, step_dir)
+        with _exported_commit(repo, "HEAD") as tree:
+            try:
+                definition = load_step_definition(tree, step_dir)
+            except ReleaseError as exc:
+                _fail(str(exc))
+            if definition.version is None:
+                _fail(
+                    f"step {definition.ref} carries no version; a step release "
+                    "needs a version in its definition"
+                )
+            tag = tag_for(definition.name, definition.version)
+            if _git(repo, "tag", "--list", tag):
+                _fail(f"tag {tag} already exists")
+            refuse_excluded_names(tree, step_dir, definition.shared_files)
+            _check_implementations(tree, step_dir, definition)
+            try:
+                description = describe_step(tree, step_dir, (_CHECK_IMAGE,))
+            except ReleaseError as exc:
+                _fail(str(exc))
+            _check_environment_collisions(description)
+            previous = _previous_release(
+                repo, definition.name, step_dir, definition.major
+            )
+            previous_version = ""
+            if previous is not None:
+                previous_version, old_definition = previous
+                try:
+                    required = required_bump(old_definition, definition)
+                except ValueError as exc:
+                    _fail(str(exc))
+                # diff_definitions only compares within a major; a change of
+                # the major field is itself the major bump required_bump
+                # classified.
+                changes = (
+                    diff_definitions(old_definition, definition)
+                    if old_definition.major == definition.major
+                    else None
+                )
+                with _exported_commit(
+                    repo, tag_for(definition.name, previous_version)
+                ) as old_tree:
+                    try:
+                        old_description = describe_step(
+                            old_tree, step_dir, (_CHECK_IMAGE,)
+                        )
+                    except ReleaseError as exc:
+                        _fail(str(exc))
+                dropped = dropped_environments(old_description, description)
+                if dropped:
+                    try:
+                        actual = bump_of(previous_version, definition.version)
+                    except ReleaseError as exc:
+                        _fail(str(exc))
+                    if actual != "major":
+                        _fail(
+                            f"version {definition.version} is a {actual} bump "
+                            "but dropping environment(s) "
+                            f"{', '.join(dropped)} requires a major bump"
+                        )
+                    required = "major"
+                try:
+                    check_bump(previous_version, definition.version, required, changes)
+                except ReleaseError as exc:
+                    _fail(str(exc))
     except ReleaseError as exc:
         _fail(str(exc))
-    if definition.version is None:
-        _fail(
-            f"step {definition.ref} carries no version; a step release needs "
-            "a version in its definition"
-        )
-    tag = tag_for(definition.name, definition.version)
-    if _git(repo, "tag", "--list", tag):
-        _fail(f"tag {tag} already exists")
-    previous = _previous_release(repo, definition.name, step_dir)
-    previous_version = ""
-    if previous is not None:
-        previous_version, old_definition = previous
-        try:
-            required = required_bump(old_definition, definition)
-        except ValueError as exc:
-            _fail(str(exc))
-        # diff_definitions only compares within a major; a change of the
-        # major field is itself the major bump required_bump classified.
-        changes = (
-            diff_definitions(old_definition, definition)
-            if old_definition.major == definition.major
-            else None
-        )
-        try:
-            check_bump(previous_version, definition.version, required, changes)
-        except ReleaseError as exc:
-            _fail(str(exc))
     return definition, previous_version, tag
 
 
@@ -580,9 +815,10 @@ def _run_check(repo: Path, step_dir: str) -> "tuple[object, str, str]":
 def check(repo_root, step_dir):
     """Check that the step at STEP_DIR is ready to release.
 
-    Loads the step's definition, finds the highest previous release tag of
-    the step in the local git repo, checks the version bump the contract
-    change requires, and that the release tag does not exist yet.
+    Loads the step's definition from HEAD, checks its implementations,
+    finds the previous release of the same major in the local git repo,
+    checks the version bump the contract change requires, and that the
+    release tag does not exist yet.
     """
     definition, previous_version, tag = _run_check(Path(repo_root), step_dir)
     if previous_version:
@@ -632,21 +868,33 @@ def release(repo_root, step_dir, key, out, source, image):
     """
     from gbcommon.catalogue.release import ReleaseError
     from gbcommon.catalogue.signing import SignatureError, sign_blob
-    from gbcommon.catalogue.steprelease import build_step_release_record
+    from gbcommon.catalogue.steprelease import (
+        build_step_release_record,
+        has_excluded_name,
+    )
     from gbcommon.catalogue.steptemplate import IMAGE_REF_TOKEN
 
     repo = Path(repo_root)
+    images = (image,) if image is not None else ()
     definition, _previous_version, tag = _run_check(repo, step_dir)
-    # The release record names HEAD but hashes the step tree and every
-    # declared shared file from the working tree, so the dirty check must
-    # cover them all: a modified shared file would be signed as content of
-    # a commit that does not hold it.  Every pathspec is literal, so a step
-    # dir git would otherwise read as pathspec magic cannot retarget the
-    # check at another path.
+    # The record hashes the committed tree at HEAD, never the working tree,
+    # so an ignored file is not signed or shipped.  A modification or an
+    # untracked file is refused: the author would otherwise release a
+    # different tree than the one in front of them, for example without a
+    # file they forgot to add.  Names the content hash skips are left out.  Every pathspec is
+    # literal, so a step dir git would otherwise read as pathspec magic
+    # cannot retarget the check at another path.
     dirty_paths = [f":(literal){step_dir}"] + [
         f":(literal){shared}" for shared in definition.shared_files
     ]
-    dirty = _git(repo, "status", "--porcelain", "--", *dirty_paths)
+    status = _git(
+        repo, "status", "--porcelain", "--untracked-files=all", "--", *dirty_paths
+    )
+    dirty = "\n".join(
+        line
+        for line in status.splitlines()
+        if not (line.startswith("?? ") and has_excluded_name(line[3:].strip('"')))
+    )
     if dirty:
         _fail(
             f"the working tree is dirty for {step_dir} or its shared files: "
@@ -658,13 +906,14 @@ def release(repo_root, step_dir, key, out, source, image):
             _fail("no --source given and the repo has no origin remote")
         source = _git(repo, "remote", "get-url", "origin")
     try:
-        record = build_step_release_record(
-            repo,
-            step_dir,
-            commit,
-            source=source,
-            images=(image,) if image is not None else (),
-        )
+        with _exported_commit(repo, commit) as tree:
+            record = build_step_release_record(
+                tree,
+                step_dir,
+                commit,
+                source=source,
+                images=images,
+            )
         private_pem = Path(key).read_bytes()
     except ReleaseError as exc:
         message = str(exc)
@@ -682,10 +931,16 @@ def release(repo_root, step_dir, key, out, source, image):
         signature = sign_blob(record_bytes, private_pem)
     except SignatureError as exc:
         _fail(str(exc))
-    record_path.parent.mkdir(parents=True, exist_ok=True)
-    record_path.write_bytes(record_bytes)
-    signature_path.write_text(signature + "\n", encoding="ascii")
+    # The tag is created before the record files, so a failure to tag leaves
+    # no record behind and a second run starts clean.
     _git(repo, "tag", "-a", tag, "-m", f"step release {record.step} {record.version}")
+    try:
+        record_path.parent.mkdir(parents=True, exist_ok=True)
+        record_path.write_bytes(record_bytes)
+        signature_path.write_text(signature + "\n", encoding="ascii")
+    except OSError as exc:
+        _git(repo, "tag", "-d", tag)
+        _fail(f"cannot write the release record: {exc}")
     click.echo(str(record_path))
     click.echo(str(signature_path))
     click.echo(f"tagged {tag} at {commit}")
@@ -752,17 +1007,18 @@ def _read_record_and_signature(record: str, signature: str) -> "tuple[bytes, str
 @click.option(
     "--oci/--no-oci",
     default=True,
-    help="Build an OCI image layout carrying the step tree and its release "
-    "record.",
+    help="Build an OCI image layout carrying the step tree and its release " "record.",
 )
 def package(repo_root, step_dir, record, signature, channel, out, wheel, oci):
     """Build release artifacts (wheel, OCI layout) of the step at STEP_DIR.
 
-    Verifies the working tree against the signed release record first (the
-    step directory and the shared files its definition declares must hash to
-    the record's content hash), then builds a wheel and/or an OCI image
-    layout carrying that tree, the record and its signature.  Nothing is
-    executed or imported from the tree; the artifacts are transport only.
+    Exports the release commit named by the record, verifies the exported
+    tree against the signed record (the step directory and the shared files
+    its definition declares must hash to the record's content hash), then
+    builds a wheel and/or an OCI image layout carrying that tree, the record
+    and its signature.  Ignored and untracked files are never shipped.
+    Nothing is executed or imported from the tree; the artifacts are
+    transport only.
     """
     from gbcommon.catalogue.distribution import (
         DistributionError,
@@ -777,16 +1033,17 @@ def package(repo_root, step_dir, record, signature, channel, out, wheel, oci):
     record_bytes, signature_b64 = _read_record_and_signature(record, signature)
     try:
         parsed = StepReleaseRecord.from_json(record_bytes)
-        verify_step_tree(Path(repo_root), parsed)
-        wheel_path = layout_path = None
-        if wheel:
-            wheel_path = build_step_wheel(
-                Path(repo_root), record_bytes, signature_b64, channel, Path(out)
-            )
-        if oci:
-            layout_path = build_step_oci_layout(
-                Path(repo_root), record_bytes, signature_b64, channel, Path(out)
-            )
+        with _exported_commit(Path(repo_root), parsed.commit) as tree:
+            verify_step_tree(tree, parsed)
+            wheel_path = layout_path = None
+            if wheel:
+                wheel_path = build_step_wheel(
+                    tree, record_bytes, signature_b64, channel, Path(out)
+                )
+            if oci:
+                layout_path = build_step_oci_layout(
+                    tree, record_bytes, signature_b64, channel, Path(out)
+                )
     except (DistributionError, ReleaseError, OSError) as exc:
         _fail(str(exc))
     if wheel_path is not None:
@@ -1115,6 +1372,5 @@ def init(step_name, directory, with_workflow):
         path.chmod(mode)
         click.echo(f"wrote {path}")
     click.echo(
-        f"next: edit the step, commit it, then run "
-        f"gb step check <repo-root> {step}"
+        f"next: edit the step, commit it, then run " f"gb step check <repo-root> {step}"
     )

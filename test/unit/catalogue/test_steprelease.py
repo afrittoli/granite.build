@@ -872,6 +872,35 @@ def test_verify_step_tree_refuses_tampered_tree(tmp_path: Path) -> None:
         verify_step_tree(tmp_path, record)
 
 
+def test_verify_step_tree_refuses_an_excluded_name_in_the_step_dir(
+    tmp_path: Path,
+) -> None:
+    _step(tmp_path)
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    # The content hash skips this name, so the hash still matches; the tree
+    # is refused because the hash does not cover what it carries.
+    cache = tmp_path / "eval/unitxt" / "__pycache__"
+    cache.mkdir()
+    (cache / "helper.cpython-311.pyc").write_bytes(b"\x00bytecode")
+    with pytest.raises(ReleaseError, match="__pycache__"):
+        verify_step_tree(tmp_path, record)
+
+
+def test_verify_step_tree_refuses_an_excluded_name_in_a_shared_path(
+    tmp_path: Path,
+) -> None:
+    _step(tmp_path, definition=_definition_with_shared(["common"]))
+    common = tmp_path / "common"
+    common.mkdir()
+    (common / "lib.sh").write_text("echo shared\n", encoding="utf-8")
+    record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
+    cache = common / "__pycache__"
+    cache.mkdir()
+    (cache / "helper.cpython-311.pyc").write_bytes(b"\x00bytecode")
+    with pytest.raises(ReleaseError, match="__pycache__"):
+        verify_step_tree(tmp_path, record)
+
+
 def test_verify_step_tree_refuses_other_version(tmp_path: Path) -> None:
     _step(tmp_path)
     record = build_step_release_record(tmp_path, "eval/unitxt", _COMMIT, source=_SOURCE)
