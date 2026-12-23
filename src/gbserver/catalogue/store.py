@@ -201,9 +201,10 @@ def _run_git(args: List[str], cwd: Path, env: Mapping[str, str]) -> bytes:
     if done.returncode != 0:
         # stderr never holds the credential: it travels in the environment.
         message = done.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise FetchError(
-            f"git {args[0]} failed: {message[-1] if message else done.returncode}"
-        )
+        # Git explains a failure in a "fatal:" line and may add advice after it.
+        fatal = [line for line in message if line.startswith(("fatal:", "ERROR:"))]
+        detail = (fatal or message[-1:] or [str(done.returncode)])[0]
+        raise FetchError(f"git {args[0]} failed: {detail}")
     return done.stdout
 
 

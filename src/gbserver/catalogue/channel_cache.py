@@ -198,6 +198,11 @@ _REPAIR = (
 )
 
 
+#: The reason of a version held because the index stopped listing its step.  A
+#: refresh takes the hold back when the index lists the step again.
+_UNLISTED = "the refreshed index no longer distributes the step from any repository"
+
+
 class ChannelCacheError(RuntimeError):
     """Raised when a channel cannot be refreshed or its state changed."""
 
@@ -216,6 +221,9 @@ class RefreshResult:
         held: The versions the refresh left ``held`` — admitted versions
             whose release record no longer verified — with the reason
             each was held for, ``{step: {version: reason}}``.
+        skipped: The offered versions the gate could not judge, because no
+            release that verifies could be read, with the reason,
+            ``{step: {version: reason}}``.  The next refresh tries again.
     """
 
     channel: str
@@ -223,6 +231,7 @@ class RefreshResult:
     previous_commit: str
     versions: Mapping[str, Mapping[str, str]]
     held: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    skipped: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
 
 def due(
@@ -289,6 +298,9 @@ class ChannelCache:
 
     def _index_tree(self, name: str, commit: str) -> Path:
         return self._channel_dir(name) / "index" / commit
+
+    def _carried_path(self, name: str, commit: str) -> Path:
+        return self._channel_dir(name) / "offered" / f"{commit}.carried.json"
 
     def _offered_path(self, name: str, commit: str) -> Path:
         """The server-state file pinning the offered versions of ``commit``."""
@@ -762,7 +774,7 @@ class ChannelCache:
             # ``range:`` entry lists the step repository's tags, a network read)
             # and pinned to this index identity as server state: a re-refresh of
             # the same commit keeps the list it was first resolved to.
-            offered = self._pinned_offered(accepted, index, commit, mirrors)
+            offered, carried = self._pinned_offered(accepted, index, commit, mirrors)
             # The fetches and checks are done; the state change runs under the
             # channel's lock, so it cannot interleave with an approval or a
             # withdrawal and overwrite it with a stale copy.
@@ -814,7 +826,7 @@ class ChannelCache:
                 gate_changed = self._gate_state(accepted.name) != gate_now
                 self._relocate_steps(index, admission, sources, held)
                 self._reverify_admitted(accepted, index, tree, admission, held)
-                all_judged = self._admit(
+                all_judged, skipped = self._admit(
                     accepted, index, tree, admission, offered, gate_changed
                 )
                 # A step the index offers but nothing was decided for (every
@@ -851,12 +863,18 @@ class ChannelCache:
                 _atomic_write(
                     self._offered_path(accepted.name, commit), _json_bytes(offered)
                 )
+                _atomic_write(
+                    self._carried_path(accepted.name, commit), _json_bytes(carried)
+                )
+            for step, reason in carried.items():
+                skipped.setdefault(step, {})["(new versions)"] = reason
             return RefreshResult(
                 channel=accepted.name,
                 index_commit=commit,
                 previous_commit=previous,
                 versions={step: dict(states) for step, states in admission.items()},
                 held={step: dict(reasons) for step, reasons in held.items()},
+                skipped=skipped,
             )
 
     def _verify_index(
@@ -981,8 +999,9 @@ class ChannelCache:
                 if recorded is not None and not same_source(
                     recorded.get("repository", ""), repository.uri
                 ):
+                    reasons = held.get(step_name, {})
                     for version, state in admission.get(step_name, {}).items():
-                        if state != ADMITTED:
+                        if state != ADMITTED and reasons.get(version) != _UNLISTED:
                             continue
                         reason = (
                             "the step moved to another repository "
@@ -1009,7 +1028,7 @@ class ChannelCache:
         index: ChannelIndex,
         commit: str,
         mirrors: List[ChannelMirror],
-    ) -> Dict[str, List[str]]:
+    ) -> Tuple[Dict[str, List[str]], Dict[str, str]]:
         """The offered versions of every step, pinned to the index ``commit``.
 
         The pinned lists are server state, keyed by the channel and the
@@ -1023,10 +1042,10 @@ class ChannelCache:
         supplies this state.  A step no pinned list covers (a step the
         index added) is resolved live, through the mirror rules like every
         other fetch; an exact ``versions`` list never touches the step
-        repository.  A repository whose tags no location can list leaves
-        its step out of this refresh (a warning is logged, the step is
-        retried on the next one, and a previously pinned list for the
-        unchanged commit is kept) instead of failing the whole channel.
+        repository.  When no location can list a repository's tags, its step
+        keeps the versions the previous index offered, as far as the new
+        entry's range has them, and the next refresh lists the tags again.
+        The other steps of the channel are not affected.
 
         Args:
             accepted: The accepted channel being refreshed.
@@ -1037,13 +1056,19 @@ class ChannelCache:
 
         Returns:
             ``{step: [version, ...]}``, ascending, for every step the index
-            distributes whose offered versions could be resolved.
+            distributes whose offered versions are known, and the steps whose
+            tags could not be listed, with the reason.
         """
-        pinned = pinned_offered_versions(self._offered_path(accepted.name, commit))
+        name = accepted.name
+        pinned = pinned_offered_versions(self._offered_path(name, commit))
+        previous = self.cached_index(name)
+        previous_offered = self.pinned_offered(name, self.index_commit(name))
+        retry = self._read_carried(name, commit)
         offered: Dict[str, List[str]] = {}
+        carried: Dict[str, str] = {}
         for repository in index.repositories:
             for step_name, step in sorted(repository.steps.items()):
-                if step_name in pinned:
+                if step_name in pinned and step_name not in retry:
                     offered[step_name] = pinned[step_name]
                 elif step_name not in offered:
                     versions = _offered_versions(
@@ -1051,7 +1076,30 @@ class ChannelCache:
                     )
                     if versions is not None:
                         offered[step_name] = versions
-        return offered
+                        continue
+                    carried[step_name] = (
+                        f"the tags of {repository.uri} cannot be listed; the "
+                        "versions known before are kept"
+                    )
+                    try:
+                        source = previous.step(step_name)[0] if previous else None
+                    except KeyError:
+                        source = None
+                    if source and same_source(source.uri, repository.uri):
+                        offered[step_name] = [
+                            version
+                            for version in previous_offered.get(step_name, [])
+                            if VersionRange(step.range).matches(version)
+                        ]
+        return offered, carried
+
+    def _read_carried(self, name: str, commit: str) -> List[str]:
+        """The steps whose pinned versions were carried from an older index."""
+        try:
+            data = json.loads(self._carried_path(name, commit).read_text("utf-8"))
+        except (OSError, ValueError):
+            return []
+        return list(data) if isinstance(data, dict) else []
 
     def _admit(
         self,
@@ -1061,7 +1109,7 @@ class ChannelCache:
         admission: Dict[str, Dict[str, str]],
         offered: Mapping[str, List[str]],
         gate_changed: bool = False,
-    ) -> bool:
+    ) -> Tuple[bool, Dict[str, Dict[str, str]]]:
         """Run the gate over every version the index offers, in order.
 
         Every version in an index entry's ``withdrawn`` list becomes
@@ -1089,10 +1137,12 @@ class ChannelCache:
 
         Returns:
             Whether the gate in force has judged every pending and rejected
-            version.  When it has not, because a release did not verify, the
-            next refresh judges them again.
+            version, and the versions left out with the reason,
+            ``{step: {version: reason}}``.  When a release did not verify,
+            the next refresh judges its version again.
         """
         all_judged = True
+        skipped: Dict[str, Dict[str, str]] = {}
         keys = {fingerprint: pem for pem, fingerprint in _carried_keys(tree)}
         for repository in index.repositories:
             for step_name, step in sorted(repository.steps.items()):
@@ -1113,12 +1163,11 @@ class ChannelCache:
                         continue
                     # Verify, and store, the release before the gate decides
                     # it; one that does not verify keeps the state it has.
-                    if (
-                        self._verify_step_release(
-                            accepted, repository, step_name, version, keys
-                        )
-                        is not None
-                    ):
+                    reason = self._verify_step_release(
+                        accepted, repository, step_name, version, keys
+                    )
+                    if reason is not None:
+                        skipped.setdefault(step_name, {})[version] = reason
                         all_judged = all_judged and current is None
                         continue
                     decision = admit_decision(
@@ -1131,7 +1180,7 @@ class ChannelCache:
                         "pending": PENDING,
                         "reject": REJECTED,
                     }[decision]
-        return all_judged
+        return all_judged, skipped
 
     def _reverify_admitted(
         self,
@@ -1151,7 +1200,9 @@ class ChannelCache:
         verifies moves to the ``held`` state with its reason recorded in
         ``held`` — not admitted (no resolution serves it), not withdrawn
         (an approval that re-verifies it brings it back).  A version already
-        held is left alone: only an approval re-verifies it.  A step the
+        held is left alone: only an approval re-verifies it, except one held
+        because its step was not listed, which is verified and admitted again
+        when the same repository lists the step again.  A step the
         refreshed index no longer lists, through its repository or its step
         entry, has its admitted versions held with a reason: a version the
         channel stopped distributing is not served on the strength of the
@@ -1183,10 +1234,7 @@ class ChannelCache:
                 for version in sorted(states, key=parse_version):
                     if states.get(version) != ADMITTED:
                         continue
-                    reason = (
-                        "the refreshed index no longer distributes the step "
-                        "from any repository"
-                    )
+                    reason = _UNLISTED
                     states[version] = HELD
                     held.setdefault(step_name, {})[version] = reason
                     logger.warning(
@@ -1198,7 +1246,11 @@ class ChannelCache:
                     )
                 continue
             for version in sorted(states, key=parse_version):
-                if states.get(version) != ADMITTED:
+                relisted = (
+                    states.get(version) == HELD
+                    and held.get(step_name, {}).get(version) == _UNLISTED
+                )
+                if states.get(version) != ADMITTED and not relisted:
                     continue
                 try:
                     reason = self._verify_step_release(
@@ -1215,6 +1267,7 @@ class ChannelCache:
                     # verified against the currently trusted keys.
                     reason = str(exc)
                 if reason is None:
+                    states[version] = ADMITTED
                     continue
                 states[version] = HELD
                 held.setdefault(step_name, {})[version] = reason
@@ -1317,11 +1370,17 @@ class ChannelCache:
         version: str,
         pem: bytes,
     ) -> bool:
-        """Whether a stored release verifies against ``repository`` and ``pem``."""
+        """Whether a stored release stands against ``repository`` and ``pem``.
+
+        A record that verifies but whose tree the store lost stands too: a
+        build fetches the tree again, and verifies it, before it runs.
+        """
         try:
             verify_stored_release(stored, repository, step, version, pem, self._store)
-        except (FetchError, OSError, ReleaseError, SignatureError):
+        except (ReleaseError, SignatureError):
             return False
+        except (FetchError, OSError):
+            return True
         return True
 
     @staticmethod
@@ -1382,6 +1441,12 @@ class ChannelCache:
                     )
             current = states.get(version)
             if current is None:
+                if self._is_offered(channel, step, version):
+                    raise ChannelCacheError(
+                        f"cannot approve {step} {version} of channel "
+                        f"{channel!r}: no refresh has read a release of it that "
+                        "verifies; run gb channel refresh to see the reason"
+                    )
                 raise ChannelCacheError(
                     f"channel {channel!r} offers no {step} {version}"
                 )
@@ -1473,8 +1538,9 @@ class ChannelCache:
 
         Raises:
             ChannelCacheError: If the channel was never refreshed, the
-                version is not spelled canonically, or the step or version
-                is not one the channel offered.
+                version is not spelled canonically, the step or version
+                is not one the channel offered, or the version was withdrawn
+                with a reason before.
         """
         _check_version(version)
         with self._channel_lock(channel):
@@ -1496,9 +1562,14 @@ class ChannelCache:
                     f"channel {channel!r} offers no {step} {version}: a "
                     "withdrawal refuses a version the channel never offered"
                 )
+            reasons = self.reasons(channel)
+            recorded = reasons.get(f"{step}/{version}")
+            if states.get(version) == WITHDRAWN and recorded:
+                raise ChannelCacheError(
+                    f"{step} {version} is already withdrawn: {recorded}"
+                )
             states[version] = WITHDRAWN
             self._write_admission(channel, admission)
-            reasons = self.reasons(channel)
             reasons[f"{step}/{version}"] = reason
             _atomic_write(
                 self._channel_dir(channel) / "reasons.json", _json_bytes(reasons)
@@ -1521,9 +1592,11 @@ class ChannelCache:
         if not self.index_commit(channel):
             raise ChannelCacheError(f"channel {channel!r} was never refreshed")
         admission = self.admission(channel)
-        if step not in admission:
-            raise ChannelCacheError(f"channel {channel!r} offers no step {step!r}")
-        return admission, admission[step]
+        if step in admission:
+            return admission, admission[step]
+        if step in self.pinned_offered(channel, self.index_commit(channel)):
+            return admission, {}
+        raise ChannelCacheError(f"channel {channel!r} offers no step {step!r}")
 
     def _is_offered(self, channel: str, step: str, version: str) -> bool:
         """Whether the channel's cached index offers ``step`` at ``version``.

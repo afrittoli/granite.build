@@ -1577,3 +1577,109 @@ def test_a_channel_reaccepted_at_another_uri_is_judged_again(
 
     # The version is admitted by an approval under the new gate.
     assert cache.approve(accepted_second, STEP, "1.1.0") == ADMITTED
+
+
+# ---------------------------------------------------------------------------
+# A problem that passes leaves nothing behind
+# ---------------------------------------------------------------------------
+
+
+def _admitted_channel(tmp_path: Path, spec):
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, spec)
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    return step, channel, cache, accepted
+
+
+def test_a_step_listed_again_is_admitted_again(tmp_path: Path) -> None:
+    """The hold of an unlisted step ends when the index lists it again."""
+    spec = {"versions": ["1.0.0", "1.1.0"]}
+    step, channel, cache, accepted = _admitted_channel(tmp_path, spec)
+    channel.publish(channel.index([]), keys={})
+    cache.refresh(accepted, [accepted])
+    cache.withdraw(channel.name, STEP, "1.1.0", "wrong result")
+
+    _publish(channel, step, spec)
+    result = cache.refresh(accepted, [accepted])
+
+    assert result.versions == {STEP: {"1.0.0": ADMITTED, "1.1.0": WITHDRAWN}}
+    assert not result.held
+
+
+def test_a_step_listed_again_from_another_repository_stays_held(
+    tmp_path: Path,
+) -> None:
+    spec = {"versions": ["1.0.0", "1.1.0"]}
+    _step, channel, cache, accepted = _admitted_channel(tmp_path, spec)
+    channel.publish(channel.index([]), keys={})
+    cache.refresh(accepted, [accepted])
+
+    (tmp_path / "other").mkdir()
+    other = release_step(tmp_path / "other", step=STEP, versions=("1.0.0", "1.1.0"))
+    _publish(channel, other, spec)
+    result = cache.refresh(accepted, [accepted])
+
+    assert result.versions == {STEP: {"1.0.0": HELD, "1.1.0": HELD}}
+    assert "moved to another repository" in result.held[STEP]["1.0.0"]
+
+
+def test_an_outage_with_lost_trees_holds_nothing(tmp_path: Path) -> None:
+    """A build fetches a lost tree again, so the admission stands."""
+    step, _channel, cache, accepted = _admitted_channel(
+        tmp_path, {"versions": ["1.0.0", "1.1.0"]}
+    )
+    shutil.rmtree(tmp_path / "store" / "shared")
+    step.work.rename(step.work.with_name("unreachable"))
+
+    result = cache.refresh(accepted, [accepted])
+
+    assert result.versions == {STEP: {"1.0.0": ADMITTED, "1.1.0": ADMITTED}}
+
+
+def test_an_unreachable_repository_keeps_the_versions_it_offered(
+    tmp_path: Path,
+) -> None:
+    """A new index keeps the range's known versions until tags can be listed."""
+    step, channel, cache, accepted = _admitted_channel(tmp_path, {"range": ">=1"})
+    away = step.work.with_name("unreachable")
+    step.work.rename(away)
+    commit = _publish(channel, step, {"range": ">=1,<2"})
+
+    result = cache.refresh(accepted, [accepted])
+
+    assert result.index_commit == commit
+    assert cache.pinned_offered(channel.name, commit) == {STEP: ["1.0.0", "1.1.0"]}
+    assert "cannot be listed" in result.skipped[STEP]["(new versions)"]
+
+    # The same index lists the tags again once the repository is back.
+    away.rename(step.work)
+    git(step.work, "tag", "-d", f"{STEP}/v1.1.0")
+    result = cache.refresh(accepted, [accepted])
+    assert cache.pinned_offered(channel.name, commit) == {STEP: ["1.0.0"]}
+    assert not result.skipped
+
+
+def test_a_version_without_a_release_is_reported(tmp_path: Path) -> None:
+    """The refresh gives the reason, and an approval does not deny the version."""
+    _step, channel, cache, accepted = _admitted_channel(
+        tmp_path, {"versions": ["1.0.0", "1.5.0"]}
+    )
+    result = cache.refresh(accepted, [accepted])
+
+    assert result.versions == {STEP: {"1.0.0": ADMITTED}}
+    assert "does not verify" in result.skipped[STEP]["1.5.0"]
+    with pytest.raises(ChannelCacheError, match="no refresh has read a release"):
+        cache.approve(accepted, STEP, "1.5.0")
+
+
+def test_a_second_withdrawal_keeps_the_first_reason(tmp_path: Path) -> None:
+    _step, channel, cache, _accepted_channel = _admitted_channel(
+        tmp_path, {"versions": ["1.0.0", "1.1.0"]}
+    )
+    cache.withdraw(channel.name, STEP, "1.0.0", "CVE report")
+    with pytest.raises(ChannelCacheError, match="already withdrawn: CVE report"):
+        cache.withdraw(channel.name, STEP, "1.0.0", "again")
+    assert cache.reasons(channel.name) == {f"{STEP}/1.0.0": "CVE report"}

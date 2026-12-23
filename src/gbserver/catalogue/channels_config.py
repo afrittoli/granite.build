@@ -126,12 +126,12 @@ class Narrow:
     """The steps of a channel a space subscribes to, and their version caps.
 
     Attributes:
-        steps: The step names subscribed to.
+        steps: The step names subscribed to; empty for every step.
         caps: A step's version range cap; a resolution above the cap is
             refused, whatever the gate admitted.
     """
 
-    steps: Tuple[str, ...]
+    steps: Tuple[str, ...] = ()
     caps: Dict[str, Range] = field(default_factory=dict)
 
 
@@ -355,6 +355,8 @@ def parse_channel_mirrors(raw: Optional[List[Any]]) -> List[ChannelMirror]:
                     f"{where}: {field} must not hold whitespace or backslashes"
                 )
             values.append(value)
+        # ``https://host/a/`` and ``https://host/a`` name the same prefix.
+        values = [v if v.endswith("://") else v.rstrip("/") for v in values]
         mirrors.append(ChannelMirror(source=values[0], target=values[1]))
     return mirrors
 
@@ -659,8 +661,8 @@ def _check_narrow(value: Any, where: str) -> Optional[Narrow]:
     if not isinstance(value, dict):
         raise ValueError(f"{where}: narrow must be a mapping")
     _check_fields(value, _NARROW_FIELDS, f"{where}: narrow")
-    steps = value.get("steps")
-    if not isinstance(steps, (list, tuple)) or not steps:
+    steps = value.get("steps", ())
+    if "steps" in value and (not isinstance(steps, (list, tuple)) or not steps):
         raise ValueError(f"{where}: narrow: steps must list at least one step name")
     for step in steps:
         if not isinstance(step, str) or not step:
@@ -685,7 +687,9 @@ def _check_narrow(value: Any, where: str) -> Optional[Narrow]:
             caps[step] = parse_range(text)
         except ValueError as exc:
             raise ValueError(f"{where}: narrow: caps: {step!r}: {exc}") from exc
-    unlisted = sorted(set(caps) - set(steps))
+    if not steps and not caps:
+        raise ValueError(f"{where}: narrow must hold steps, caps or both")
+    unlisted = sorted(set(caps) - set(steps)) if steps else []
     if unlisted:
         raise ValueError(
             f"{where}: narrow: caps: {unlisted[0]!r} is not in the steps list"
