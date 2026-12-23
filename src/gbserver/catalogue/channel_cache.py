@@ -33,10 +33,12 @@ setting)::
     <root>/channels/<name>/index.json         the recorded index commit (or,
                                               for an OCI or PyPI channel,
                                               the artifact digest served)
+                                              and the accepted uri
     <root>/channels/<name>/admission.json     {step: {version: state}}
     <root>/channels/<name>/sources.json       {step: {repository, signer}}
     <root>/channels/<name>/reasons.json       withdrawal reasons, if any
     <root>/channels/<name>/held.json          held reasons, if any
+    <root>/channels/<name>/gate.json          the gate that decided the state
     <root>/channels/<name>/offered/<commit>.json  the pinned offered versions
                                               of that index identity
     <root>/channels/<name>/releases/<sha256 of step/version>.json
@@ -44,10 +46,28 @@ setting)::
                                               its signature and location
     <root>/channels/<name>/.lock              the per-channel state lock
 
+A state file that does not exist means the empty state.  A state file that
+exists but cannot be read or parsed, or holds the wrong shape, is an error:
+:func:`ChannelCache.refresh`, approval, withdrawal and resolution of that
+channel stop rather than decide on a state they could not read.  The
+release records under ``releases/`` are the exception: they are verified
+at each use, so an unreadable one is only skipped.
+
 ``sources.json`` records the repository and signer each step's admission
-state was decided under: when a later index moves a step to another
-repository or signer, its versions are re-verified and re-decided (a
-withdrawn version stays withdrawn whatever the source).
+state was decided under.  When a later index moves a step to another
+signer, the states stand and the next refresh re-verifies every admitted
+version against the new signer, holding what does not verify.  When it
+moves the step to another repository, every admitted version is held for
+an approval, even when its release verifies from there; pending, rejected,
+held and withdrawn states are kept whatever moves.
+
+``index.json`` also records the uri the channel was accepted at.  When the
+settings later name another uri for the same channel name, resolution
+refuses until a refresh, and that refresh keeps the withdrawals but judges
+every other version again.  ``gate.json`` records the gate that decided
+the pending and rejected states; when the gate changes, the next refresh
+judges those versions again with the new gate (admitted, held and
+withdrawn versions are not changed by a gate change).
 
 A verified release's record and signature are kept under ``releases/``, so
 that resolving an admitted version needs no network.  They are verified again
@@ -125,6 +145,7 @@ from gbserver.catalogue.channel_fetch import (
 )
 from gbserver.catalogue.channels_config import (
     AcceptedChannel,
+    ChannelGate,
     ChannelMirror,
     SpaceChannel,
     accepted_channels_with_project,
@@ -132,6 +153,7 @@ from gbserver.catalogue.channels_config import (
     channel_mirrors,
     mirror_candidates,
 )
+from gbserver.catalogue.semver_range import parse_version
 from gbserver.catalogue.settings import catalogue_settings
 from gbserver.catalogue.step_sources import is_development_deployment
 from gbserver.catalogue.store import (
@@ -288,16 +310,71 @@ class ChannelCache:
 
     # ── reading state ────────────────────────────────────────────────────
 
+    def _read_state(self, name: str, filename: str) -> Optional[object]:
+        """Parse a channel state file; None when it does not exist.
+
+        Args:
+            name: The channel's name, for the error message.
+            filename: The file under the channel's directory.
+
+        Returns:
+            The parsed JSON value, or None when the file is missing (a
+            missing state file means the empty state).
+
+        Raises:
+            ChannelCacheError: If the file exists but cannot be read or
+                parsed, naming the file: the channel's refresh, approval,
+                withdrawal and resolution stop rather than decide on a
+                state they could not read.
+        """
+        path = self._channel_dir(name) / filename
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            raise ChannelCacheError(
+                f"channel {name!r}: cannot read the state file {path}: {exc}"
+            ) from exc
+
+    @staticmethod
+    def _state_error(name: str, path: Path) -> ChannelCacheError:
+        """The error for a state file whose contents hold the wrong shape."""
+        return ChannelCacheError(
+            f"channel {name!r}: the state file {path} does not hold the "
+            "shape this server wrote"
+        )
+
+    def _index_state(self, name: str) -> Tuple[str, str]:
+        """The channel's cached ``(index commit, accepted uri)``.
+
+        Raises:
+            ChannelCacheError: If ``index.json`` exists but cannot be read,
+                parsed or shaped.
+        """
+        path = self._channel_dir(name) / "index.json"
+        data = self._read_state(name, "index.json")
+        if data is None:
+            return "", ""
+        if not isinstance(data, dict) or not isinstance(data.get("index_commit"), str):
+            raise self._state_error(name, path)
+        uri = data.get("uri", "")
+        if not isinstance(uri, str):
+            raise self._state_error(name, path)
+        return data["index_commit"], uri
+
     def index_commit(self, name: str) -> str:
         """The channel's cached index commit, "" when it was never refreshed."""
-        try:
-            data = json.loads(
-                (self._channel_dir(name) / "index.json").read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError):
-            return ""
-        commit = data.get("index_commit") if isinstance(data, dict) else None
-        return commit if isinstance(commit, str) else ""
+        return self._index_state(name)[0]
+
+    def index_uri(self, name: str) -> str:
+        """The uri the channel was accepted at, "" when never refreshed.
+
+        Written beside the cached index commit, so a channel re-accepted
+        under the same name at another uri is told apart from the one the
+        state belongs to.
+        """
+        return self._index_state(name)[1]
 
     def cached_index(self, name: str) -> Optional[ChannelIndex]:
         """The channel's cached index, None when it was never refreshed."""
@@ -341,23 +418,26 @@ class ChannelCache:
         return pinned_offered_versions(self._offered_path(name, commit))
 
     def admission(self, name: str) -> Dict[str, Dict[str, str]]:
-        """The channel's admission state, ``{step: {version: state}}``."""
-        try:
-            data = json.loads(
-                (self._channel_dir(name) / "admission.json").read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError):
+        """The channel's admission state, ``{step: {version: state}}``.
+
+        Raises:
+            ChannelCacheError: If ``admission.json`` exists but cannot be
+                read, parsed or shaped.
+        """
+        path = self._channel_dir(name) / "admission.json"
+        data = self._read_state(name, "admission.json")
+        if data is None:
             return {}
         if not isinstance(data, dict):
-            return {}
+            raise self._state_error(name, path)
         states: Dict[str, Dict[str, str]] = {}
         for step, versions in data.items():
-            if isinstance(step, str) and isinstance(versions, dict):
-                states[step] = {
-                    str(version): str(state)
-                    for version, state in versions.items()
-                    if isinstance(version, str)
-                }
+            if not isinstance(step, str) or not isinstance(versions, dict):
+                raise self._state_error(name, path)
+            for version, state in versions.items():
+                if not _VERSION_RE.fullmatch(version) or not isinstance(state, str):
+                    raise self._state_error(name, path)
+            states[step] = dict(versions)
         return states
 
     def sources(self, name: str) -> Dict[str, Dict[str, str]]:
@@ -366,23 +446,26 @@ class ChannelCache:
         ``{step: {"repository": uri, "signer": fingerprint}}``, read from the
         channel's ``sources.json`` (empty when the channel was never
         refreshed).
+
+        Raises:
+            ChannelCacheError: If ``sources.json`` exists but cannot be
+                read, parsed or shaped.
         """
-        try:
-            data = json.loads(
-                (self._channel_dir(name) / "sources.json").read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError):
+        path = self._channel_dir(name) / "sources.json"
+        data = self._read_state(name, "sources.json")
+        if data is None:
             return {}
         if not isinstance(data, dict):
-            return {}
+            raise self._state_error(name, path)
         sources: Dict[str, Dict[str, str]] = {}
         for step, entry in data.items():
             if not isinstance(step, str) or not isinstance(entry, dict):
-                continue
+                raise self._state_error(name, path)
             repository = entry.get("repository")
             signer = entry.get("signer")
-            if isinstance(repository, str) and isinstance(signer, str):
-                sources[step] = {"repository": repository, "signer": signer}
+            if not isinstance(repository, str) or not isinstance(signer, str):
+                raise self._state_error(name, path)
+            sources[step] = {"repository": repository, "signer": signer}
         return sources
 
     def status(self, name: str) -> Dict[str, object]:
@@ -395,18 +478,22 @@ class ChannelCache:
         }
 
     def reasons(self, name: str) -> Dict[str, str]:
-        """The channel's withdrawal reasons, ``{"step/version": reason}``."""
-        try:
-            data = json.loads(
-                (self._channel_dir(name) / "reasons.json").read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError):
+        """The channel's withdrawal reasons, ``{"step/version": reason}``.
+
+        Raises:
+            ChannelCacheError: If ``reasons.json`` exists but cannot be
+                read, parsed or shaped.
+        """
+        path = self._channel_dir(name) / "reasons.json"
+        data = self._read_state(name, "reasons.json")
+        if data is None:
             return {}
         if not isinstance(data, dict):
-            return {}
-        return {
-            str(key): str(value) for key, value in data.items() if value is not None
-        }
+            raise self._state_error(name, path)
+        for key, value in data.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise self._state_error(name, path)
+        return dict(data)
 
     def held_reasons(self, name: str) -> Dict[str, Dict[str, str]]:
         """The reasons the channel's versions are held, ``{step: {version: reason}}``.
@@ -416,24 +503,40 @@ class ChannelCache:
         was held for when its release record stopped verifying.  A version
         no longer held (relocated to another source, or approved after a
         re-verification) leaves no entry behind.
+
+        Raises:
+            ChannelCacheError: If ``held.json`` exists but cannot be read,
+                parsed or shaped.
         """
-        try:
-            data = json.loads(
-                (self._channel_dir(name) / "held.json").read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError):
+        path = self._channel_dir(name) / "held.json"
+        data = self._read_state(name, "held.json")
+        if data is None:
             return {}
         if not isinstance(data, dict):
-            return {}
+            raise self._state_error(name, path)
         held: Dict[str, Dict[str, str]] = {}
         for step, versions in data.items():
-            if isinstance(step, str) and isinstance(versions, dict):
-                held[step] = {
-                    str(version): str(reason)
-                    for version, reason in versions.items()
-                    if isinstance(version, str)
-                }
+            if not isinstance(step, str) or not isinstance(versions, dict):
+                raise self._state_error(name, path)
+            for version, reason in versions.items():
+                if not isinstance(version, str) or not isinstance(reason, str):
+                    raise self._state_error(name, path)
+            held[step] = dict(versions)
         return held
+
+    # ── the gate the state was decided under ─────────────────────────────
+
+    def _gate_state(self, name: str) -> Optional[bytes]:
+        """The gate that decided the channel's state, None when none is stored.
+
+        ``gate.json`` is read tolerantly: a missing or unreadable file is
+        read as no gate recorded, so the next refresh judges every pending
+        and rejected version again rather than stop.
+        """
+        try:
+            return (self._channel_dir(name) / "gate.json").read_bytes()
+        except OSError:
+            return None
 
     # ── verified releases ────────────────────────────────────────────────
 
@@ -580,11 +683,19 @@ class ChannelCache:
         list leaves that step out of this refresh (a previously pinned
         list for the unchanged commit is kept) and is reported, like a
         release that cannot be fetched, rather than aborting the refresh.
-        A step the index moves to another repository or signer
-        has its admission state reset, so every version is verified and
-        decided against the new source (a withdrawn version stays
-        withdrawn).  Any failure before that keeps the previous cached
-        index, admission state and commit.
+        A step the index moves to another signer keeps its states, and the
+        re-verification holds what does not verify under the new signer; a
+        step the index moves to another repository has every admitted
+        version held for an approval, even when its release verifies from
+        there.  A version the refreshed index no longer lists, through its
+        repository or its step, is held with a reason.  When the settings
+        name another uri for the channel's name than the one its state was
+        accepted at, the refresh keeps the withdrawals and judges every
+        other version again, as if the channel was never refreshed.  When
+        the gate changed since the state was decided, pending and rejected
+        versions are judged again with the new gate.  Any failure before
+        the state is written keeps the previous cached index, admission
+        state and commit.
 
         Args:
             accepted: The accepted channel to refresh.
@@ -597,91 +708,149 @@ class ChannelCache:
         Raises:
             ChannelCacheError: If the index cannot be fetched, the index does
                 not verify or names another channel, another accepted
-                channel claims a repository or the name, or a repository's
-                signer key is missing from the channel repo.
+                channel claims a repository or the name, a repository's
+                signer key is missing from the channel repo, or the cached
+                index kept changing while the refresh ran (it starts again
+                at most three times).
         """
         if all_accepted is None:
             all_accepted = accepted_channels_with_project()
         mirrors = channel_mirrors()
-        try:
-            fetched = fetch_channel_index(
-                accepted.name,
-                accepted.uri,
-                self._channel_dir(accepted.name) / "index",
-                mirrors,
-            )
-        except ChannelIndexFetchError as exc:
-            raise ChannelCacheError(
-                f"channel {accepted.name!r}: cannot fetch {accepted.uri}: {exc}"
-            ) from exc
-        commit = fetched.identity
-        tree = fetched.tree
-        try:
-            index = load_channel_index(tree)
-        except ChannelError as exc:
-            raise ChannelCacheError(
-                f"channel {accepted.name!r}: cannot parse the index at "
-                f"{commit}: {exc}"
-            ) from exc
-        if index.channel != accepted.name:
-            raise ChannelCacheError(
-                f"channel {accepted.name!r}: the index at {commit} names "
-                f"channel {index.channel!r}"
-            )
-        self._verify_index(tree, index, accepted)
-        self._check_overlap(accepted, index, all_accepted)
-        # The offered versions of every step, resolved before the lock (a
-        # ``range:`` entry lists the step repository's tags, a network read)
-        # and pinned to this index identity as server state: a re-refresh of
-        # the same commit keeps the list it was first resolved to.
-        offered = self._pinned_offered(accepted, index, commit, mirrors)
-        # The fetches and checks are done; the state change runs under the
-        # channel's lock, so it cannot interleave with an approval or a
-        # withdrawal and overwrite it with a stale copy.
-        with self._channel_lock(accepted.name):
-            previous = self.index_commit(accepted.name)
-            admission = self.admission(accepted.name)
-            sources = self.sources(accepted.name)
-            held = self.held_reasons(accepted.name)
-            self._reset_relocated_steps(index, admission, sources)
-            self._reverify_admitted(accepted, index, tree, admission, held)
-            self._admit(accepted, index, tree, admission, offered)
-            # A step the index offers but nothing was decided for (every
-            # version withdrawn or unverifiable) leaves no empty entry behind.
-            admission = {step: states for step, states in admission.items() if states}
-            # The held reasons track the held versions: a version no longer
-            # held (relocated to another source, say) leaves no reason
-            # behind.
-            held = {
-                step: {
-                    version: reason
-                    for version, reason in versions.items()
-                    if admission.get(step, {}).get(version) == HELD
+        attempts = 0
+        while True:
+            attempts += 1
+            # The cached commit is read before the fetch: under the lock
+            # below, a commit that changed meanwhile means another refresh
+            # landed a newer index while this one was fetching, and this
+            # refresh starts again rather than roll it back.
+            before = self.index_commit(accepted.name)
+            try:
+                fetched = fetch_channel_index(
+                    accepted.name,
+                    accepted.uri,
+                    self._channel_dir(accepted.name) / "index",
+                    mirrors,
+                )
+            except ChannelIndexFetchError as exc:
+                raise ChannelCacheError(
+                    f"channel {accepted.name!r}: cannot fetch {accepted.uri}: {exc}"
+                ) from exc
+            commit = fetched.identity
+            tree = fetched.tree
+            try:
+                index = load_channel_index(tree)
+            except ChannelError as exc:
+                raise ChannelCacheError(
+                    f"channel {accepted.name!r}: cannot parse the index at "
+                    f"{commit}: {exc}"
+                ) from exc
+            if index.channel != accepted.name:
+                raise ChannelCacheError(
+                    f"channel {accepted.name!r}: the index at {commit} names "
+                    f"channel {index.channel!r}"
+                )
+            self._verify_index(tree, index, accepted)
+            self._check_overlap(accepted, index, all_accepted)
+            # The offered versions of every step, resolved before the lock (a
+            # ``range:`` entry lists the step repository's tags, a network read)
+            # and pinned to this index identity as server state: a re-refresh of
+            # the same commit keeps the list it was first resolved to.
+            offered = self._pinned_offered(accepted, index, commit, mirrors)
+            # The fetches and checks are done; the state change runs under the
+            # channel's lock, so it cannot interleave with an approval or a
+            # withdrawal and overwrite it with a stale copy.
+            with self._channel_lock(accepted.name):
+                previous, previous_uri = self._index_state(accepted.name)
+                if previous != before:
+                    # Another refresh landed a different index while this
+                    # one fetched: start again from the new cached commit,
+                    # so an older index is never written back over a newer
+                    # one.  The refresh runs at most three times.
+                    if attempts >= 3:
+                        raise ChannelCacheError(
+                            f"channel {accepted.name!r}: the cached index "
+                            f"changed {attempts} times while the refresh "
+                            "ran; run the refresh again"
+                        )
+                    continue
+                admission = self.admission(accepted.name)
+                sources = self.sources(accepted.name)
+                held = self.held_reasons(accepted.name)
+                if previous_uri and not _same_uri(previous_uri, accepted.uri):
+                    # The channel was re-accepted under the same name at
+                    # another uri: the state belongs to a channel the
+                    # deployment no longer accepts.  Keep the withdrawals,
+                    # judge every other version again.
+                    admission = {
+                        step: {
+                            version: state
+                            for version, state in versions.items()
+                            if state == WITHDRAWN
+                        }
+                        for step, versions in admission.items()
+                    }
+                    admission = {
+                        step: versions
+                        for step, versions in admission.items()
+                        if versions
+                    }
+                    sources = {}
+                    held = {}
+                    # Written before the index of the new uri: a crash in
+                    # between must not leave the new channel with versions
+                    # that were admitted from the old one.
+                    _atomic_write(
+                        self._channel_dir(accepted.name) / "admission.json",
+                        _json_bytes(admission),
+                    )
+                gate_now = _gate_json(accepted.gate)
+                gate_changed = self._gate_state(accepted.name) != gate_now
+                self._relocate_steps(index, admission, sources, held)
+                self._reverify_admitted(accepted, index, tree, admission, held)
+                all_judged = self._admit(
+                    accepted, index, tree, admission, offered, gate_changed
+                )
+                # A step the index offers but nothing was decided for (every
+                # version withdrawn or unverifiable) leaves no empty entry behind.
+                admission = {
+                    step: states for step, states in admission.items() if states
                 }
-                for step, versions in held.items()
-            }
-            held = {step: versions for step, versions in held.items() if versions}
-            channel_dir = self._channel_dir(accepted.name)
-            channel_dir.mkdir(parents=True, exist_ok=True)
-            # The index first, the state derived from it after: a crash
-            # between the writes leaves the admission state lagging the
-            # index, never ahead of it, and the next refresh reconciles.
-            _atomic_write(
-                channel_dir / "index.json", _json_bytes({"index_commit": commit})
+                # The held reasons track the held versions: a version no longer
+                # held (relocated to another source, say) leaves no reason
+                # behind.
+                held = {
+                    step: {
+                        version: reason
+                        for version, reason in versions.items()
+                        if admission.get(step, {}).get(version) == HELD
+                    }
+                    for step, versions in held.items()
+                }
+                held = {step: versions for step, versions in held.items() if versions}
+                channel_dir = self._channel_dir(accepted.name)
+                channel_dir.mkdir(parents=True, exist_ok=True)
+                # The index first, the state derived from it after: a crash
+                # between the writes leaves the admission state lagging the
+                # index, never ahead of it, and the next refresh reconciles.
+                _atomic_write(
+                    channel_dir / "index.json",
+                    _json_bytes({"index_commit": commit, "uri": accepted.uri}),
+                )
+                _atomic_write(channel_dir / "admission.json", _json_bytes(admission))
+                _atomic_write(channel_dir / "sources.json", _json_bytes(sources))
+                _atomic_write(channel_dir / "held.json", _json_bytes(held))
+                if all_judged:
+                    _atomic_write(channel_dir / "gate.json", gate_now)
+                _atomic_write(
+                    self._offered_path(accepted.name, commit), _json_bytes(offered)
+                )
+            return RefreshResult(
+                channel=accepted.name,
+                index_commit=commit,
+                previous_commit=previous,
+                versions={step: dict(states) for step, states in admission.items()},
+                held={step: dict(reasons) for step, reasons in held.items()},
             )
-            _atomic_write(channel_dir / "admission.json", _json_bytes(admission))
-            _atomic_write(channel_dir / "sources.json", _json_bytes(sources))
-            _atomic_write(channel_dir / "held.json", _json_bytes(held))
-            _atomic_write(
-                self._offered_path(accepted.name, commit), _json_bytes(offered)
-            )
-        return RefreshResult(
-            channel=accepted.name,
-            index_commit=commit,
-            previous_commit=previous,
-            versions={step: dict(states) for step, states in admission.items()},
-            held={step: dict(reasons) for step, reasons in held.items()},
-        )
 
     def _verify_index(
         self, tree: Path, index: ChannelIndex, accepted: AcceptedChannel
@@ -773,39 +942,55 @@ class ChannelCache:
                             f"{accepted.name!r} and {other.name!r}"
                         )
 
-    def _reset_relocated_steps(
+    def _relocate_steps(
         self,
         index: ChannelIndex,
         admission: Dict[str, Dict[str, str]],
         sources: Dict[str, Dict[str, str]],
+        held: Dict[str, Dict[str, str]],
     ) -> None:
-        """Reset a step's admission state when its repository or signer changes.
+        """Move a step's admission state when its repository or signer changes.
 
-        Admission state is decided against a step's release records and the
-        repository and signer they are verified against; when the index
-        moves a step to another repository or signer, the states decided
-        under the old source are dropped, so :meth:`_admit` re-verifies and
-        re-decides every version against the new one.  A withdrawn version
-        stays withdrawn: withdrawal is terminal whatever the source.
+        No state is dropped: withdrawn, pending, rejected and held states
+        stay whatever the index does.  When the index moves a step to
+        another repository, every admitted version is held for an approval,
+        even when its release verifies from there: the admission was
+        decided against a source the channel no longer names.  When only
+        the signer changes, the admitted states stand and
+        :meth:`_reverify_admitted` re-verifies them against the new signer,
+        holding what does not verify.
 
         Args:
             index: The freshly verified index.
             admission: The channel's admission state, mutated in place.
             sources: The recorded ``{step: source}`` mapping, updated in
                 place to the sources this index distributes under.
+            held: The recorded held reasons, updated in place with a reason
+                per version the relocation holds.
         """
         for repository in index.repositories:
             for step_name in repository.steps:
                 recorded = sources.get(step_name)
-                if recorded is not None and (
-                    recorded.get("signer") != repository.signer
-                    or not same_source(recorded.get("repository", ""), repository.uri)
+                if recorded is not None and not same_source(
+                    recorded.get("repository", ""), repository.uri
                 ):
-                    admission[step_name] = {
-                        version: state
-                        for version, state in admission.get(step_name, {}).items()
-                        if state == WITHDRAWN
-                    }
+                    for version, state in admission.get(step_name, {}).items():
+                        if state != ADMITTED:
+                            continue
+                        reason = (
+                            "the step moved to another repository "
+                            f"({repository.uri}); approve it to admit it "
+                            "from there"
+                        )
+                        admission[step_name][version] = HELD
+                        held.setdefault(step_name, {})[version] = reason
+                        logger.warning(
+                            "channel %r: step %s %s is held: %s",
+                            index.channel,
+                            step_name,
+                            version,
+                            reason,
+                        )
                 sources[step_name] = {
                     "repository": repository.uri,
                     "signer": repository.signer,
@@ -868,16 +1053,22 @@ class ChannelCache:
         tree: Path,
         admission: Dict[str, Dict[str, str]],
         offered: Mapping[str, List[str]],
-    ) -> None:
+        gate_changed: bool = False,
+    ) -> bool:
         """Run the gate over every version the index offers, in order.
 
-        A version already in the admission state keeps its state (pending
-        stays pending until approved, held stays held until an approval
-        re-verifies it); a version in the index's withdrawn list becomes
-        withdrawn, and a withdrawn version never moves back.  A new version
-        is verified against its step release record first: one that cannot
-        be fetched or verified is left out, to be retried on the next
-        refresh.
+        Every version in an index entry's ``withdrawn`` list becomes
+        withdrawn, whether or not the entry still offers it (a maintainer
+        may move a version from ``versions:`` to ``withdrawn:``, or delete
+        its tag so a range no longer resolves it).  A version already in
+        the admission state keeps its state (pending stays pending until
+        approved, held stays held until an approval re-verifies it), unless
+        the gate changed since the state was decided: pending and rejected
+        versions are then judged again with the new gate, while admitted,
+        held and withdrawn ones are not changed by a gate change.  A new
+        version is verified against its step release record first: one that
+        cannot be fetched or verified is left out, to be retried on the
+        next refresh.
 
         Args:
             accepted: The accepted channel the gate belongs to.
@@ -886,11 +1077,22 @@ class ChannelCache:
             admission: The channel's admission state, mutated in place.
             offered: The pinned offered versions per step, from
                 :meth:`_pinned_offered`.
+            gate_changed: Whether the gate differs from the one the state
+                was decided under.
+
+        Returns:
+            Whether the gate in force has judged every pending and rejected
+            version.  When it has not, because a release did not verify, the
+            next refresh judges them again.
         """
+        all_judged = True
         keys = {fingerprint: pem for pem, fingerprint in _carried_keys(tree)}
         for repository in index.repositories:
             for step_name, step in sorted(repository.steps.items()):
                 states = admission.setdefault(step_name, {})
+                for version in step.withdrawn:
+                    if states.get(version) != WITHDRAWN:
+                        states[version] = WITHDRAWN
                 for version in offered.get(step_name, []):
                     current = states.get(version)
                     if current == WITHDRAWN:
@@ -898,14 +1100,19 @@ class ChannelCache:
                     if version in step.withdrawn:
                         states[version] = WITHDRAWN
                         continue
-                    if current in (ADMITTED, PENDING, REJECTED, HELD):
+                    if current in (ADMITTED, HELD):
                         continue
+                    if current in (PENDING, REJECTED) and not gate_changed:
+                        continue
+                    # Verify, and store, the release before the gate decides
+                    # it; one that does not verify keeps the state it has.
                     if (
                         self._verify_step_release(
                             accepted, repository, step_name, version, keys
                         )
                         is not None
                     ):
+                        all_judged = all_judged and current is None
                         continue
                     decision = admit_decision(
                         accepted.gate,
@@ -917,6 +1124,7 @@ class ChannelCache:
                         "pending": PENDING,
                         "reject": REJECTED,
                     }[decision]
+        return all_judged
 
     def _reverify_admitted(
         self,
@@ -936,7 +1144,11 @@ class ChannelCache:
         verifies moves to the ``held`` state with its reason recorded in
         ``held`` — not admitted (no resolution serves it), not withdrawn
         (an approval that re-verifies it brings it back).  A version already
-        held is left alone: only an approval re-verifies it.
+        held is left alone: only an approval re-verifies it.  A step the
+        refreshed index no longer lists, through its repository or its step
+        entry, has its admitted versions held with a reason: a version the
+        channel stopped distributing is not served on the strength of the
+        index that still listed it.
 
         When no location can be read at all, a version whose stored release
         still verifies against the current index and keys stays admitted, so
@@ -954,28 +1166,20 @@ class ChannelCache:
                 version.
         """
         keys = {fingerprint: pem for pem, fingerprint in _carried_keys(tree)}
-        for repository in index.repositories:
-            for step_name in sorted(repository.steps):
-                states = admission.get(step_name, {})
-                for version in sorted(states):
+        for step_name in sorted(admission):
+            states = admission[step_name]
+            try:
+                repository, _entry = index.step(step_name)
+            except KeyError:
+                # The refreshed index no longer lists the step, because its
+                # repository or its step entry is gone.
+                for version in sorted(states, key=parse_version):
                     if states.get(version) != ADMITTED:
                         continue
-                    try:
-                        reason = self._verify_step_release(
-                            accepted,
-                            repository,
-                            step_name,
-                            version,
-                            keys,
-                            admitted=True,
-                        )
-                    except ChannelCacheError as exc:
-                        # The index names a signer whose key the channel
-                        # repo no longer carries: the version cannot be
-                        # verified against the currently trusted keys.
-                        reason = str(exc)
-                    if reason is None:
-                        continue
+                    reason = (
+                        "the refreshed index no longer distributes the step "
+                        "from any repository"
+                    )
                     states[version] = HELD
                     held.setdefault(step_name, {})[version] = reason
                     logger.warning(
@@ -985,6 +1189,35 @@ class ChannelCache:
                         version,
                         reason,
                     )
+                continue
+            for version in sorted(states, key=parse_version):
+                if states.get(version) != ADMITTED:
+                    continue
+                try:
+                    reason = self._verify_step_release(
+                        accepted,
+                        repository,
+                        step_name,
+                        version,
+                        keys,
+                        admitted=True,
+                    )
+                except ChannelCacheError as exc:
+                    # The index names a signer whose key the channel
+                    # repo no longer carries: the version cannot be
+                    # verified against the currently trusted keys.
+                    reason = str(exc)
+                if reason is None:
+                    continue
+                states[version] = HELD
+                held.setdefault(step_name, {})[version] = reason
+                logger.warning(
+                    "channel %r: step %s %s is held: %s",
+                    accepted.name,
+                    step_name,
+                    version,
+                    reason,
+                )
 
     def _verify_step_release(
         self,
@@ -1080,7 +1313,7 @@ class ChannelCache:
         """Whether a stored release verifies against ``repository`` and ``pem``."""
         try:
             verify_stored_release(stored, repository, step, version, pem, self._store)
-        except (FetchError, ReleaseError, SignatureError):
+        except (FetchError, OSError, ReleaseError, SignatureError):
             return False
         return True
 
@@ -1120,7 +1353,9 @@ class ChannelCache:
         Raises:
             ChannelCacheError: If the channel was never refreshed, the
                 version is not spelled canonically, the step or version is
-                not one the channel offered, the version was withdrawn
+                not one the channel offered, the step is one the channel's
+                cached index no longer distributes (an approval is refused
+                while the index does not list it), the version was withdrawn
                 (a withdrawn version never comes back), or the version is
                 held and its release record still does not verify.
         """
@@ -1128,6 +1363,16 @@ class ChannelCache:
         _check_version(version)
         with self._channel_lock(channel):
             admission, states = self._step_states(channel, step)
+            index = self.cached_index(channel)
+            if index is not None:
+                try:
+                    index.step(step)
+                except KeyError:
+                    raise ChannelCacheError(
+                        f"cannot approve {step} {version} of channel "
+                        f"{channel!r}: the channel's index no longer "
+                        "distributes the step"
+                    )
             current = states.get(version)
             if current is None:
                 raise ChannelCacheError(
@@ -1301,6 +1546,37 @@ class ChannelCache:
         )
 
 
+def _gate_json(gate: ChannelGate) -> bytes:
+    """The canonical JSON of a gate's fields, as stored beside the state.
+
+    Two gates render the same bytes exactly when their fields are equal, so
+    a refresh can tell a gate that changed from one that did not.
+    """
+    auto_admit = None
+    if gate.auto_admit is not None:
+        auto_admit = ",".join(
+            f"{clause.operator}{'.'.join(str(part) for part in clause.version)}"
+            for clause in gate.auto_admit.clauses
+        )
+    return _json_bytes(
+        {
+            "auto_admit": auto_admit,
+            "manual_approval": gate.manual_approval,
+            "checks": list(gate.checks),
+            "hold_majors": gate.hold_majors,
+        }
+    )
+
+
+def _same_uri(recorded: str, accepted: str) -> bool:
+    """Whether two channel uris name the same source.
+
+    An exact match, or the git source comparison for two spellings of one
+    repository; an ``oci+`` or ``pypi+`` location matches only exactly.
+    """
+    return recorded == accepted or same_source(recorded, accepted)
+
+
 def _check_version(version: str) -> None:
     """Refuse a version that is not canonical ``MAJOR.MINOR.PATCH``.
 
@@ -1348,23 +1624,37 @@ def pinned_offered_versions(state_path: Path) -> Dict[str, List[str]]:
         state_path: The state file path of one channel and index identity.
 
     Returns:
-        The pinned lists, ascending; empty when the file carries none (an
-        identity never refreshed, or refreshed by an older server).
+        The pinned lists, ascending as versions; empty when the file
+        carries none (an identity never refreshed).
+
+    Raises:
+        ChannelCacheError: If the file exists but cannot be read, parsed or
+            shaped, naming the file.
     """
+    path = Path(state_path)
     try:
-        data = json.loads(Path(state_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        raise ChannelCacheError(f"cannot read the state file {path}: {exc}") from exc
     if not isinstance(data, dict):
-        return {}
+        raise ChannelCacheError(
+            f"the state file {path} does not hold the shape this server wrote"
+        )
     pinned: Dict[str, List[str]] = {}
     for step, versions in data.items():
-        if (
-            isinstance(step, str)
-            and isinstance(versions, list)
-            and all(isinstance(version, str) for version in versions)
-        ):
-            pinned[step] = list(versions)
+        if not isinstance(step, str) or not isinstance(versions, list):
+            raise ChannelCacheError(
+                f"the state file {path} does not hold the shape this server wrote"
+            )
+        for version in versions:
+            if not isinstance(version, str) or not _VERSION_RE.fullmatch(version):
+                raise ChannelCacheError(
+                    f"the state file {path} does not hold the shape this "
+                    "server wrote"
+                )
+        pinned[step] = sorted(versions, key=parse_version)
     return pinned
 
 
@@ -1389,12 +1679,13 @@ def _offered_versions(
         mirrors: The deployment's mirror rules; the setting's when None.
 
     Returns:
-        The offered versions, or None when no candidate location's tags
-        could be listed — the caller leaves the step out of this refresh
-        and retries on the next one, rather than failing the channel.
+        The offered versions, ascending as versions, or None when no
+        candidate location's tags could be listed — the caller leaves the
+        step out of this refresh and retries on the next one, rather than
+        failing the channel.
     """
     if entry.versions:
-        return sorted(entry.versions)
+        return sorted(entry.versions, key=parse_version)
     if mirrors is None:
         mirrors = channel_mirrors()
     tags: Optional[List[str]] = None
@@ -1422,7 +1713,7 @@ def _offered_versions(
             continue
         if VersionRange(entry.range).matches(parsed[1]):
             offered.append(parsed[1])
-    return sorted(offered)
+    return sorted(offered, key=parse_version)
 
 
 def _json_bytes(data: object) -> bytes:
@@ -1431,13 +1722,24 @@ def _json_bytes(data: object) -> bytes:
 
 
 def _atomic_write(target: Path, data: bytes) -> None:
-    """Write ``data`` to ``target`` atomically (a reader sees all or nothing)."""
+    """Write ``data`` to ``target`` atomically (a reader sees all or nothing).
+
+    The file and its directory are fsynced, so a crash of the host cannot
+    leave a truncated state file behind.
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, target)
+        directory = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise

@@ -23,7 +23,8 @@ import pytest
 import requests
 import yaml
 from click.testing import CliRunner
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 from libgbtest.catalogue import (
     git,
     new_keypair,
@@ -1031,3 +1032,22 @@ def test_startup_validation_names_the_bad_accepted_channel() -> None:
         with pytest.raises(click.UsageError, match="accepted_channels entry 'acme'"):
             _validate_accepted_channels("standalone")
         _validate_accepted_channels("create-spaces")  # does not use channels
+
+
+def test_a_damaged_state_file_is_reported(published, tmp_path) -> None:
+    """The endpoints answer with the file to repair."""
+    _step, channel, _commit, settings = published
+    app = FastAPI()
+    app.mount("/channels", channels_api.channels_api)
+    with (
+        override_catalogue_settings(settings),
+        patch.object(channels_api, "is_super_admin", return_value=True),
+    ):
+        request = _fake_request()
+        channels_api.refresh_channel(channel.name, request)
+        cache = ChannelCache(Path(settings.catalogue_store_dir))
+        (cache._channel_dir(channel.name) / "admission.json").write_text("{")
+        with patch.object(channels_api, "_require_super_admin"):
+            reply = TestClient(app).get(f"/channels/{channel.name}/status")
+    assert reply.status_code == 500
+    assert "admission.json" in reply.json()["detail"]

@@ -270,7 +270,11 @@ Fields:
     three numeric parts. A partial version is padded with zeros, so `<2` is
     `<2.0.0`.
   - `withdrawn`: an optional list of versions that are listed or in range but
-    not distributed. A withdrawn version is never distributed.
+    not distributed. A withdrawn version is never distributed. Every version
+    in the list becomes `withdrawn` in the server's admission state at the
+    next refresh, whether or not the entry still offers it: a maintainer
+    withdraws a version by moving it from `versions:` to `withdrawn:` (or
+    deleting its tag), and the withdrawal reaches the state either way.
 
 The index refuses a duplicate repository URI within the channel, and refuses a
 step distributed from two repositories of the same channel.
@@ -413,12 +417,19 @@ The server tries locations in order and verifies every copy:
    the simple index, each unpacked and checked against the record's
    signature and content hash before use.
 
-The first verifiable copy wins; its tree lands in the shared catalogue
-store under the `(repository, commit)` key a git fetch would have used, so
-resolution finds it there whatever location served it. A version no
-location serves a verifiable copy of is left out of the admission state and
-retried on the next refresh. A step's lineage records which location served
-the copy (`location=git ...`, `location=oci ...`, `location=pypi ...`), and
+The first verifiable copy wins. A git copy's tree lands in the shared
+catalogue store under the `(repository, commit)` key a git fetch would have
+used; a distribution copy installs only the files the record's content hash
+covers (the step directory and the shared files its definition declares),
+under a store key of that one release, so two steps released at one commit
+never share a stored tree and a file a copy carries beside the covered ones
+is never installed. The installed tree is verified before it is used, and a
+stored tree that no longer verifies is replaced from a good source,
+atomically, at refresh and at resolution; a reader of a tree sees the old
+tree or the new one, never a partial one. A version no location serves a
+verifiable copy of is left out of the admission state and retried on the
+next refresh. A step's lineage records which location served the copy
+(`location=git ...`, `location=oci ...`, `location=pypi ...`), and
 `gb build lineage` prints it.
 
 An accepted channel may itself live at an OCI or PyPI location: the
@@ -535,32 +546,71 @@ distributions the index lists for the repository, in order (see
 [Distribution](#distribution)). A version no location serves a verifiable
 copy of is left out and retried on the next refresh. A version already in the
 admission state keeps its state, so a pending version stays pending until
-approved.
+approved — unless the gate changed since the state was decided: pending and
+rejected versions are then judged again with the new gate, while admitted,
+held and withdrawn ones are not changed by a gate change (a version an admin
+approved stays admitted). The gate that decided is stored beside the state,
+as canonical JSON of its fields.
 
 Every refresh also re-checks what it already admitted: each `admitted`
 version's release record is fetched and verified again, against the keys the
 freshly verified index trusts for its repository. Trust changes — a signer
 key rotated, a record rewritten, a key the channel repo no longer carries —
 and a version that no longer verifies moves to the `held` state, with the
-reason recorded beside the admission state. The refresh reports every held
-version (`gb channel refresh` prints each one with its reason), and
-`gb channel status` shows them. A held version is not admitted (no step
-resolution serves it) and not withdrawn (a withdrawal is terminal): it stays
-held until an approval re-verifies it, and a refresh never restores one on
-its own.
+reason recorded beside the admission state. A version whose repository or
+step the refreshed index no longer lists is held the same way, and an
+approval of it is refused while the index does not list it. The refresh
+reports every held version (`gb channel refresh` prints each one with its
+reason), and `gb channel status` shows them. A held version is not admitted
+(no step resolution serves it) and not withdrawn (a withdrawal is terminal):
+it stays held until an approval re-verifies it, and a refresh never restores
+one on its own.
+
+A step the index moves to another signer keeps every state: the admitted
+versions are re-verified against the new signer and held when they do not
+verify, and pending, rejected, held and withdrawn states are untouched. A
+step the index moves to another repository has every admitted version held
+for an approval, even when its release verifies from there. A channel
+re-accepted under the same name at another uri starts over: the refresh
+keeps the withdrawals and judges every other version again, and until it
+runs, resolution of the channel refuses.
 
 The refresh stores each verified release record with its signature. A build
 resolves an admitted version from the stored record and the step tree in the
 store, and verifies both again, so it does not need the step repository to be
-reachable. When a refresh can read no location of an admitted version, the
-version stays admitted as long as its stored record still verifies against
-the current index and keys; the server logs a warning. When a location serves
-another record under the same version, the version is held and the reason
-names both commits and content hashes; an approval accepts the new record.
+reachable. The signer and repository a resolution verifies against come from
+the server's current cached index, whatever index the space accepted, so a
+key the current index removed is never used. When a refresh can read no
+location of an admitted version, the version stays admitted as long as its
+stored record still verifies against the current index and keys; the server
+logs a warning. When a location serves another record under the same
+version, the version is held and the reason names both commits and content
+hashes; an approval accepts the new record.
+
+The channel's state lives in JSON files beside the cached index (the
+admission state, the sources, the held reasons, the withdrawal reasons, the
+recorded index commit and uri, the pinned offered lists). A state file that
+does not exist means the empty state. A state file that exists but cannot be
+read or parsed, or holds the wrong shape, is an error that stops the
+channel's refresh, approvals, withdrawals and resolutions, naming the file,
+rather than decide on a state the server could not read. The stored release
+records are the exception: they are verified at each use, so an unreadable
+one is only skipped. State files are written atomically, with the file and
+its directory flushed to disk, so a crash of the host cannot leave a
+truncated state behind.
+
+The cached index commit is read before the refresh fetches and compared
+under the channel's lock: when another refresh landed a different index
+meanwhile, the refresh starts again from the new cached commit (at most
+three runs, then an error), so a slow refresh never replaces a newer index
+with an older one.
 
 Any failure before the index is recorded keeps the previous cached index,
 admission state and commit. The verified step trees land in the shared
-catalogue store, where step resolution finds them.
+catalogue store, where step resolution finds them. Versions are ordered as
+versions, not as text, everywhere the server lists or judges them: the gate
+judges them in ascending order, and `1.2.0` precedes `1.10.0` in every list
+and message.
 
 A `range:` step entry is resolved to a concrete version list once, at the
 refresh of the index commit it belongs to: the list is pinned as server
@@ -588,7 +638,9 @@ A version ends in one of five states: `admitted`, `pending`, `rejected`,
   rejected version, moving it to `admitted`. Approving a **held** version
   re-verifies its release record first — against the channel's cached index
   and the keys it carries — and refuses, with the reason, while the record
-  still does not verify; an approval is the only way back from `held`.
+  still does not verify; an approval is the only way back from `held`. An
+  approval is refused while the channel's cached index no longer
+  distributes the step.
 - `gb channel withdraw NAME STEP VERSION --reason REASON` (admin) withdraws a
   version, recording the reason. The version must be one the channel offered,
   spelled canonically (`1.2.3`, not `01.2.3`): a withdrawal that would

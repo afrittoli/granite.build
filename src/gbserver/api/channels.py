@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from gbcommon.catalogue.lockfile import parse_ref
@@ -53,8 +54,22 @@ from gbserver.spaces.db_space import channel_state_key, get_space_config_uri
 from gbserver.spaces.local_secrets_isolation import load_space_config
 from gbserver.spaces.user_spaces_list import space_access_check
 from gbserver.storage.singleton_storage import get_admin_storage
+from gbserver.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 channels_api = FastAPI()
+
+
+@channels_api.exception_handler(ChannelCacheError)
+def _cache_error(_request: Request, exc: ChannelCacheError) -> JSONResponse:
+    """Report a channel state the server cannot read, with the file it is in."""
+    logger.error("%s", exc)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": str(exc)},
+    )
+
 
 #: The most channel step references one recipe-lock request may resolve.
 #: Each reference runs a full channel pool lookup, so an unbounded request
