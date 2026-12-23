@@ -138,6 +138,12 @@ class Step(Entity):
                 if p.is_dir() and p.name != "gbstep":
                     target_step_dir = p
                     break
+            else:
+                raise ValueError(
+                    f"no step found at {URI.get_uristr(stepuri)}; a build is sent "
+                    "to the server without the folders beside its build.yaml, so "
+                    "a file: step needs a path that exists on the server"
+                )
 
             target_dir = target_step_dir  # step dir NOT containing the step.yaml
             dest = target_dir / STEP_FILE_NAME

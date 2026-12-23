@@ -214,7 +214,7 @@ class BuildValidation:
                     else:
                         space = Space(uri=space_uri, username=username)
                 logger.info("using Space with uri: %s", space.uristr)
-                BuildValidation.__create_space_and_build(
+                build = BuildValidation.__create_space_and_build(
                     build_archive=build_archive,
                     space=space,
                     username=username,
@@ -222,6 +222,8 @@ class BuildValidation:
                     force_fetch=True,
                     dry_run=dry_run,
                 )
+                if build.recipe_warning:
+                    errors.add_warning(warning=build.recipe_warning)
             except GBValidationErrorsException as gbe:
                 gbe_errors = gbe.errors
                 assert isinstance(gbe_errors, GBValidationErrors)

@@ -544,7 +544,8 @@ repository's signer key, and checked against the step repository's tree at the
 commit the record names — or, when git cannot be reached, from the
 distributions the index lists for the repository, in order (see
 [Distribution](#distribution)). A version no location serves a verifiable
-copy of is left out and retried on the next refresh. A version already in the
+copy of gets no state, is reported as `not judged` with the reason, and is
+retried on the next refresh. A version already in the
 admission state keeps its state, so a pending version stays pending until
 approved — unless the gate changed since the state was decided: pending and
 rejected versions are then judged again with the new gate, while admitted,
@@ -563,8 +564,10 @@ approval of it is refused while the index does not list it. The refresh
 reports every held version (`gb channel refresh` prints each one with its
 reason), and `gb channel status` shows them. A held version is not admitted
 (no step resolution serves it) and not withdrawn (a withdrawal is terminal):
-it stays held until an approval re-verifies it, and a refresh never restores
-one on its own.
+it stays held until an approval re-verifies it. A version held only because
+the index stopped listing its step is the exception: when the index lists the
+step again from the same repository and the release still verifies, the refresh
+admits it again.
 
 A step the index moves to another signer keeps every state: the admitted
 versions are re-verified against the new signer and held when they do not
@@ -583,7 +586,8 @@ the server's current cached index, whatever index the space accepted, so a
 key the current index removed is never used. When a refresh can read no
 location of an admitted version, the version stays admitted as long as its
 stored record still verifies against the current index and keys; the server
-logs a warning. When a location serves another record under the same
+logs a warning. This holds even when the step tree is missing from the store:
+a build then fetches the tree and verifies it, or fails. When a location serves another record under the same
 version, the version is held and the reason names both commits and content
 hashes; an approval accepts the new record.
 
@@ -620,8 +624,9 @@ cache directory, outside the fetched index tree) and a later refresh of the
 same commit keeps it, so a tag pushed after the channel published the index
 changes nothing until the channel publishes a new one. The tags are listed
 through the `channel_mirrors:` rewrites like every other fetch; a repository
-no location can list leaves its step out of that refresh (reported, and
-retried on the next one) instead of failing the whole channel. An
+no location can list keeps the versions the previous index offered, as far as
+the entry's range has them. The refresh reports it, and the next one lists the
+tags again. An
 `offered.json`
 inside a fetched index tree — a git checkout, an OCI artifact or a wheel —
 is ignored (and excluded when a channel is packaged): the pinned list is
@@ -732,9 +737,10 @@ Each subscription names an accepted channel and may hold:
   any other schedule is refused. A subscription without a schedule is always
   due.
 - `narrow`: what the space takes from the channel. `steps` lists the step
-  names subscribed to; `caps` maps a step to a version range cap, and a
-  resolution above the cap is refused, whatever the gate admitted. Without
-  `narrow` the subscription takes the whole channel.
+  names subscribed to; without it the space takes every step. `caps` maps a
+  step to a version range cap, and a resolution above the cap is refused,
+  whatever the gate admitted. Either may be given alone. Without `narrow` the
+  subscription takes the whole channel.
 
 ### Updating
 
@@ -798,6 +804,12 @@ its release record) or from the builtins the server ships. Unreleased
 steps — one still being developed, not yet cut as a release — are tested
 on a development server, where the `any` policy admits them by `git://`
 URI or by `file://` path.
+
+A `file://` step is the path of an implementation in a clone of its repository,
+for example `file:///work/eval-steps/eval/score/bash`. When its `step.yaml`
+names the step it `implements`, the step runs as its release will: the config
+is checked against the definition and exported, and the `shared_files` are
+copied. It carries no version and no channel in the build record.
 
 ## Lock files
 
@@ -863,7 +875,8 @@ its lock file travel with the build archive; a
 restart of the build serves the lock copy the server stored on the first
 run, never one read from the archive again.
 
-`gb build lineage` prints a channel step's record — its channel, version,
+`gb build status` prints the version each channel reference of the build ran,
+and the reason when the build failed. `gb build lineage` prints a channel step's record — its channel, version,
 commit, content hash, that it verified, whether a lock entry pinned it, and
 which location served the verified copy; `--show-withdrawn` decorates a
 record whose version the channel has since withdrawn (see

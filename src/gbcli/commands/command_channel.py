@@ -481,6 +481,10 @@ def refresh(name):
     for step, versions in sorted((result.get("held") or {}).items()):
         for version, reason in sorted(versions.items()):
             click.echo(f"held {step} {version}: {reason}")
+    # A version no release could be read for has no state yet.
+    for step, versions in sorted((result.get("skipped") or {}).items()):
+        for version, reason in sorted(versions.items()):
+            click.echo(f"not judged {step} {version}: {reason}")
 
 
 @cli.command()

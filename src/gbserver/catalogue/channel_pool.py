@@ -385,10 +385,17 @@ class ChannelPool:
         self._check_source(channel)
         commit = self.cache.space_commit(self._state_key, channel)
         if not commit:
+            update = f"gb space channels update {self.space} {channel}"
+            if not self.cache.index_commit(channel):
+                raise CatalogueError(
+                    channel,
+                    "the server never refreshed the channel; a system admin runs: "
+                    f"gb channel refresh {channel}, then a space admin runs: {update}",
+                )
             raise CatalogueError(
                 channel,
                 f"space {self.space!r} accepted no index of the channel yet; "
-                "run: gb space channels update",
+                f"run: {update}",
             )
         tree = self.cache.index_tree(channel, commit)
         if not tree.is_dir():
@@ -476,7 +483,7 @@ class ChannelPool:
         narrow = subscription.narrow
         if narrow is None:
             return True
-        if step not in narrow.steps:
+        if narrow.steps and step not in narrow.steps:
             return False
         cap = narrow.caps.get(step)
         return cap is None or cap.matches(version)
@@ -508,22 +515,16 @@ class ChannelPool:
                 differs from the release record's.
         """
         version = locked.version
-        if version in offered and version not in candidates:
-            states = self.cache.admission(channel).get(step, {})
-            index_withdrawn = self._index_withdrawn(index, step, version)
-            if states.get(version) == WITHDRAWN or index_withdrawn:
-                reason = self.cache.reasons(channel).get(f"{step}/{version}", "")
-                raise CatalogueError(
-                    channel,
-                    f"the locked {step} {version} is withdrawn"
-                    + (f": {reason}" if reason else "")
-                    + "; update the lock",
-                )
-        if version not in candidates:
+        if version not in offered:
             raise CatalogueError(
                 channel,
-                f"the lock pins {step} {version}, which the channel no longer "
-                "offers this space as an admitted version; update the lock",
+                f"the lock pins {step} {version}, which the index this space "
+                "accepted does not offer; update the lock",
+            )
+        problem = self._unavailable(channel, index, step, version)
+        if problem:
+            raise CatalogueError(
+                channel, f"the locked {step} {version} {problem}; update the lock"
             )
         if requirement is not None and not _requirement_range(
             channel, requirement
@@ -668,6 +669,31 @@ class ChannelPool:
             location=location,
         )
 
+    def _unavailable(self, channel: str, index: Any, step: str, version: str) -> str:
+        """Why the space cannot use an offered version, or ``""`` when it can."""
+        state = self.cache.admission(channel).get(step, {}).get(version)
+        reason = ""
+        if state == WITHDRAWN or self._index_withdrawn(index, step, version):
+            problem = "is withdrawn"
+            reason = self.cache.reasons(channel).get(f"{step}/{version}", "")
+        elif state == PENDING:
+            problem = "is pending approval"
+        elif state == REJECTED:
+            problem = "was rejected by the channel's gate"
+        elif state == HELD:
+            problem = "is held"
+            reason = self.cache.held_reasons(channel).get(step, {}).get(version, "")
+        elif state != ADMITTED:
+            problem = (
+                "is not admitted: no refresh has read a release of it that "
+                "verifies (gb channel refresh gives the reason)"
+            )
+        elif not self._within(self._subscriptions[channel], step, version):
+            problem = "is excluded by the space's narrowing (narrow: in space.yaml)"
+        else:
+            return ""
+        return problem + (f": {reason}" if reason else "")
+
     def _no_candidate(
         self,
         channel: str,
@@ -692,35 +718,17 @@ class ChannelPool:
             target += f"@{major}"
         if requirement:
             target += f" {requirement}"
-        subscription = self._subscriptions[channel]
         states = self.cache.admission(channel).get(step, {})
-        reasons = self.cache.reasons(channel)
-        held = self.cache.held_reasons(channel).get(step, {})
         details: List[str] = []
-        pending = False
         for version in offered:
-            state = states.get(version)
-            if state == WITHDRAWN or self._index_withdrawn(index, step, version):
-                reason = reasons.get(f"{step}/{version}", "")
-                details.append(
-                    f"{version} is withdrawn" + (f": {reason}" if reason else "")
-                )
-            elif state == PENDING:
-                pending = True
-                details.append(f"{version} is pending approval")
-            elif state == REJECTED:
-                details.append(f"{version} was rejected by the channel's gate")
-            elif state == HELD:
-                reason = held.get(version, "")
-                details.append(f"{version} is held" + (f": {reason}" if reason else ""))
-            elif state != ADMITTED:
-                details.append(f"{version} is not admitted")
-            elif not self._within(subscription, step, version):
-                details.append(f"{version} is excluded by the space's narrowing")
+            problem = self._unavailable(channel, index, step, version)
+            if problem:
+                details.append(f"{version} {problem}")
             elif range_ is not None and not range_.matches(version):
                 details.append(
                     f"{version} is outside the recipe's requirement {requirement}"
                 )
+        pending = any(states.get(version) == PENDING for version in offered)
         message = (
             f"no version of {target} in this space: channel {channel} offers "
             f"[{', '.join(offered)}], admitted [{', '.join(admitted)}]"

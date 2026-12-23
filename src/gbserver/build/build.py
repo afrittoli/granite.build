@@ -281,6 +281,8 @@ class Build(BuildEntity):
     event_q: asyncio.Queue
     targets: Dict[str, Target]
     allow_partial_builds: bool = False
+    #: What a build that runs without locked versions says, "" otherwise.
+    recipe_warning: str = ""
 
     def __init__(
         self: Self,
@@ -386,13 +388,14 @@ class Build(BuildEntity):
             )
             if recipe is not None and recipe.unlocked:
                 # A warning, not an error: the build runs unlocked.
-                self.val_errors.add_warning(
-                    warning=(
-                        f"the recipe {recipe.name} has no lock for: "
-                        f"{', '.join(recipe.unlocked)}; these references "
-                        "resolve as an unlocked build"
-                    )
+                self.recipe_warning = (
+                    f"the recipe {recipe.name} has no lock for: "
+                    f"{', '.join(recipe.unlocked)}; the build takes the newest "
+                    "version the recipe allows, and a later build may take "
+                    "another; to pin them, run: gb recipe lock <recipe-dir> "
+                    "--space <space>"
                 )
+                self.val_errors.add_warning(warning=self.recipe_warning)
             logger.info(
                 "build %s after super.__init__ self.event_q: %s %s",
                 self.build_id,

@@ -495,6 +495,26 @@ def _export_tree(repo: Path, ref: str, destination: Path) -> None:
                 _fail(f"cannot read the tree at {ref} in {repo}: {detail}")
 
 
+def _already_released(
+    repo: Path, step_dir: str, definition: "StepDefinition", tag: str
+) -> str:
+    """The error for a version that has its tag, with what to do next."""
+    paths = [step_dir, *definition.shared_files]
+    message = f"tag {tag} already exists"
+    if _git(repo, "status", "--porcelain", "--", *paths):
+        return (
+            f"{message}, and {step_dir} has changes that are not committed; a "
+            "release is made from the last commit: commit them, with a higher "
+            "version in definition.yaml"
+        )
+    if _git(repo, "diff", "--name-only", tag, "HEAD", "--", *paths):
+        return (
+            f"{message}, and the step changed since; set a higher version in "
+            "definition.yaml and commit it"
+        )
+    return f"{message}, and the step did not change since; there is nothing to release"
+
+
 def _previous_release(
     repo: Path, step: str, step_dir: str, major: int
 ) -> "tuple[str, StepDefinition] | None":
@@ -643,6 +663,7 @@ def _check_implementations(
     released: list[object] = []
     for implementation in candidates:
         path = implementation.template or implementation.dir / "step.yaml"
+        path = path.relative_to(tree)
         target = implementation.data.get("implements")
         if target != definition.ref:
             name, major = _implementation_target(implementation.data, path)
@@ -752,7 +773,7 @@ def _run_check(repo: Path, step_dir: str) -> "tuple[StepDefinition, str, str]":
                 )
             tag = tag_for(definition.name, definition.version)
             if _git(repo, "tag", "--list", tag):
-                _fail(f"tag {tag} already exists")
+                _fail(_already_released(repo, step_dir, definition, tag))
             refuse_excluded_names(tree, step_dir, definition.shared_files)
             _check_implementations(tree, step_dir, definition)
             try:
@@ -828,6 +849,13 @@ def check(repo_root, step_dir):
         )
     else:
         click.echo(f"first release of {definition.name} {definition.version} ({tag})")
+        if _version_key(definition.version)[1:] != (0, 0):
+            click.echo(
+                f"warning: this repository has no tag of an earlier release of "
+                f"{definition.name}, so its version was not compared with one; if "
+                "there was a release, run: git fetch --tags",
+                err=True,
+            )
     click.echo(f"ok {definition.ref} at {step_dir}")
 
 

@@ -220,6 +220,25 @@ class TestStepCheck:
         result = _invoke(["check", str(repo), "eval/unitxt"])
         assert result.exit_code == 1
         assert "tag eval/unitxt/v1.0.0 already exists" in result.stderr
+        assert "nothing to release" in result.stderr
+
+        script = repo / "eval/unitxt/notes.txt"
+        script.write_text("changed")
+        result = _invoke(["check", str(repo), "eval/unitxt"])
+        assert "not committed" in result.stderr
+
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "change")
+        result = _invoke(["check", str(repo), "eval/unitxt"])
+        assert "the step changed since; set a higher version" in result.stderr
+
+    def test_a_first_release_with_a_later_version_warns(self, tmp_path: Path) -> None:
+        """A clone without tags cannot compare the contract."""
+        repo = _repo(tmp_path)
+        _write_definition(repo, _definition(version="1.0.1"))
+        result = _invoke(["check", str(repo), "eval/unitxt"])
+        assert result.exit_code == 0, result.output
+        assert "git fetch --tags" in result.stderr
 
     def test_refuses_missing_version(self, tmp_path: Path) -> None:
         repo = _repo(tmp_path)

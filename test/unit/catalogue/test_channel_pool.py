@@ -583,8 +583,8 @@ def test_a_space_loads_with_a_subscription_the_server_does_not_accept(
     with pytest.raises(CatalogueError, match="does not accept"):
         pool.lookup("acme", STEP, 1)
     # gb is accepted (built in), so its lookup gets as far as the missing
-    # accepted index, not the server's refusal.
-    with pytest.raises(CatalogueError, match="accepted no index"):
+    # index, not the server's refusal.
+    with pytest.raises(CatalogueError, match="gb channel refresh gb, then"):
         pool.lookup("gb", STEP, 1)
 
 
@@ -1424,3 +1424,30 @@ def test_versions_are_ordered_as_versions_not_as_text(tmp_path) -> None:
     with pytest.raises(CatalogueError, match="no version of") as refused:
         pool.lookup(channel.name, STEP, 1)
     assert "offers [1.2.0, 1.10.0]" in str(refused.value)
+
+
+def test_a_cap_needs_no_steps_list(tmp_path: Path) -> None:
+    """A cap alone limits its step and leaves the rest of the channel."""
+    step = _step_repo(tmp_path, versions=("1.0.0", "2.0.0"))
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path,
+        step,
+        {"versions": ["1.0.0", "2.0.0"]},
+        gate={"auto_admit": ">=1", "hold_majors": False},
+        narrow=Narrow(caps={"other/step": parse_range("<1")}),
+    )
+    assert pool.lookup(channel.name, STEP).version == "2.0.0"
+
+
+def test_a_lock_above_the_cap_names_the_narrowing(tmp_path: Path) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0", "2.0.0"))
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path,
+        step,
+        {"versions": ["1.0.0", "2.0.0"]},
+        gate={"auto_admit": ">=1", "hold_majors": False},
+        narrow=Narrow(caps={STEP: parse_range("<2")}),
+    )
+    entry = LockEntry(version="2.0.0", commit="c", content_hash="h", repository="r")
+    with pytest.raises(CatalogueError, match="excluded by the space's narrowing"):
+        pool.lookup(channel.name, STEP, 2, None, entry)

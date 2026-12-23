@@ -13,6 +13,9 @@ key.  This also covers the major a reference must name outside a recipe
 to a shorter name (U-17).
 """
 
+import io
+import zipfile
+from base64 import b64encode
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlparse
@@ -24,6 +27,7 @@ from libgbtest.catalogue import release_channel, release_step
 from gbcommon.catalogue.signing import public_key_fingerprint
 from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
+from gbserver.buildrunner.validation import BuildValidation
 from gbserver.catalogue.channel_cache import ChannelCache
 from gbserver.catalogue.channel_pool import ChannelPool
 from gbserver.catalogue.channels_config import (
@@ -549,6 +553,21 @@ def test_a_recipe_without_a_lock_names_its_unlocked_references(subscribed, tmp_p
     assert any(
         "has no lock for" in warning and ref in warning for warning in warnings
     ), warnings
+
+    # ``gb build validate`` and ``gb build start`` show the validation response.
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for path in build_dir.iterdir():
+            archive.write(path, path.name)
+    _step, _channel, settings, _pool = subscribed
+    with override_catalogue_settings(settings):
+        errors = BuildValidation.validate_build_archive(
+            build_archive=b64encode(buffer.getvalue()).decode(),
+            username="someone",
+            space_uri=(tmp_path / "space").resolve().as_uri(),
+        )
+    assert errors.is_valid(), str(errors)
+    assert ["has no lock for" in w.warning for w in errors.warnings] == [True]
 
 
 def test_a_failure_reason_keeps_the_explanation() -> None:

@@ -756,3 +756,15 @@ def test_the_readme_mirror_example_survives_the_url_policy():
         # A target the policy refuses would make the documented rule fail
         # on first use; _validate_url raises DistributionError when it does.
         _validate_url(rule["to"])
+
+
+def test_a_trailing_slash_does_not_change_a_mirror_rule():
+    for source, target in (
+        ("https://github.com/acme/", "https://git.internal/acme"),
+        ("https://github.com/acme", "https://git.internal/acme/"),
+        ("https://github.com/acme/", "https://git.internal/acme/"),
+    ):
+        rules = _mirrors([{"from": source, "to": target}])
+        assert mirror_candidates("https://github.com/acme/x.git", rules)[0] == (
+            "https://git.internal/acme/x.git"
+        )

@@ -327,6 +327,7 @@ def refresh_channel(name: str, request: Request) -> dict:
         "previous_commit": result.previous_commit,
         "versions": {step: dict(states) for step, states in result.versions.items()},
         "held": {step: dict(reasons) for step, reasons in result.held.items()},
+        "skipped": {step: dict(why) for step, why in result.skipped.items()},
     }
 
 
