@@ -17,6 +17,7 @@ that cannot be written fails the run.
 import json
 from pathlib import Path
 from time import monotonic, sleep
+from types import SimpleNamespace
 from typing import Self
 
 import pytest
@@ -502,6 +503,48 @@ class TestChannelResolutionBuilds(AbstractBuildTest):
         assert isinstance(failed, StoredBuild)
         assert failed.status == Status.FAILED, failed.status
         assert "the store is read-only" in failed.failure_reason
+
+    def test_a_run_that_resolved_other_versions_than_a_concurrent_one_stops(
+        self, tmp_path
+    ):
+        """Two runs of one build never go on with different versions."""
+        channel = _Channel(tmp_path)
+        build_id, stale = self._run_build(
+            tmp_path, _target("t0"), channel.space_dir.resolve().as_uri()
+        )
+        runner = BuildRunner(
+            stale, space_uri=channel.space_dir.resolve().as_uri(), create_pr=False
+        )
+        lineage = {
+            "resolution": "channel",
+            "channel": "acme",
+            "step": STEP,
+            "major": 2,
+            "version": "2.3.0",
+            "commit": "c",
+            "content_hash": "h",
+            "repository": "r",
+        }
+        entry = {k: lineage[k] for k in ("version", "commit", "content_hash")}
+        entry["repository"] = "r"
+        build = SimpleNamespace(
+            targets={
+                "t0": SimpleNamespace(
+                    targetsteps=[SimpleNamespace(catalogue_lineage=lineage)]
+                )
+            }
+        )
+        record = runner._BuildRunner__record_channel_resolution
+        store = self.storage.build_storage
+
+        store.update_fields(
+            build_id, {"channel_resolution": {REF: entry | {"version": "2.4.0"}}}
+        )
+        with pytest.raises(ValueError, match="another run of build"):
+            record(build)
+
+        store.update_fields(build_id, {"channel_resolution": {REF: entry}})
+        record(build)
 
     @staticmethod
     def _wait_for_file(path: Path, timeout: float) -> None:

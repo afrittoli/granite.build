@@ -661,6 +661,17 @@ class BuildRunner(AbstractBuildRunner):
                 self.stored_build.uuid,
                 len(record),
             )
+            return
+        stored = self.storage.build_storage.get_by_uuid(self.stored_build.uuid)
+        if isinstance(stored, StoredBuild) and stored.channel_resolution not in (
+            {},
+            record,
+        ):
+            raise ValueError(
+                f"another run of build {stored.uuid} resolved other versions of "
+                "its channel steps; start the build again to run the versions "
+                "that run recorded"
+            )
 
     def __extract_build_archive(
         self: Self, stored_build: StoredBuild, build_dir: Path
