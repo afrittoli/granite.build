@@ -18,7 +18,7 @@ from asyncio import Event, Queue
 from base64 import b64decode
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Optional, Self, Union
+from typing import Callable, Dict, Optional, Self, Union
 
 from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
@@ -413,9 +413,7 @@ class BuildRunner(AbstractBuildRunner):
                     return
 
                 workspace_dir = self.workspace_dir / WORKSPACE_BUILDS_DIR
-                workspace_dir.mkdir(
-                    mode=DEFAULT_DIR_PERMS, parents=True, exist_ok=True
-                )
+                workspace_dir.mkdir(mode=DEFAULT_DIR_PERMS, parents=True, exist_ok=True)
 
                 if not self.__setup(space):  # type: ignore[arg-type]
                     return  # Log messages were issued.
@@ -442,7 +440,11 @@ class BuildRunner(AbstractBuildRunner):
                     # A restart serves the recipe's lock entries its first run
                     # read from the archive, the same way: from server-side
                     # storage, never from the client-controlled archive again.
+                    # The channel resolution its first attempt picked is
+                    # served the same way, so a retry or a restart of one
+                    # build runs one version of each channel step.
                     recorded_lock=self.stored_build.recipe_lock or None,
+                    recorded_resolution=self.stored_build.channel_resolution or None,
                 )
 
                 if build.val_errors and not build.val_errors.is_valid(
@@ -450,7 +452,8 @@ class BuildRunner(AbstractBuildRunner):
                 ):
                     self.build_message_logger.warning(str(build.val_errors))
 
-                self.__record_recipe_lock(build_dir)
+                self.__record_recipe_lock()
+                self.__record_channel_resolution(build)
 
                 lineage_body = STARTING_BUILD_MESSAGE.format(
                     build_status_link=get_build_status_link(build_id)
@@ -575,7 +578,7 @@ class BuildRunner(AbstractBuildRunner):
             )
         return success
 
-    def __record_recipe_lock(self: Self, build_dir: Path) -> None:
+    def __record_recipe_lock(self: Self) -> None:
         """Store, with the build, the lock entries its recipe carried.
 
         On the first run of a build whose recipe carries a lock file
@@ -584,42 +587,80 @@ class BuildRunner(AbstractBuildRunner):
         server-side record (``StoredBuild.recipe_lock``): they are written
         once and never overwritten, and a restart serves them in place of
         the copy the archive holds, so a client-supplied file is never
-        trusted again.
+        trusted again.  A lock that cannot be written fails the run: a
+        restart would otherwise trust the client's archive again.
         """
         from gbcommon.catalogue.lockfile import LockFile
         from gbcommon.uri.space import SpaceURI
 
-        try:
-            _requirements, locked = SpaceURI.current_recipe_channels()
-            if not locked:
-                return
-            record = lock_record(LockFile(steps=locked))
-            if not self.stored_build.recipe_lock:
-                # Written once, on the first run that carries a lock; never
-                # overwritten.  The should_update guard makes the
-                # check-and-set atomic against a concurrent run.
-                updated = self.storage.build_storage.update_fields(
-                    self.stored_build.uuid,
-                    {"recipe_lock": record},
-                    should_update=lambda item: not item.recipe_lock,
-                    update_updated_time=False,
-                )
-                if updated is not None:
-                    self.stored_build = updated
-                    logger.info(
-                        "build %s: recorded the lock entries its recipe "
-                        "carried",
-                        self.stored_build.uuid,
-                    )
-        except Exception as e:  # the run itself is not affected
-            logger.warning(
-                "build %s: cannot record the lock entries its recipe "
-                "carried; a restart reads the lock from the archive again: "
-                "%s",
-                self.stored_build.uuid,
-                e,
-            )
+        _requirements, locked = SpaceURI.current_recipe_channels()
+        if not locked:
             return
+        record = lock_record(LockFile(steps=locked))
+        if not self.stored_build.recipe_lock:
+            # Written once, on the first run that carries a lock; never
+            # overwritten.  The should_update guard makes the
+            # check-and-set atomic against a concurrent run.
+            updated = self.storage.build_storage.update_fields(
+                self.stored_build.uuid,
+                {"recipe_lock": record},
+                should_update=lambda item: not item.recipe_lock,
+                update_updated_time=False,
+            )
+            if updated is not None:
+                self.stored_build = updated
+                logger.info(
+                    "build %s: recorded the lock entries its recipe carried",
+                    self.stored_build.uuid,
+                )
+
+    def __record_channel_resolution(self: Self, build: Build) -> None:
+        """Store, with the build, the channel resolution its first run picked.
+
+        Every channel step the build resolved (its targets' steps, each
+        carrying a channel lineage) is recorded in the build's own
+        server-side record (``StoredBuild.channel_resolution``), keyed by
+        canonical reference: written once, on the first run, and never
+        overwritten; a retry or a restart serves it, so one build runs one
+        version of each channel step.  A resolution that cannot be written
+        fails the run: a retry would otherwise resolve again and could run
+        a different version.
+        """
+        record: Dict[str, Dict[str, str]] = {}
+        for target in build.targets.values():
+            for targetstep in getattr(target, "targetsteps", None) or []:
+                lineage = getattr(targetstep, "catalogue_lineage", None)
+                if not lineage or lineage.get("resolution") != "channel":
+                    continue
+                ref = (
+                    f"{lineage.get('channel')}:{lineage.get('step')}"
+                    f"@{lineage.get('major')}"
+                )
+                record[ref] = {
+                    "version": str(lineage.get("version") or ""),
+                    "commit": str(lineage.get("commit") or ""),
+                    "content_hash": str(lineage.get("content_hash") or ""),
+                    "repository": str(lineage.get("repository") or ""),
+                }
+        if not record or self.stored_build.channel_resolution:
+            return
+        # Written once, on the first run that resolves channel steps; never
+        # overwritten.  The should_update guard makes the check-and-set
+        # atomic against a concurrent run.
+        updated = self.storage.build_storage.update_fields(
+            self.stored_build.uuid,
+            {"channel_resolution": record},
+            should_update=lambda item: not item.channel_resolution,
+            update_updated_time=False,
+        )
+        if updated is not None:
+            self.stored_build = updated
+            logger.info(
+                "build %s: recorded the channel resolution of its %d step "
+                "reference(s)",
+                self.stored_build.uuid,
+                len(record),
+            )
 
     def __extract_build_archive(
         self: Self, stored_build: StoredBuild, build_dir: Path

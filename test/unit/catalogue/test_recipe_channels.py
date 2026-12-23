@@ -246,7 +246,9 @@ def test_the_lock_pins_the_resolution_inside_the_requirement(subscribed):
     _base(subscribed)
     ref = f"{channel.name}:{STEP}@2"
     # The requirement admits both candidates; the lock pins 2.3.0.
-    SpaceURI.set_recipe_channels({ref: ">=2.3,<3"}, {ref: _entry(pool, channel, "2.3.0")})
+    SpaceURI.set_recipe_channels(
+        {ref: ">=2.3,<3"}, {ref: _entry(pool, channel, "2.3.0")}
+    )
 
     resolved = _resolve(f"space://steps/{ref}")
 
@@ -270,14 +272,22 @@ def test_a_lock_outside_the_requirement_is_refused(subscribed):
     assert "update the lock" in str(refused.value)
 
 
-def test_a_reference_the_recipe_does_not_name_resolves_freely(subscribed):
+def test_a_reference_the_recipe_does_not_name_is_refused(subscribed):
+    """A reference the build's recipe does not list under ``steps:`` is refused.
+
+    Every channel reference a build uses must be listed under its recipe's
+    ``steps:``; without this, a step added to the build.yaml and forgotten
+    in the recipe.yaml would resolve freely, following the newest version.
+    """
     channel = _base(subscribed)
-    # A requirement for one reference does not narrow another.
+    # A requirement for one reference does not admit another.
     SpaceURI.set_recipe_channels({f"{channel.name}:train/other@1": ">=2"}, {})
 
-    resolved = _resolve(f"space://steps/{channel.name}:{STEP}@2")
+    with pytest.raises(ValueError, match="names no") as refused:
+        _resolve(f"space://steps/{channel.name}:{STEP}@2")
 
-    assert _marker(resolved) == f"{STEP}:2.4.1"
+    assert f"{channel.name}:{STEP}" in str(refused.value)
+    assert "steps:" in str(refused.value)
 
 
 def test_a_reference_without_a_major_cannot_dodge_the_recipe(subscribed):
@@ -441,9 +451,7 @@ def test_a_lock_outside_the_requirement_fails_the_build(subscribed, tmp_path):
     assert "update the lock" in str(refused.value)
 
 
-def test_a_lock_entry_the_recipe_does_not_name_fails_the_build(
-    subscribed, tmp_path
-):
+def test_a_lock_entry_the_recipe_does_not_name_fails_the_build(subscribed, tmp_path):
     _step, channel, settings, pool = subscribed
     _base(subscribed)
     ref = f"{channel.name}:{STEP}@2"
