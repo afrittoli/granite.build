@@ -304,6 +304,9 @@ def channels_update(space_name, name):
     updates only that channel; without it, every subscription whose
     schedule is due.
     """
+    from requests.exceptions import ConnectionError
+
+    from gbcli.utils.context import server_url
     from gbcli.utils.gbcredentials import get_user_token
     from gbcli.utils.gbserver import gbserver_error_reason, space_channels_update
     from gbcli.utils.gbserver_errors import GBServerHTTPError
@@ -311,9 +314,10 @@ def channels_update(space_name, name):
     try:
         result = space_channels_update(get_user_token(), space_name, name)
     except GBServerHTTPError as e:
-        click.echo(
-            f"❌ {gbserver_error_reason(e.status_code, e.detail)}", err=True
-        )
+        click.echo(f"❌ {gbserver_error_reason(e.status_code, e.detail)}", err=True)
+        sys.exit(1)
+    except ConnectionError:
+        click.echo(f"❌ cannot connect to gbserver at {server_url()}", err=True)
         sys.exit(1)
     if not result["channels"]:
         click.echo(f"no channel of {space_name} was due for an update")

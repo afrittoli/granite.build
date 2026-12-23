@@ -14,8 +14,9 @@ from gbserver.catalogue.channels_config import (
     AcceptedChannel,
     ChannelGate,
     ChannelMirror,
-    admit_decision,
     accepted_channels,
+    accepted_channels_with_project,
+    admit_decision,
     channel_mirrors,
     mirror_candidates,
     parse_accepted_channels,
@@ -37,9 +38,7 @@ ACME = {
 def _accepted(**entry) -> AcceptedChannel:
     """Parse one entry, alone, on a production server (unless told otherwise)."""
     development = entry.pop("_development", False)
-    return parse_accepted_channels(
-        [{**ACME, **entry}], development=development
-    )[0]
+    return parse_accepted_channels([{**ACME, **entry}], development=development)[0]
 
 
 def _reason(entry: dict) -> str:
@@ -200,15 +199,11 @@ def test_gate_bad_types():
     assert "manual_approval must be true or false" in _reason(
         {"gate": {"manual_approval": "no"}}
     )
-    assert "hold_majors must be true or false" in _reason(
-        {"gate": {"hold_majors": 1}}
-    )
+    assert "hold_majors must be true or false" in _reason({"gate": {"hold_majors": 1}})
     assert "checks must be a list of check names" in _reason(
         {"gate": {"checks": "trivy"}}
     )
-    assert "every check must be a name" in _reason(
-        {"gate": {"checks": ["trivy", ""]}}
-    )
+    assert "every check must be a name" in _reason({"gate": {"checks": ["trivy", ""]}})
 
 
 def test_gate_none_is_the_default():
@@ -226,9 +221,7 @@ def test_setting_accessor():
     settings = GBServerDeploymentSettings(accepted_channels=[ACME])
     with override_catalogue_settings(settings):
         assert accepted_channels() == [
-            AcceptedChannel(
-                name="acme", uri=ACME["uri"], keys=("ab" * 32,)
-            )
+            AcceptedChannel(name="acme", uri=ACME["uri"], keys=("ab" * 32,))
         ]
     # A channel without a pinned signer is refused on a production server
     # and accepted, with empty keys, on a development one (the default
@@ -247,6 +240,27 @@ def test_setting_accessor():
         assert accepted_channels() == [
             AcceptedChannel(name="acme", uri=ACME["uri"], keys=())
         ]
+
+
+def test_accepted_channels_with_the_project_channel():
+    # The built-in gb channel is accepted whether or not the deployment
+    # configures it, and a configured gb replaces the built-in entry.
+    with override_catalogue_settings(GBServerDeploymentSettings()):
+        assert [c.name for c in accepted_channels_with_project()] == ["gb"]
+    with override_catalogue_settings(
+        GBServerDeploymentSettings(accepted_channels=[ACME])
+    ):
+        assert [c.name for c in accepted_channels_with_project()] == ["acme", "gb"]
+    configured_gb = {
+        "name": "gb",
+        "uri": PROJECT_CHANNEL_URI,
+        "keys": ["cd" * 32],
+    }
+    with override_catalogue_settings(
+        GBServerDeploymentSettings(accepted_channels=[configured_gb])
+    ):
+        (gb,) = accepted_channels_with_project()
+        assert gb.keys == ("cd" * 32,)
 
 
 # semver_range ------------------------------------------------------------
@@ -454,9 +468,7 @@ def test_space_entry_not_a_mapping():
 
 
 def test_space_unknown_field():
-    assert "unknown field 'colour'" in _space_reason(
-        {"name": "acme", "colour": "blue"}
-    )
+    assert "unknown field 'colour'" in _space_reason({"name": "acme", "colour": "blue"})
 
 
 def test_space_name_required():
@@ -466,20 +478,26 @@ def test_space_name_required():
 def test_space_name_must_be_accepted():
     assert "not an accepted channel" in _space_reason({"name": "other"})
     # With no channel accepted, every name is refused.
-    assert "not an accepted channel" in _space_reason(
-        {"name": "acme"}, accepted=[]
-    )
+    assert "not an accepted channel" in _space_reason({"name": "acme"}, accepted=[])
 
 
 def test_space_duplicate_names():
-    # Two subscriptions may name the same channel.
-    assert len(_space([{"name": "acme"}, {"name": "acme"}])) == 2
+    # A channel listed twice would drop the narrowing of one entry.
+    with pytest.raises(ValueError, match="duplicate channel 'acme'"):
+        _space([{"name": "acme"}, {"name": "acme"}])
+
+
+def test_space_unaccepted_can_be_kept():
+    # The space loader keeps a subscription to a channel the server does
+    # not accept, so the space still loads; a reference to it fails later.
+    (channel,) = parse_space_channels(
+        [{"name": "other"}], [_accepted()], allow_unaccepted=True
+    )
+    assert channel.name == "other"
 
 
 def test_space_priority_refused():
-    assert "unknown field 'priority'" in _space_reason(
-        {"name": "acme", "priority": 1}
-    )
+    assert "unknown field 'priority'" in _space_reason({"name": "acme", "priority": 1})
 
 
 def test_space_schedule():
@@ -509,8 +527,13 @@ def test_space_narrow():
     assert "must be a version range string" in _narrow_reason(
         {"steps": ["train"], "caps": {"train": 3}}
     )
-    assert "train" in _narrow_reason(
-        {"steps": ["train"], "caps": {"train": "<three"}}
+    assert "train" in _narrow_reason({"steps": ["train"], "caps": {"train": "<three"}})
+
+
+def test_space_caps_must_name_a_listed_step():
+    # A cap on a step the narrowing does not list would be dead config.
+    assert "not in the steps list" in _narrow_reason(
+        {"steps": ["train"], "caps": {"evaluate": "<3"}}
     )
 
 
@@ -674,9 +697,7 @@ def test_mirror_rules_match_a_git_prefixed_uri():
         "git+file:///repos/acme/steps",
     ]
     # An OCI or PyPI base never carries the prefix and matches as written.
-    oci = _mirrors(
-        [{"from": "https://registry.example", "to": "https://reg.internal"}]
-    )
+    oci = _mirrors([{"from": "https://registry.example", "to": "https://reg.internal"}])
     assert mirror_candidates("https://registry.example/acme", oci) == [
         "https://reg.internal/acme",
         "https://registry.example/acme",

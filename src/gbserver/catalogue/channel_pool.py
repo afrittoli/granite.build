@@ -31,6 +31,9 @@ from gbcommon.catalogue.signing import SignatureError
 from gbcommon.catalogue.steprelease import ReleaseError, StepReleaseRecord
 from gbserver.catalogue.channel_cache import (
     ADMITTED,
+    HELD,
+    PENDING,
+    REJECTED,
     WITHDRAWN,
     ChannelCache,
     _carried_keys,
@@ -151,6 +154,8 @@ class ChannelPool:
         space: str,
         accepted: List[SpaceChannel],
         cache: ChannelCache,
+        accepted_names: Optional[set[str]] = None,
+        state_key: str = "",
     ) -> None:
         """Create the pool; nothing is fetched until the first lookup.
 
@@ -160,10 +165,18 @@ class ChannelPool:
                 ``channels:`` list, parsed with
                 :func:`gbserver.catalogue.channels_config.parse_space_channels`).
             cache: The server's channel cache.
+            accepted_names: The channels the server accepts, when the
+                caller knows them.  A subscription outside this set is kept
+                (a space with one still loads), but a lookup of it fails
+                naming the server's refusal.  None skips the check.
+            state_key: What the space's accepted indexes are stored under in
+                the cache; the space's name when empty.
         """
         self.space = space
+        self._state_key = state_key or space
         self.accepted = list(accepted)
         self.cache = cache
+        self._accepted_names = accepted_names
         self._store = CatalogueStore(cache.root)
         self._subscriptions: Dict[str, SpaceChannel] = {
             subscription.name: subscription for subscription in self.accepted
@@ -210,6 +223,13 @@ class ChannelPool:
                 or verified.
         """
         subscription = self._subscription(channel)
+        if self._accepted_names is not None and channel not in self._accepted_names:
+            raise CatalogueError(
+                channel,
+                f"space {self.space!r} subscribes to channel {channel!r}, "
+                "but this server does not accept it; no step reference to "
+                "it can resolve",
+            )
         index, index_tree = self._index(channel)
         states = self.cache.admission(channel).get(step, {})
         admitted = sorted(
@@ -224,9 +244,7 @@ class ChannelPool:
         ]
         if major is not None:
             candidates = [
-                version
-                for version in candidates
-                if parse_version(version)[0] == major
+                version for version in candidates if parse_version(version)[0] == major
             ]
         range_: Optional[Range] = None
         if requirement is not None:
@@ -249,7 +267,14 @@ class ChannelPool:
         ]
         if not matched:
             raise self._no_candidate(
-                channel, step, major, requirement, offered, admitted
+                channel,
+                step,
+                major,
+                requirement,
+                offered,
+                admitted,
+                index,
+                range_,
             )
         version = max(matched, key=parse_version)
         record, _tree, location = self._release(
@@ -283,7 +308,7 @@ class ChannelPool:
             CatalogueError: When the space accepted no index of the channel,
                 or the accepted tree is missing or unreadable.
         """
-        commit = self.cache.space_commit(self.space, channel)
+        commit = self.cache.space_commit(self._state_key, channel)
         if not commit:
             raise CatalogueError(
                 channel,
@@ -333,7 +358,7 @@ class ChannelPool:
             repository, entry = index.step(step)
         except KeyError:
             return []
-        commit = self.cache.space_commit(self.space, channel)
+        commit = self.cache.space_commit(self._state_key, channel)
         pinned = self.cache.pinned_offered(channel, commit)
         if step in pinned:
             return pinned[step]
@@ -345,9 +370,7 @@ class ChannelPool:
             "refresh the channel (gb channel refresh) to record them",
         )
 
-    def _within(
-        self, subscription: SpaceChannel, step: str, version: str
-    ) -> bool:
+    def _within(self, subscription: SpaceChannel, step: str, version: str) -> bool:
         """Whether the space's narrowing admits ``version`` of ``step``."""
         narrow = subscription.narrow
         if narrow is None:
@@ -533,17 +556,64 @@ class ChannelPool:
         requirement: Optional[str],
         offered: List[str],
         admitted: List[str],
+        index: Any,
+        range_: Optional[Range],
     ) -> CatalogueError:
-        """The error for a reference no version of the channel serves."""
+        """The error for a reference no version of the channel serves.
+
+        The message names every offered version that cannot serve the
+        reference and why: a withdrawal (with its recorded reason), a
+        pending or rejected admission, the space's narrowing, or the
+        recipe's requirement.  Approval is suggested only when a version
+        is pending; a withdrawn or narrowed version cannot be approved back.
+        """
         target = f"{channel}/{step}"
         if major is not None:
             target += f"@{major}"
         if requirement:
             target += f" {requirement}"
-        return CatalogueError(
-            channel,
+        subscription = self._subscriptions[channel]
+        states = self.cache.admission(channel).get(step, {})
+        reasons = self.cache.reasons(channel)
+        held = self.cache.held_reasons(channel).get(step, {})
+        details: List[str] = []
+        pending = False
+        for version in offered:
+            state = states.get(version)
+            if state == WITHDRAWN or self._index_withdrawn(index, step, version):
+                reason = reasons.get(f"{step}/{version}", "")
+                details.append(
+                    f"{version} is withdrawn" + (f": {reason}" if reason else "")
+                )
+            elif state == PENDING:
+                pending = True
+                details.append(f"{version} is pending approval")
+            elif state == REJECTED:
+                details.append(f"{version} was rejected by the channel's gate")
+            elif state == HELD:
+                reason = held.get(version, "")
+                details.append(f"{version} is held" + (f": {reason}" if reason else ""))
+            elif state != ADMITTED:
+                details.append(f"{version} is not admitted")
+            elif not self._within(subscription, step, version):
+                details.append(f"{version} is excluded by the space's narrowing")
+            elif range_ is not None and not range_.matches(version):
+                details.append(
+                    f"{version} is outside the recipe's requirement {requirement}"
+                )
+        message = (
             f"no version of {target} in this space: channel {channel} offers "
-            f"[{', '.join(offered)}], admitted [{', '.join(admitted)}]; "
-            "update or approve with: gb space channels update / "
-            "gb channel approve",
+            f"[{', '.join(offered)}], admitted [{', '.join(admitted)}]"
         )
+        if details:
+            message += "; " + "; ".join(details)
+        if self.cache.index_commit(channel) != self.cache.space_commit(
+            self._state_key, channel
+        ):
+            message += (
+                "; the server has a newer index, take it with: gb space "
+                f"channels update {self.space} {channel}"
+            )
+        if pending:
+            message += "; a system admin can approve with: gb channel approve"
+        return CatalogueError(channel, message)

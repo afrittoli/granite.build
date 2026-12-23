@@ -115,6 +115,24 @@ def _require_shared_settings() -> None:
             logger.warning("Shared mode: %s is unset; using %r.", name, value)
 
 
+def _validate_accepted_channels() -> None:
+    """Refuse to start with a malformed ``accepted_channels`` setting.
+
+    The setting is YAML-only and parsed on demand, so without this a bad
+    entry surfaces as a 500 from the first channel endpoint or as a space
+    load failure.  The message names the entry and the field.
+    """
+    context = click.get_current_context(silent=True)
+    if context is not None and "--help" in context.args:
+        return
+    from gbserver.catalogue.channels_config import accepted_channels
+
+    try:
+        accepted_channels()
+    except ValueError as exc:
+        raise click.UsageError(f"invalid accepted_channels: {exc}") from exc
+
+
 @click.command(cls=GraniteBuildServerCLI, context_settings=CONTEXT_SETTINGS)
 @click.option(
     "--log-level",
@@ -177,6 +195,7 @@ def gbserver(
     _require_explicit_mode()  # before any standalone setup
     check_and_init_for_standalone()
     _require_shared_settings()
+    _validate_accepted_channels()
 
     if gb_admin_table_prefix is not None:
         logger.warning(

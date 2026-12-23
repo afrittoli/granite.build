@@ -66,10 +66,9 @@ EOF
 
 # ensure_space -- the space the scenarios subscribe to channels in.
 # The standalone server registers its space directory under the name "public"
-# (with the aliases "standalone" and "local"), and a build's channel pool keys
-# the space's subscription state by the name its space.yaml carries, so the
-# yaml must say "public" for gb space channels update and gb recipe lock (which
-# name the space by its registered name) and the builds to agree on one space.
+# (with the aliases "standalone" and "local").  A build keys the space's
+# accepted channel indexes by that registered name, so the name in space.yaml
+# does not need to match it.
 ensure_space() {
   mkdir -p "$SPACE_DIR"
   if [[ ! -s "$SPACE_DIR/space.yaml" ]]; then
@@ -82,22 +81,7 @@ secret_manager:
 base_uris:
   - file://$REPO_ROOT/configurations/assets
 EOF
-    return 0
   fi
-  # A demo state from before the name was aligned still carries another name;
-  # move it onto the registered one.
-  gb_python - "$SPACE_DIR/space.yaml" <<'PY'
-import sys
-
-import yaml
-
-path = sys.argv[1]
-space = yaml.safe_load(open(path)) or {}
-if space.get("name") != "public":
-    space["name"] = "public"
-    with open(path, "w") as handle:
-        handle.write(yaml.safe_dump(space, sort_keys=False))
-PY
 }
 
 is_up() {

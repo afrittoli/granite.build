@@ -11,22 +11,21 @@ import os
 import shutil
 import tempfile
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Self, Union
 from urllib.parse import urlparse
 
-from gbcommon.catalogue.mappings import RESERVED_CATALOGUE_NAME
 from gbcommon.types.constants import get_gb_home_dir
 from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
 from gbserver.asset.assetstore import Assetstore
 from gbserver.catalogue import CatalogueError
-from gbserver.catalogue.channel_cache import ChannelCache
+from gbserver.catalogue.channel_cache import ChannelCache, ChannelCacheError, due
 from gbserver.catalogue.channel_pool import ChannelPool
 from gbserver.catalogue.channels_config import (
-    accepted_channels,
+    accepted_channels_with_project,
     parse_space_channels,
-    project_channel,
 )
 from gbserver.catalogue.step_sources import (
     CHANNELS_ONLY,
@@ -246,6 +245,8 @@ class Space:
         force_fetch: bool = False,
         identity_uri: Optional[str] = None,
         stored_space: Optional[StoredSpace] = None,
+        registered_name: Optional[str] = None,
+        channel_state_key: str = "",
     ):
         """Create the instance.
 
@@ -261,8 +262,17 @@ class Space:
                 names, reused for it and its db:// base_uris instead of
                 re-reading the row. Ignored for any other URI, or a row it
                 doesn't name.
+            registered_name: The name the space is registered under, when a
+                stored space is being loaded.  Messages about channels name
+                it.  Defaults to the db:// row's name, or the space.yaml
+                name.
+            channel_state_key: What the space's accepted channel indexes are
+                stored under (``db_space.channel_state_key``).  Defaults to
+                ``registered_name``.
         """
         self.uristr = URI.get_uristr(uri)
+        self.registered_name: Optional[str] = registered_name
+        self.channel_state_key = channel_state_key
         # The gb_spaces row the space is served from (db://), else None.
         self.db_space_name: Optional[str] = None
         # Only while constructing: it carries every archive.
@@ -272,6 +282,8 @@ class Space:
         self._unpack_dir: Optional["tempfile.TemporaryDirectory[str]"] = None
         if is_db_uri(self.uristr):
             self.db_space_name = parse_db_uri(self.uristr).space_name
+            if self.registered_name is None:
+                self.registered_name = self.db_space_name
             resolved = resolve_db_uri(self.uristr, self.unpack_dir(), row=self.db_row)
             logger.info("db space %s unpacked at %s", self.uristr, resolved.file_uri)
             self.uristr = uri = resolved.file_uri
@@ -350,35 +362,42 @@ class Space:
     def _set_channels(self: Self) -> None:
         """Subscribe the space to its ``channels:`` for step resolution.
 
-        Every subscription must name a channel the deployment accepts; the
-        project channel ``gb`` is accepted as-is, its accepted config built
-        in (:func:`project_channel`), unless the deployment configures it
-        with keys of its own.  The subscriptions are served from the
-        server's channel cache, at the index commits the space accepted —
-        a space that accepted no index of a channel it subscribes to fails
-        the first build that resolves a step from it, naming the update to
-        run.
+        A subscription to a channel the deployment does not accept is kept
+        and logged: the space still loads, and only a step reference to
+        that channel fails, naming the server's refusal.  The project
+        channel ``gb`` is accepted as-is, its accepted config built in
+        (:func:`project_channel`), unless the deployment configures it with
+        keys of its own.  The subscriptions are served from the server's
+        channel cache, at the index commits the space accepted — a space that accepted no index of a channel it
+        subscribes to fails the first build that resolves a step from it,
+        naming the update to run.
         """
         listed = self.space_config.channels
         if not listed:
             return
-        accepted = accepted_channels()
-        if not any(entry.name == RESERVED_CATALOGUE_NAME for entry in accepted):
-            # The project channel's accepted config is built in: a
-            # deployment configures it only to pin its own keys.
-            accepted = [*accepted, project_channel()]
+        accepted = accepted_channels_with_project()
         try:
-            subscriptions = parse_space_channels(listed, accepted)
-        except ValueError as exc:
+            subscriptions = parse_space_channels(
+                listed, accepted, allow_unaccepted=True
+            )
+            for subscription in subscriptions:
+                # Validate the schedule at load: an unsupported one would
+                # otherwise fail the first update, after earlier channels
+                # already moved.
+                due(subscription, None, datetime.now(timezone.utc))
+        except (ValueError, ChannelCacheError) as exc:
             raise CatalogueError(
                 "channels",
                 f"space {self.space_config.name}: {exc}",
             ) from exc
+        space_name = self.registered_name or self.space_config.name
         SpaceURI.set_channels(
             ChannelPool(
-                self.space_config.name,
+                space_name,
                 subscriptions,
                 ChannelCache.from_settings(),
+                accepted_names={channel.name for channel in accepted},
+                state_key=self.channel_state_key,
             )
         )
 

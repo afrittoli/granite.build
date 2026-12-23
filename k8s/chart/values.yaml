@@ -42,27 +42,20 @@ deploymentSettings:
 # Development server: accept unsigned file:// catalogues, read live.
 developmentServer: false
 
-# Catalogues (docs/configuration/deployment.md). enabled, storeDir, allowedHosts,
-# policy and requireApproval are passed as GBSERVER_CATALOGUE_* env to every
-# gbserver component; trustedSigners, recordSources and approvers are YAML-only
-# settings the chart renders into a gbserver-deployment-config.yaml key of the
-# configmap and delivers via GBSERVER_DEPLOYMENT_CONFIG (so they need
-# configmaps.enable: true). With no trusted signers, git catalogues work only
-# with policy off. A `deploymentSettings` entry or a component's own `env` wins
-# on a clash.
+# Catalogues (docs/configuration/deployment.md). acceptedChannels and
+# channelMirrors are YAML-only server settings: the chart renders them into a
+# gbserver-deployment-config.yaml key of the configmap and delivers it via
+# GBSERVER_DEPLOYMENT_CONFIG, so they need configmaps.enable: true. The other
+# values are passed as GBSERVER_* env to every component. A deploymentSettings
+# entry or a component's own env wins on a clash.
 catalogues:
-  enabled: false          # resolve the catalogues: of a space.yaml; false ignores them
-  storeDir: ""            # where fetched catalogue commits are kept; empty: <data dir>/catalogues
-  allowedHosts: []        # hosts catalogues and record sources may be fetched from; empty refuses every git catalogue
-  policy: fail            # fail: an unverified catalogue fails the build; warn: log and continue; off: verify nothing
-  spaceSteps: allow       # allow: an unqualified space://steps/<step> resolves the space's own steps (legacy); refuse: only builtins and qualified catalogue references
+  storeDir: ""            # where fetched channel indexes and step trees are kept; empty: <data dir>/catalogues
+  spaceSteps: allow       # allow: an unqualified space://steps/<step> resolves the space's own steps; refuse: only builtins and channel references
   localRecipes: allow     # allow: a build may carry a local recipe.yaml; refuse: a build that carries one is refused at validation
-  configCoercion: literal # literal: convert "20"/"0.7"/"true" strings to the declared integer/number/boolean type before config validation (migration aid); off: refuse them
-  requireApproval: false  # serve a released catalogue only with a verified approval (needs approvers and a policy other than off)
-  trustedSigners: []      # YAML only: {name, public_key_file, catalogues} - signers whose release signatures are trusted
-  recordSources: []       # YAML only: {uri, sources, approval_sources} - where each catalogue's release records are published
-  approvers: []           # YAML only: {name, public_key_file, catalogues} - approvers whose approval signatures are trusted
-  signerKeysSecret: ""    # existing Secret with the signers'/approvers' PEM public keys, mounted read-only at /etc/gbserver/catalogue-keys; point public_key_file there
+  configCoercion: literal # literal: convert "20"/"0.7"/"true" strings to the declared integer/number/boolean type before config validation; off: refuse them
+  acceptedChannels: []    # YAML only: {name, uri, keys, gate} - the channels this server accepts
+  channelMirrors: []      # YAML only: {from, to} - internal mirrors tried before a channel location
+  stepSources: any        # any: space, git and file steps keep working; channels-only: channel references and builtins only
 
 configmaps:
   enable: false

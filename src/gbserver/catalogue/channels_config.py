@@ -41,8 +41,9 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from gbcommon.catalogue.mappings import RESERVED_CATALOGUE_NAME
 from gbcommon.catalogue.signing import FINGERPRINT_RE
-from gbserver.catalogue.semver_range import Range, parse_version
+from gbserver.catalogue.semver_range import Range
 from gbserver.catalogue.semver_range import parse as parse_range
+from gbserver.catalogue.semver_range import parse_version
 from gbserver.catalogue.settings import catalogue_settings
 from gbserver.catalogue.step_sources import is_development_deployment
 from gbserver.utils.logger import get_logger
@@ -298,6 +299,24 @@ def accepted_channels() -> List[AcceptedChannel]:
     return parse_accepted_channels(catalogue_settings().accepted_channels)
 
 
+def accepted_channels_with_project() -> List[AcceptedChannel]:
+    """The accepted channels, with the built-in project channel ``gb``.
+
+    Every consumer that resolves or manages a space's subscriptions reads
+    this one list, so a space may subscribe to the project channel whether
+    or not the deployment configures it.  A deployment that configures
+    ``gb`` itself (to pin its keys or gate) replaces the built-in entry.
+
+    Returns:
+        The configured accepted channels, plus :func:`project_channel`
+        when no configured entry names ``gb``.
+    """
+    accepted = accepted_channels()
+    if not any(channel.name == RESERVED_CATALOGUE_NAME for channel in accepted):
+        accepted = [*accepted, project_channel()]
+    return accepted
+
+
 def parse_channel_mirrors(raw: Optional[List[Any]]) -> List[ChannelMirror]:
     """Validate the ``channel_mirrors:`` list of a deployment config.
 
@@ -433,25 +452,35 @@ def project_channel() -> AcceptedChannel:
 
 
 def parse_space_channels(
-    raw: Optional[List[Any]], accepted: List[AcceptedChannel]
+    raw: Optional[List[Any]],
+    accepted: List[AcceptedChannel],
+    allow_unaccepted: bool = False,
 ) -> List[SpaceChannel]:
     """Validate a space.yaml ``channels:`` list against accepted channels.
 
     Args:
         raw: The ``channels:`` list as loaded from YAML (None when absent).
         accepted: The deployment's accepted channels; every subscription
-            must name one.
+            must name one, unless ``allow_unaccepted`` is set.
+        allow_unaccepted: Keep a subscription to a channel the deployment
+            does not accept, with a warning, instead of refusing it.  A
+            space still loads with such a subscription; only a step
+            reference to that channel fails.  The caller records which
+            channels are accepted (the channel pool does), so the failure
+            names the server's refusal.
 
     Returns:
         The subscriptions, in order.
 
     Raises:
         ValueError: If the list is not a list, an entry is not a mapping or
-            holds an unknown field, or its name is missing or not an
-            accepted channel.  Every message names the entry and the field.
+            holds an unknown field, a name is missing, duplicated, or (when
+            ``allow_unaccepted`` is false) not an accepted channel.  Every
+            message names the entry and the field.
     """
     accepted_names = {channel.name for channel in accepted}
     subscriptions: List[SpaceChannel] = []
+    seen: Dict[str, int] = {}
     for index, item in enumerate(_entries(raw, "channels")):
         where = f"channels entry {_label(item, index)!r}"
         _check_mapping(item, where)
@@ -459,10 +488,25 @@ def parse_space_channels(
         name = item.get("name")
         if not isinstance(name, str) or not name:
             raise ValueError(f"{where}: name must be a channel name")
-        if name not in accepted_names:
+        if name in seen:
             raise ValueError(
-                f"{where}: name: {name!r} is not an accepted channel "
-                f"(accepted: {', '.join(sorted(accepted_names)) or 'none'})"
+                f"{where}: name: duplicate channel {name!r} "
+                f"(already subscribed at channels entry #{seen[name]})"
+            )
+        seen[name] = index
+        if name not in accepted_names:
+            if not allow_unaccepted:
+                raise ValueError(
+                    f"{where}: name: {name!r} is not an accepted channel "
+                    f"(accepted: {', '.join(sorted(accepted_names)) or 'none'})"
+                )
+            logger.warning(
+                "%s: name: %r is not an accepted channel (accepted: %s); "
+                "the space keeps the subscription, and a step reference to "
+                "it fails because this server does not accept the channel",
+                where,
+                name,
+                ", ".join(sorted(accepted_names)) or "none",
             )
         schedule = item.get("schedule")
         if schedule is not None and (
@@ -641,4 +685,9 @@ def _check_narrow(value: Any, where: str) -> Optional[Narrow]:
             caps[step] = parse_range(text)
         except ValueError as exc:
             raise ValueError(f"{where}: narrow: caps: {step!r}: {exc}") from exc
+    unlisted = sorted(set(caps) - set(steps))
+    if unlisted:
+        raise ValueError(
+            f"{where}: narrow: caps: {unlisted[0]!r} is not in the steps list"
+        )
     return Narrow(steps=tuple(steps), caps=caps)
