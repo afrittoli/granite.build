@@ -39,12 +39,21 @@ setting)::
     <root>/channels/<name>/held.json          held reasons, if any
     <root>/channels/<name>/offered/<commit>.json  the pinned offered versions
                                               of that index identity
+    <root>/channels/<name>/releases/<sha256 of step/version>.json
+                                              the verified release record,
+                                              its signature and location
     <root>/channels/<name>/.lock              the per-channel state lock
 
 ``sources.json`` records the repository and signer each step's admission
 state was decided under: when a later index moves a step to another
 repository or signer, its versions are re-verified and re-decided (a
 withdrawn version stays withdrawn whatever the source).
+
+A verified release's record and signature are kept under ``releases/``, so
+that resolving an admitted version needs no network.  They are verified again
+at each use, against the index and keys then in force and the tree in the
+store.  When a refresh can read no location of an admitted version, the
+stored release keeps it admitted.
 
 A ``range:`` index entry is resolved to a concrete version list once, at
 refresh time, and pinned as server state under
@@ -75,6 +84,7 @@ whatever keys its repository carries instead.
 """
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -99,11 +109,19 @@ from gbcommon.catalogue.signing import (
     public_key_fingerprint,
 )
 from gbcommon.catalogue.source import same_source
-from gbcommon.catalogue.steprelease import parse_tag
+from gbcommon.catalogue.steprelease import (
+    ReleaseError,
+    StepReleaseRecord,
+    parse_tag,
+)
 from gbserver.catalogue.channel_fetch import (
     ChannelIndexFetchError,
+    FetchedStepRelease,
+    StepReleaseFetchError,
+    StoredStepRelease,
     fetch_channel_index,
     fetch_step_release,
+    verify_stored_release,
 )
 from gbserver.catalogue.channels_config import (
     AcceptedChannel,
@@ -118,6 +136,7 @@ from gbserver.catalogue.settings import catalogue_settings
 from gbserver.catalogue.step_sources import is_development_deployment
 from gbserver.catalogue.store import (
     CatalogueStore,
+    FetchError,
     fetch_uri,
     list_git_tags,
     space_scope,
@@ -421,6 +440,60 @@ class ChannelCache:
                     if isinstance(version, str)
                 }
         return held
+
+    # ── verified releases ────────────────────────────────────────────────
+
+    def _release_path(self, name: str, step: str, version: str) -> Path:
+        key = hashlib.sha256(f"{step}/{version}".encode("utf-8")).hexdigest()
+        return self._channel_dir(name) / "releases" / f"{key}.json"
+
+    def stored_release(
+        self, name: str, step: str, version: str
+    ) -> Optional[StoredStepRelease]:
+        """The release of a version as the server last verified it.
+
+        The caller verifies it again with
+        :func:`~gbserver.catalogue.channel_fetch.verify_stored_release`
+        before using it.  None when nothing readable is stored: the version
+        was never verified, or a server without this file verified it.
+        """
+        try:
+            data = json.loads(
+                self._release_path(name, step, version).read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        fields = [data.get(key) for key in ("record", "signature", "location")]
+        if not all(isinstance(value, str) for value in fields):
+            return None
+        record, signature, location = fields
+        try:
+            return StoredStepRelease(
+                record_json=record.encode("utf-8"),
+                signature=signature,
+                location=location,
+            )
+        except UnicodeEncodeError:
+            return None
+
+    def _store_release(
+        self, name: str, step: str, version: str, fetched: FetchedStepRelease
+    ) -> None:
+        """Keep a verified release, so that resolution needs no network."""
+        _atomic_write(
+            self._release_path(name, step, version),
+            _json_bytes(
+                {
+                    "step": step,
+                    "version": version,
+                    "record": fetched.record_json.decode("utf-8"),
+                    "signature": fetched.signature,
+                    "location": fetched.location,
+                }
+            ),
+        )
 
     # ── space subscription state ─────────────────────────────────────────
 
@@ -881,6 +954,12 @@ class ChannelCache:
         (an approval that re-verifies it brings it back).  A version already
         held is left alone: only an approval re-verifies it.
 
+        When no location can be read at all, a version whose stored release
+        still verifies against the current index and keys stays admitted, so
+        an outage of a step repository does not stop its users.  A location
+        that serves another release under an admitted version's number has
+        that version held, and the stored release is kept.
+
         Args:
             accepted: The accepted channel being refreshed.
             index: The freshly verified index.
@@ -901,7 +980,12 @@ class ChannelCache:
                         continue
                     try:
                         reason = self._verify_step_release(
-                            accepted, repository, step_name, version, keys
+                            accepted,
+                            repository,
+                            step_name,
+                            version,
+                            keys,
+                            admitted=True,
                         )
                     except ChannelCacheError as exc:
                         # The index names a signer whose key the channel
@@ -927,8 +1011,9 @@ class ChannelCache:
         step: str,
         version: str,
         keys: Dict[str, bytes],
+        admitted: bool = False,
     ) -> Optional[str]:
-        """Fetch and verify the step release of one version.
+        """Fetch and verify the step release of one version, and store it.
 
         The release is fetched from the repository's records location (the
         repository itself by default) or, when git cannot be reached, from
@@ -938,7 +1023,19 @@ class ChannelCache:
         hash against the record.  The record must name exactly the
         ``(step, version, repository)`` being admitted — the fetched slot
         and the signed record must agree — and the tree lands in the shared
-        catalogue store, where step resolution finds it.
+        catalogue store, where step resolution finds it.  The verified
+        record and signature are stored beside the admission state, so that
+        a build resolves the version without fetching it again.
+
+        Args:
+            accepted: The accepted channel.
+            repository: The repository the index distributes the step from.
+            step: The step's name.
+            version: The version.
+            keys: The signer keys the channel repo carries, by fingerprint.
+            admitted: Whether the version is admitted already.  Its stored
+                release then stands when no location can be read, and a
+                different release under the same version is refused.
 
         Returns:
             None when the release verified; the reason it did not when it
@@ -957,8 +1054,11 @@ class ChannelCache:
                 f"{where}: the channel repo carries no key for the "
                 f"repository's signer {repository.signer!r}"
             )
+        stored = (
+            self.stored_release(accepted.name, step, version) if admitted else None
+        )
         try:
-            fetch_step_release(
+            fetched = fetch_step_release(
                 repository,
                 accepted.name,
                 step,
@@ -967,9 +1067,60 @@ class ChannelCache:
                 self._store,
             )
         except Exception as exc:  # noqa: BLE001 - logged, retried next refresh
+            if (
+                stored is not None
+                and isinstance(exc, StepReleaseFetchError)
+                and not exc.refused
+                and self._stored_verifies(stored, repository, step, version, pem)
+            ):
+                logger.warning(
+                    "%s: no location can be read, the version stays admitted "
+                    "on its stored release: %s",
+                    where,
+                    exc,
+                )
+                return None
             logger.warning("%s: the release does not verify: %s", where, exc)
             return f"the release does not verify: {exc}"
+        if stored is not None and stored.record_json != fetched.record_json:
+            changed = self._changed_release(stored, fetched.record)
+            logger.warning("%s: %s", where, changed)
+            return changed
+        self._store_release(accepted.name, step, version, fetched)
         return None
+
+    def _stored_verifies(
+        self,
+        stored: StoredStepRelease,
+        repository: ChannelRepository,
+        step: str,
+        version: str,
+        pem: bytes,
+    ) -> bool:
+        """Whether a stored release verifies against ``repository`` and ``pem``."""
+        try:
+            verify_stored_release(
+                stored, repository, step, version, pem, self._store
+            )
+        except (FetchError, ReleaseError, SignatureError):
+            return False
+        return True
+
+    @staticmethod
+    def _changed_release(
+        stored: StoredStepRelease, record: StepReleaseRecord
+    ) -> str:
+        """The reason a version is held when its release was replaced."""
+        try:
+            before = StepReleaseRecord.from_json(stored.record_json)
+            was = f"commit {before.commit}, content hash {before.content_hash}"
+        except ReleaseError:
+            was = "an unreadable stored record"
+        return (
+            "the release was replaced after it was admitted: it was "
+            f"{was}; it is now commit {record.commit}, content hash "
+            f"{record.content_hash}"
+        )
 
     # ── approve / withdraw ───────────────────────────────────────────────
 

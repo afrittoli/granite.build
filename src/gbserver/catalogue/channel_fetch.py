@@ -57,7 +57,7 @@ from gbcommon.catalogue.distribution import (
     unpack_channel_wheel,
     unpack_step_wheel,
 )
-from gbcommon.catalogue.signing import SignatureError
+from gbcommon.catalogue.signing import SignatureError, verify_blob
 from gbcommon.catalogue.source import same_source
 from gbcommon.catalogue.steprelease import (
     ReleaseError,
@@ -69,6 +69,7 @@ from gbserver.catalogue.channels_config import mirror_candidates as _candidates
 from gbserver.catalogue.store import (
     CatalogueStore,
     FetchError,
+    NoRecord,
     fetch_commit_tree,
     fetch_git_record,
     fetch_uri,
@@ -81,7 +82,18 @@ class ChannelIndexFetchError(RuntimeError):
 
 
 class StepReleaseFetchError(RuntimeError):
-    """Raised when no location serves a verifiable copy of a step release."""
+    """Raised when no location serves a verifiable copy of a step release.
+
+    Attributes:
+        refused: Whether some location answered with something that was
+            refused: a copy that does not verify, or a reachable records
+            repository without the record.  False when no location could be
+            read at all, as in a network outage.
+    """
+
+    def __init__(self, message: str, refused: bool = False) -> None:
+        super().__init__(message)
+        self.refused = refused
 
 
 @dataclass(frozen=True)
@@ -110,10 +122,29 @@ class FetchedStepRelease:
         tree: The release's tree in the catalogue store, under the
             ``(repository uri, commit)`` key a git fetch would have used.
         location: The location that served the copy, for lineage.
+        record_json: The record's bytes, exactly as signed.
+        signature: The base64 signature over ``record_json``.
     """
 
     record: StepReleaseRecord
     tree: Path
+    location: str
+    record_json: bytes
+    signature: str
+
+
+@dataclass(frozen=True)
+class StoredStepRelease:
+    """A step release a refresh verified, kept beside the admission state.
+
+    Attributes:
+        record_json: The record's bytes, exactly as signed.
+        signature: The base64 signature over ``record_json``.
+        location: The location that served the copy, for lineage.
+    """
+
+    record_json: bytes
+    signature: str
     location: str
 
 
@@ -291,6 +322,54 @@ def _verify_step_copy(
     return verify_step_release(record_json, signature, pem, tree_root)
 
 
+def verify_stored_release(
+    stored: StoredStepRelease,
+    repository: ChannelRepository,
+    step: str,
+    version: str,
+    pem: bytes,
+    store: CatalogueStore,
+) -> FetchedStepRelease:
+    """Verify a stored step release against the store's tree, off the network.
+
+    The checks are those of a fetched copy: the signature under the
+    repository's signer key, the record's identity, and the content hash of
+    the tree the catalogue store holds at the record's commit.
+
+    Args:
+        stored: The stored release.
+        repository: The repository the channel distributes the step from.
+        step: The step's name.
+        version: The release's version.
+        pem: The repository signer's public key, carried by the channel.
+        store: The catalogue store holding the tree.
+
+    Returns:
+        The verified release.
+
+    Raises:
+        FetchError: If the store no longer holds the tree.
+        ReleaseError: If the record names another release, or the tree does
+            not match it.
+        SignatureError: If the signature does not verify under the key.
+    """
+    verify_blob(stored.record_json, stored.signature, pem)
+    record = StepReleaseRecord.from_json(stored.record_json)
+    _check_record_identity(record, repository, step, version)
+    repo_uri = fetch_uri(repository.uri)
+    if not store.has_tree(repo_uri, record.commit):
+        raise FetchError(f"the store holds no tree of {record.commit}")
+    tree = store.tree_dir(repo_uri, record.commit)
+    verify_step_release(stored.record_json, stored.signature, pem, tree)
+    return FetchedStepRelease(
+        record=record,
+        tree=tree,
+        location=stored.location,
+        record_json=stored.record_json,
+        signature=stored.signature,
+    )
+
+
 def fetch_step_release(
     repository: ChannelRepository,
     channel: str,
@@ -329,21 +408,25 @@ def fetch_step_release(
 
     Raises:
         StepReleaseFetchError: If no location serves a verifiable copy; the
-            message joins every location's failure.
+            message joins every location's failure, and ``refused`` says
+            whether any of them answered.
     """
     if mirrors is None:
         mirrors = channel_mirrors()
     errors: List[str] = []
+    refused = False
     repo_uri = fetch_uri(repository.uri)
 
     # ── git: the records location, then the repository tree ─────────────
     records_base = repository.records or repository.uri
     for candidate in _candidates(records_base, mirrors):
         label = f"git {candidate}"
+        answered = False
         try:
             record_json, signature = fetch_git_record(
                 fetch_uri(candidate), step, version
             )
+            answered = True
             checked = StepReleaseRecord.from_json(record_json)
             _check_record_identity(checked, repository, step, version)
             store.fetch(
@@ -359,11 +442,14 @@ def fetch_step_release(
             )
         except (DistributionError, FetchError, ReleaseError, SignatureError) as exc:
             errors.append(f"{label}: {exc}")
+            refused = refused or answered or isinstance(exc, NoRecord)
             continue
         return FetchedStepRelease(
             record=record,
             tree=store.tree_dir(repo_uri, record.commit),
             location=label,
+            record_json=record_json,
+            signature=signature,
         )
 
     # ── distributions, in index order ───────────────────────────────────
@@ -402,15 +488,22 @@ def fetch_step_release(
                 SignatureError,
             ) as exc:
                 errors.append(f"{label}: {exc}")
+                refused = refused or isinstance(
+                    exc, (ReleaseError, SignatureError)
+                )
                 continue
             finally:
                 shutil.rmtree(work, ignore_errors=True)
             return FetchedStepRelease(
-                record=record, tree=tree, location=label
+                record=record,
+                tree=tree,
+                location=label,
+                record_json=record_json,
+                signature=signature,
             )
 
     if errors:
-        raise StepReleaseFetchError("; ".join(errors))
+        raise StepReleaseFetchError("; ".join(errors), refused=refused)
     raise StepReleaseFetchError(
         f"no location serves {step} {version}: git is unreachable and the "
         "channel index lists no distribution for "

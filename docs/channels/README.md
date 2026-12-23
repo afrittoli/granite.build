@@ -523,6 +523,15 @@ resolution serves it) and not withdrawn (a withdrawal is terminal): it stays
 held until an approval re-verifies it, and a refresh never restores one on
 its own.
 
+The refresh stores each verified release record with its signature. A build
+resolves an admitted version from the stored record and the step tree in the
+store, and verifies both again, so it does not need the step repository to be
+reachable. When a refresh can read no location of an admitted version, the
+version stays admitted as long as its stored record still verifies against
+the current index and keys; the server logs a warning. When a location serves
+another record under the same version, the version is held and the reason
+names both commits and content hashes; an approval accepts the new record.
+
 Any failure before the index is recorded keeps the previous cached index,
 admission state and commit. The verified step trees land in the shared
 catalogue store, where step resolution finds them.
