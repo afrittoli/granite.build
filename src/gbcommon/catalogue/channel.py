@@ -288,8 +288,7 @@ class ChannelIndex:
                 entry["records"] = repo.records
             if repo.distributions:
                 entry["distributions"] = [
-                    {"type": one.type, "base": one.base}
-                    for one in repo.distributions
+                    {"type": one.type, "base": one.base} for one in repo.distributions
                 ]
             # Steps as a name -> spec mapping, in the same shape the YAML
             # parser accepts, so from_json can round-trip the canonical form.
@@ -466,7 +465,7 @@ def _parse_distributions(value: Any, where: str) -> tuple[ChannelDistribution, .
                 "must hold exactly a type and a base",
             )
         kind = item["type"]
-        if kind not in _DISTRIBUTION_TYPES:
+        if not isinstance(kind, str) or kind not in _DISTRIBUTION_TYPES:
             _fail(
                 where,
                 f"distributions[{index}].type",
@@ -546,9 +545,7 @@ def pypi_distribution_package(channel: str, step: str) -> str:
         ChannelError: If ``channel`` or ``step`` is malformed.
     """
     if not isinstance(channel, str) or not _CHANNEL_NAME_RE.fullmatch(channel):
-        raise ChannelError(
-            f"channel name must match [a-z0-9][a-z0-9-]*: {channel!r}"
-        )
+        raise ChannelError(f"channel name must match [a-z0-9][a-z0-9-]*: {channel!r}")
     return f"{channel}-{step_distribution_path(step)}"
 
 
@@ -559,9 +556,7 @@ def channel_index_package(channel: str) -> str:
         ChannelError: If ``channel`` is not a channel name.
     """
     if not isinstance(channel, str) or not _CHANNEL_NAME_RE.fullmatch(channel):
-        raise ChannelError(
-            f"channel name must match [a-z0-9][a-z0-9-]*: {channel!r}"
-        )
+        raise ChannelError(f"channel name must match [a-z0-9][a-z0-9-]*: {channel!r}")
     return f"gb-channel-{channel}"
 
 
@@ -598,10 +593,11 @@ def _parse_index(data: Any, source: str) -> ChannelIndex:
     repositories: list[ChannelRepository] = []
     seen_uris: list[str] = []
     seen_steps: dict[str, str] = {}
+    seen_distributions: dict[str, str] = {}
     for index, value in enumerate(repositories_value):
         where = f"{source}: repositories[{index}]"
         repositories.append(
-            _parse_repository(value, where, seen_uris, seen_steps)
+            _parse_repository(value, where, seen_uris, seen_steps, seen_distributions)
         )
     return ChannelIndex(channel=channel, repositories=tuple(repositories))
 
@@ -611,6 +607,7 @@ def _parse_repository(
     where: str,
     seen_uris: list[str],
     seen_steps: dict[str, str],
+    seen_distributions: dict[str, str],
 ) -> ChannelRepository:
     """Validate one ``repositories`` entry.
 
@@ -622,6 +619,9 @@ def _parse_repository(
         seen_steps: Step names already distributed by another repository,
             filled in by this parse; a duplicate across the channel is
             refused.
+        seen_distributions: Distribution name components already used by
+            another step in the channel, filled in by this parse; a
+            collision between two step names is refused.
 
     Returns:
         The validated repository.
@@ -682,6 +682,15 @@ def _parse_repository(
                 f"step {name!r} is already distributed from {seen_steps[name]!r}",
             )
         seen_steps[name] = uri
+        component = step_distribution_path(name)
+        other = seen_distributions.get(component)
+        if other is not None and other != name:
+            _fail(
+                where,
+                f"steps.{name}",
+                f"distribution name {component!r} collides with step {other!r}",
+            )
+        seen_distributions[component] = name
     return ChannelRepository(
         uri=uri,
         signer=signer,

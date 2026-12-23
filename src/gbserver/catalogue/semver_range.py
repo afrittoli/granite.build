@@ -96,16 +96,20 @@ class Range:
         """The smallest major a version in this range can have.
 
         The floor of the range: the highest major any ``>=``, ``>`` or ``==``
-        clause bounds from below (0 when no clause does).  A gate with
+        clause bounds from below, or 1 when no clause does.  A gate with
         nothing admitted yet holds a new version back when its major
         exceeds this, so a channel cannot be initialised at an arbitrary
-        high major.
+        high major and the first release starts at major 1.
         """
-        floor = 0
+        floor: int | None = None
         for clause in self.clauses:
             if clause.operator in (">=", ">", "=="):
-                floor = max(floor, clause.version[0])
-        return floor
+                floor = (
+                    clause.version[0]
+                    if floor is None
+                    else max(floor, clause.version[0])
+                )
+        return 1 if floor is None else floor
 
 
 def parse(text: str) -> Range:

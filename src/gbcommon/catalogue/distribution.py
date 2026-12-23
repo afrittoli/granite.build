@@ -16,8 +16,9 @@ a Python package index or an OCI registry and then verify them with
 Both channels are transport only.  Building an archive never executes code,
 and unpacking one only extracts regular files: absolute paths, ``..``
 components, symbolic links, hard links and device nodes are rejected before
-anything is written.  No function has a default index or registry, and plain
-HTTP is only accepted for ``localhost`` and ``127.0.0.1``.
+anything is written.  No function has a default index or registry, and a
+loopback host, plain HTTP included, is accepted only when the configured
+base is loopback.
 
 Proxies and CA bundles come from the environment (``HTTP_PROXY``,
 ``HTTPS_PROXY``, ``NO_PROXY``, ``REQUESTS_CA_BUNDLE`` and ``SSL_CERT_FILE``);
@@ -131,12 +132,12 @@ _TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
 _REPOSITORY_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _SEMVER_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 _WHEEL_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
-#: Names never packaged from a channel repository's root: git metadata, the
-#: maintainer's private keys (``.keys/`` is gitignored, not absent), and the
-#: server's offered-versions state — an ``offered.json`` at a channel root is
-#: server state a refresh keeps outside the fetched tree and ignores there,
-#: so it is never published either.
-_CHANNEL_ROOT_EXCLUDED = frozenset({".git", ".keys", "offered.json"})
+#: The files a packaged channel repository carries from its root.  A channel
+#: package never carries anything else: not git metadata, not the
+#: maintainer's private keys, not the server's offered-versions state, and
+#: not any other file a maintainer left in the directory.
+_CHANNEL_ROOT_FILES = ("channel.yaml", "channel.yaml.sig")
+_CHANNEL_DOCUMENTATION = ("README*", "LICENSE*")
 
 
 class DistributionError(ValueError):
@@ -245,11 +246,17 @@ def _target(url: str) -> tuple[str, str, int | None]:
     return scheme, host, parsed.port or _default_port(scheme)
 
 
-def _validate_url(url: str) -> str:
-    """Return ``url`` if it is HTTPS or plain HTTP on the local host.
+def _validate_url(url: str, *, allow_loopback: bool = False) -> str:
+    """Return ``url`` if it is HTTPS or an allowed plain-HTTP local URL.
+
+    A loopback host is allowed only when the configured base the URL was
+    derived from is itself loopback, so a link or redirect supplied by a
+    remote index or registry cannot reach a service on the server's own
+    host.
 
     Args:
         url: The URL to check.
+        allow_loopback: Whether the configured base is a loopback host.
 
     Returns:
         The URL unchanged.
@@ -257,12 +264,13 @@ def _validate_url(url: str) -> str:
     Raises:
         DistributionError: If the URL holds a backslash, whitespace or a
         control character, carries user information, has no host, uses a scheme other than
-        HTTP(S), or uses plain HTTP for a non-local host.
+        HTTP(S), names a loopback host the base does not allow, or uses
+        plain HTTP for a non-local host.
     """
     if not isinstance(url, str) or not url:
         raise DistributionError("a target URL is required")
     if any(
-        char == "\\" or char.isspace() or ord(char) < 0x20 or char == 0x7F
+        char == "\\" or char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F
         for char in url
     ):
         raise DistributionError(
@@ -278,6 +286,11 @@ def _validate_url(url: str) -> str:
             f"refusing URL {url!r}: user information is not allowed in a URL"
         )
     scheme, host, _port = _target(url)
+    if host in _LOCAL_HTTP_HOSTS and not allow_loopback:
+        raise DistributionError(
+            f"refusing URL {url!r}: a loopback host is allowed only when "
+            "the configured base is loopback"
+        )
     if scheme == "https" and host:
         return url
     if scheme == "http" and host in _LOCAL_HTTP_HOSTS:
@@ -286,6 +299,11 @@ def _validate_url(url: str) -> str:
         f"refusing URL {url!r}: plain HTTP is only allowed for localhost "
         "and 127.0.0.1"
     )
+
+
+def _loopback_base(url: str) -> bool:
+    """Return whether ``url`` names a loopback host."""
+    return _url_host(url) in _LOCAL_HTTP_HOSTS
 
 
 def _url_host(url: str) -> str:
@@ -403,12 +421,14 @@ def _send(
     headers: dict[str, str],
     kwargs: dict[str, Any],
     max_bytes: int | None = None,
+    allow_loopback: bool = False,
 ) -> tuple[requests.Response, str]:
     """Send one request, following redirects when asked.
 
     ``authorization`` is sent only while the URL belongs to the same service
     as ``origin``.  With ``max_bytes``, the final body is streamed and the
-    request fails as soon as it exceeds that many bytes.
+    request fails as soon as it exceeds that many bytes.  ``allow_loopback``
+    is passed to :func:`_validate_url` for each redirect target.
 
     Returns:
         The final response and the URL it came from.
@@ -457,7 +477,7 @@ def _send(
                         f"{method} {url}: invalid redirect location "
                         f"{location!r}: {exc}"
                     ) from exc
-                _validate_url(url)
+                _validate_url(url, allow_loopback=allow_loopback)
                 _check_host(access, url, "redirect to host")
     except requests.RequestException as exc:
         raise DistributionError(f"{method} {url} failed: {exc}") from exc
@@ -490,6 +510,7 @@ def _fetch_token(
     service: str,
     scope: str,
     access: HttpAccess,
+    allow_loopback: bool = False,
 ) -> str:
     """Fetch a registry token from a ``Bearer`` challenge's realm.
 
@@ -498,7 +519,7 @@ def _fetch_token(
             service refuses the request, or the response holds no token.
     """
     try:
-        _validate_url(realm)
+        _validate_url(realm, allow_loopback=allow_loopback)
     except DistributionError as exc:
         raise DistributionError(f"invalid token realm: {exc}") from exc
     _check_host(access, realm, "token realm host")
@@ -533,6 +554,7 @@ def _fetch_token(
             "auth": _no_netrc_auth,
         },
         max_bytes=_TOKEN_LIMIT,
+        allow_loopback=allow_loopback,
     )
     host = _url_host(url)
     if response.status_code != 200:
@@ -558,6 +580,7 @@ def _answer_challenge(
     origin: str,
     scope: str,
     answered: set[str],
+    allow_loopback: bool = False,
 ) -> str:
     """Return a new ``Authorization`` value for a 401, or ``""`` to give up.
 
@@ -568,7 +591,11 @@ def _answer_challenge(
         answered.add("bearer")
         token_scope = scope or params.get("scope", "")
         token = _fetch_token(
-            params["realm"], params.get("service", ""), token_scope, access
+            params["realm"],
+            params.get("service", ""),
+            token_scope,
+            access,
+            allow_loopback,
         )
         access._tokens[(_service_key(origin), token_scope)] = token
         return f"Bearer {token}"
@@ -621,10 +648,13 @@ def _request(
             does not allow, a transport error, a refused or invalid redirect,
             too many redirects, or a status code outside ``allowed``.
     """
-    _validate_url(url)
     access = access if access is not None else HttpAccess()
-    _check_host(access, url, "host")
     origin = credential_origin or url
+    # A loopback URL is allowed only when the configured base it came from
+    # (the credential origin) is itself loopback.
+    allow_loopback = _loopback_base(origin)
+    _validate_url(url, allow_loopback=allow_loopback)
+    _check_host(access, url, "host")
     kwargs.setdefault("timeout", HTTP_TIMEOUT)
     kwargs.setdefault("allow_redirects", False)
     # Credentials travel only as the Authorization header set by _send.
@@ -653,17 +683,19 @@ def _request(
             headers=headers,
             kwargs=kwargs,
             max_bytes=max_bytes,
+            allow_loopback=allow_loopback,
         )
         if response.status_code == 401 and _same_service(origin, final_url):
-            authorization = _answer_challenge(response, access, origin, scope, answered)
+            authorization = _answer_challenge(
+                response, access, origin, scope, answered, allow_loopback
+            )
             if authorization:
                 continue
         break
     if response.status_code not in allowed:
-        detail = response.text[:500] if response.content else ""
-        raise DistributionError(
-            f"{method} {final_url}: HTTP {response.status_code}: {detail}"
-        )
+        # The body is not echoed: the remote service controls it and may
+        # reflect credentials or internal detail.
+        raise DistributionError(f"{method} {final_url}: HTTP {response.status_code}")
     return response
 
 
@@ -671,7 +703,9 @@ def _registry_base(registry: str) -> str:
     """Validate a registry base URL and strip an optional ``/v2`` suffix."""
     if not isinstance(registry, str) or not registry.strip():
         raise DistributionError("a registry URL is required")
-    url = _validate_url(registry.strip()).rstrip("/")
+    # The registry base is the configured base, so a loopback registry is
+    # allowed here; every URL derived from it is checked against it.
+    url = _validate_url(registry.strip(), allow_loopback=True).rstrip("/")
     parts = urlsplit(url)
     if parts.query or parts.fragment:
         raise DistributionError(f"registry URL must not have a query: {registry!r}")
@@ -738,7 +772,7 @@ def _default_port(scheme: str) -> int | None:
 def _upload_url(base: str, location: str, digest: str) -> str:
     """Build the PUT URL for a monolithic blob upload."""
     url = urljoin(f"{base}/", location)
-    _validate_url(url)
+    _validate_url(url, allow_loopback=_loopback_base(base))
     if not _same_service(base, url):
         raise DistributionError(
             f"registry upload location {url!r} does not belong to {base!r}"
@@ -904,6 +938,82 @@ def _step_tree_files(repo_root: Path, record: StepReleaseRecord) -> list[_TreeFi
     return files
 
 
+def _channel_tree_files(channel_root: Path) -> tuple[list[str], list[_TreeFile]]:
+    """Collect the files a channel package carries and nothing else.
+
+    The package carries ``channel.yaml``, ``channel.yaml.sig``, the public
+    keys under ``keys/`` and the root's README and LICENSE files.  A PEM
+    that holds a private key is refused rather than published.
+
+    Args:
+        channel_root: The channel repository's root directory.
+
+    Returns:
+        The ``keys`` directory (when a key is carried) and the sorted files.
+
+    Raises:
+        DistributionError: If the root is not a directory, a selected entry
+            is not a regular file, or a key PEM holds a private key.
+    """
+    root = Path(channel_root)
+    if not root.is_dir():
+        raise DistributionError(f"channel root is not a directory: {root}")
+    directories: dict[str, None] = {}
+    files: dict[str, _TreeFile] = {}
+
+    def add(path: Path, relative: str) -> None:
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise DistributionError(f"cannot stat {relative!r}: {exc}") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise DistributionError(
+                f"channel tree entry {relative!r} is not a regular file"
+            )
+        files[relative] = _TreeFile(
+            relative_path=relative,
+            source=path,
+            mode=0o755 if info.st_mode & 0o111 else 0o644,
+            size=info.st_size,
+        )
+
+    for name in _CHANNEL_ROOT_FILES:
+        path = root / name
+        if os.path.lexists(path):
+            add(path, name)
+    keys_dir = root / "keys"
+    if os.path.lexists(keys_dir):
+        if keys_dir.is_symlink() or not keys_dir.is_dir():
+            raise DistributionError("channel tree entry 'keys' is not a directory")
+        directories["keys"] = None
+        for child in sorted(keys_dir.iterdir(), key=lambda entry: entry.name):
+            if child.suffix != ".pem":
+                continue
+            try:
+                content = child.read_bytes()
+            except OSError as exc:
+                raise DistributionError(
+                    f"cannot read channel key {child.name!r}: {exc}"
+                ) from exc
+            if b"PRIVATE KEY" in content:
+                raise DistributionError(
+                    f"channel key {child.name!r} holds a private key; only "
+                    "public keys are published"
+                )
+            add(child, f"keys/{child.name}")
+    for child in sorted(root.iterdir(), key=lambda entry: entry.name):
+        if not child.is_file() or child.is_symlink():
+            continue
+        if any(
+            fnmatch.fnmatchcase(child.name, pattern)
+            for pattern in _CHANNEL_DOCUMENTATION
+        ):
+            add(child, child.name)
+    if "keys" in directories and not any(name.startswith("keys/") for name in files):
+        del directories["keys"]
+    return list(directories), [files[key] for key in sorted(files)]
+
+
 def _validate_member_name(name: str) -> PurePosixPath:
     """Validate an archive member name and return it as a relative path.
 
@@ -937,6 +1047,24 @@ def _validate_member_name(name: str) -> PurePosixPath:
     if not parts:
         raise DistributionError(f"unsafe archive member {name!r}: empty path")
     return PurePosixPath(*parts)
+
+
+def _refuse_excluded_member(relative: PurePosixPath, member: str) -> None:
+    """Refuse an archive member whose path the content hash skips.
+
+    The content hash skips names such as ``__pycache__`` and ``*.pyc``, so
+    a tree that carries one cannot be verified.  Refusing the member keeps
+    an archive from planting code the hash does not cover.
+
+    Raises:
+        DistributionError: If a path component matches a default exclude.
+    """
+    for part in relative.parts:
+        if _is_default_excluded(part):
+            raise DistributionError(
+                f"unsafe archive member {member!r}: {part!r} is a name the "
+                "content hash skips"
+            )
 
 
 def _safe_target(destination: Path, relative: PurePosixPath, member: str) -> Path:
@@ -1174,11 +1302,11 @@ def build_channel_wheel(
 ) -> Path:
     """Build a wheel that carries a channel index.
 
-    The tree is the channel repository's — ``channel.yaml``, its signature
-    and the ``keys/`` it carries — minus git metadata, the maintainer's
-    private ``.keys/`` and any ``offered.json`` (the server's own state,
-    never published), so the server unpacks it and verifies the index
-    exactly as it does a git checkout.
+    The tree is a fixed list: ``channel.yaml``, its signature, the public
+    keys under ``keys/`` and the root's README and LICENSE files.  Git
+    metadata, the maintainer's private ``.keys/``, the server's own
+    ``offered.json`` and any other file are never published, so the server
+    unpacks it and verifies the index exactly as it does a git checkout.
 
     Args:
         channel_root: The channel repository's root directory.
@@ -1199,9 +1327,7 @@ def build_channel_wheel(
         )
     package_dir = _channel_package_directory(channel)
     dist_info = f"{package_dir}-{version}.dist-info"
-    _directories, files = _collect_tree(
-        Path(channel_root), [""], _CHANNEL_ROOT_EXCLUDED
-    )
+    _directories, files = _channel_tree_files(Path(channel_root))
     entries: dict[str, tuple[bytes, int]] = {}
     for item in files:
         try:
@@ -1247,6 +1373,7 @@ def _unpack_wheel(wheel: Path, dest: Path) -> dict[str, Path]:
         file_members: dict[str, str] = {}
         for info in infos:
             relative = _validate_member_name(info.filename)
+            _refuse_excluded_member(relative, info.filename)
             key = relative.as_posix()
             if key in seen:
                 raise DistributionError(
@@ -1330,9 +1457,7 @@ def unpack_step_wheel(wheel: Path, dest: Path) -> StepBundle:
         if path.startswith("gb_step_") and path.endswith("/release.json")
     )
     if len(releases) != 1:
-        raise DistributionError(
-            "wheel must contain exactly one gb_step_*/release.json"
-        )
+        raise DistributionError("wheel must contain exactly one gb_step_*/release.json")
     package_dir = releases[0].parent
     tree = package_dir / "tree"
     signature_path = package_dir / "release.sig"
@@ -1591,9 +1716,7 @@ def _download_wheel(
 def _wheel_version(filename: str, distribution: str) -> "str | None":
     """The semver version a wheel filename carries, or None if not one."""
     prefix = f"{_wheel_distribution_name(distribution)}-"
-    if not filename.startswith(prefix) or not filename.endswith(
-        "-py3-none-any.whl"
-    ):
+    if not filename.startswith(prefix) or not filename.endswith("-py3-none-any.whl"):
         return None
     version = filename[len(prefix) : -len("-py3-none-any.whl")]
     return version if _SEMVER_RE.fullmatch(version) else None
@@ -1700,9 +1823,7 @@ def fetch_latest_wheel(
         if newest is None or key > newest[0]:  # type: ignore[operator]
             newest = (key, version, url)  # type: ignore[assignment]
     if newest is None:
-        raise DistributionError(
-            f"no versioned wheel for {package} at {page_url}"
-        )
+        raise DistributionError(f"no versioned wheel for {package} at {page_url}")
     _key, version, url = newest
     return _download_wheel(page_url, url, Path(dest_dir), "", access)
 
@@ -1905,9 +2026,9 @@ def build_channel_oci_layout(
     """Write an OCI image layout holding a channel index.
 
     The manifest has a config blob naming the channel and version and one
-    layer: the channel repository's tree (minus git metadata, the
-    maintainer's private ``.keys/`` and any ``offered.json``, the server's
-    own state), whose ``channel.yaml.sig`` the server verifies as usual.
+    layer: the fixed channel tree (``channel.yaml``, its signature, the
+    public keys under ``keys/`` and the root's README and LICENSE files),
+    whose ``channel.yaml.sig`` the server verifies as usual.
 
     Args:
         channel_root: The channel repository's root directory.
@@ -1926,9 +2047,7 @@ def build_channel_oci_layout(
         raise DistributionError(
             f"the channel index version must be MAJOR.MINOR.PATCH: {version!r}"
         )
-    directories, files = _collect_tree(
-        Path(channel_root), [""], _CHANNEL_ROOT_EXCLUDED
-    )
+    directories, files = _channel_tree_files(Path(channel_root))
     return _write_oci_layout(
         _channel_config_bytes(channel, version),
         CHANNEL_CONFIG_MEDIA_TYPE,
@@ -2262,6 +2381,7 @@ def _extract_tree_tar(data: bytes, dest: Path) -> None:
             validated: list[tuple[tarfile.TarInfo, PurePosixPath]] = []
             for member in members:
                 relative = _validate_member_name(member.name)
+                _refuse_excluded_member(relative, member.name)
                 key = relative.as_posix()
                 if key in seen:
                     raise DistributionError(

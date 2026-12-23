@@ -8,6 +8,11 @@ Each test builds a small git repository holding one step, drives the click
 group with CliRunner, and checks what the commands print, write and tag.
 """
 
+import io
+import json
+import shutil
+import subprocess
+import tarfile
 from datetime import date
 from pathlib import Path
 
@@ -17,10 +22,12 @@ from click.testing import CliRunner
 from libgbtest.catalogue import git, new_keypair
 
 from gbcli.commands.command_step import cli
+from gbcommon.catalogue.distribution import unpack_step_wheel
 from gbcommon.catalogue.signing import verify_blob
 from gbcommon.catalogue.steprelease import (
     ImplementationDescription,
     StepReleaseRecord,
+    verify_step_release,
 )
 
 pytestmark = pytest.mark.standalone
@@ -48,6 +55,31 @@ def _definition(
     }
 
 
+def _write_implementation(repo: Path, directory: str, major: int) -> None:
+    """Write an implementation of ``eval/unitxt`` at ``major``."""
+    impl = repo / "eval/unitxt" / directory
+    impl.mkdir(parents=True, exist_ok=True)
+    (impl / "step.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "unitxt",
+                "implements": f"eval/unitxt@{major}",
+                "config": {},
+                "environment_configs": {"Bash": {}},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _add_implementation(repo: Path, directory: str, major: int) -> None:
+    """Add and commit an implementation of ``eval/unitxt`` at ``major``."""
+    _write_implementation(repo, directory, major)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", f"add {directory} implementation")
+
+
 def _repo(tmp_path: Path, name: str = "repo") -> Path:
     """A git repo holding one committed step at version 1.0.0.
 
@@ -61,6 +93,7 @@ def _repo(tmp_path: Path, name: str = "repo") -> Path:
         encoding="utf-8",
     )
     (step / "main.py").write_text("print('hello')\n", encoding="utf-8")
+    _write_implementation(repo, "bash", 1)
     git(repo, "init", "-q", "-b", "main")
     # A local identity (and no signing) so commits and the annotated release
     # tags the CLI creates work regardless of the developer's git config.
@@ -85,6 +118,35 @@ def _write_definition(repo: Path, definition: dict, commit: bool = True) -> None
 def _tag(repo: Path, version: str) -> None:
     """Create the release tag of the step for ``version`` at HEAD."""
     git(repo, "tag", "-a", f"eval/unitxt/v{version}", "-m", f"release {version}")
+
+
+def _export_commit(repo: Path, ref: str, destination: Path) -> None:
+    """Extract the committed tree at ``ref`` into ``destination``."""
+    done = subprocess.run(
+        ["git", "-C", str(repo), "archive", "--format=tar", ref],
+        capture_output=True,
+        check=True,
+    )
+    with tarfile.open(fileobj=io.BytesIO(done.stdout), mode="r:") as archive:
+        archive.extractall(destination)
+
+
+def _write_step_yaml(repo: Path, directory: str, data: dict) -> None:
+    """Write an implementation's ``step.yaml`` and commit it."""
+    impl = repo / "eval/unitxt" / directory
+    impl.mkdir(parents=True, exist_ok=True)
+    (impl / "step.yaml").write_text(
+        yaml.safe_dump(data, sort_keys=False), encoding="utf-8"
+    )
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", f"add {directory} implementation")
+
+
+def _remove_implementation(repo: Path, directory: str) -> None:
+    """Remove an implementation directory and commit the removal."""
+    shutil.rmtree(repo / "eval/unitxt" / directory)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", f"remove {directory} implementation")
 
 
 def _invoke(args: list):
@@ -121,6 +183,7 @@ class TestStepCheck:
         # A version 2.0.0 needs major 2 in the definition (the version's
         # MAJOR must equal the major field); the addition rides along.
         _write_definition(repo, _definition(version="2.0.0", major=2, extra_field=True))
+        _add_implementation(repo, "bash-v2", 2)
         result = _invoke(["check", str(repo), "eval/unitxt"])
         assert result.exit_code == 0, result.output
 
@@ -147,6 +210,7 @@ class TestStepCheck:
         _write_definition(
             repo, _definition(version="2.0.0", major=2, limit_type="string")
         )
+        _add_implementation(repo, "bash-v2", 2)
         result = _invoke(["check", str(repo), "eval/unitxt"])
         assert result.exit_code == 0, result.output
 
@@ -190,6 +254,133 @@ class TestStepCheck:
         result = _invoke(["check", str(repo), "eval/unitxt"])
         assert result.exit_code == 0, result.output
         assert "first release" in result.output
+
+    def test_patch_of_an_older_major_is_released(self, tmp_path: Path) -> None:
+        # The previous release of major 1 is 1.0.0, even though 2.0.0 is the
+        # newest tag; a patch of the older major is compared with it.
+        repo = _repo(tmp_path)
+        _tag(repo, "1.0.0")
+        _write_definition(repo, _definition(version="2.0.0", major=2))
+        _add_implementation(repo, "bash-v2", 2)
+        _tag(repo, "2.0.0")
+        _write_definition(repo, _definition(version="1.0.1"))
+        result = _invoke(["check", str(repo), "eval/unitxt"])
+        assert result.exit_code == 0, result.output
+        assert "previous release eval/unitxt 1.0.0" in result.output
+
+    def test_dropping_an_environment_requires_a_major_bump(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _repo(tmp_path)
+        _write_step_yaml(
+            repo,
+            "k8s",
+            {
+                "name": "unitxt",
+                "implements": "eval/unitxt@1",
+                "config": {},
+                "environment_configs": {"K8s": {}},
+            },
+        )
+        _tag(repo, "1.0.0")
+        _remove_implementation(repo, "k8s")
+        _write_definition(repo, _definition(version="1.0.1"))
+        result = _invoke(["check", str(repo), "eval/unitxt"])
+        assert result.exit_code == 1
+        assert "requires a major bump" in result.stderr
+        assert "K8s" in result.stderr
+
+    def test_dropping_an_environment_with_a_major_bump(self, tmp_path: Path) -> None:
+        repo = _repo(tmp_path)
+        _write_step_yaml(
+            repo,
+            "k8s",
+            {
+                "name": "unitxt",
+                "implements": "eval/unitxt@1",
+                "config": {},
+                "environment_configs": {"K8s": {}},
+            },
+        )
+        _tag(repo, "1.0.0")
+        _remove_implementation(repo, "k8s")
+        _write_definition(repo, _definition(version="2.0.0", major=2))
+        _add_implementation(repo, "bash-v2", 2)
+        result = _invoke(["check", str(repo), "eval/unitxt"])
+        assert result.exit_code == 0, result.output
+
+
+class TestStepCheckImplementations:
+    """``gb step check`` checks the step's implementations."""
+
+    def test_refuses_a_step_with_no_implementation(self, tmp_path: Path) -> None:
+        repo = _repo(tmp_path)
+        _remove_implementation(repo, "bash")
+        result = _invoke(["check", str(repo), "eval/unitxt"])
+        assert result.exit_code == 1
+        assert "has no implementation" in result.stderr
+
+    def test_ignores_an_older_major_and_requires_one_of_this_major(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _repo(tmp_path)
+        _remove_implementation(repo, "bash")
+        _write_step_yaml(
+            repo,
+            "older",
+            {"name": "unitxt", "implements": "eval/unitxt@0", "config": {}},
+        )
+        result = _invoke(["check", str(repo), "eval/unitxt"])
+        assert result.exit_code == 1
+        assert "has no implementation" in result.stderr
+
+    def test_refuses_an_implementation_of_another_step(self, tmp_path: Path) -> None:
+        repo = _repo(tmp_path)
+        _remove_implementation(repo, "bash")
+        _write_step_yaml(
+            repo,
+            "other",
+            {"name": "unitxt", "implements": "eval/other@1", "config": {}},
+        )
+        result = _invoke(["check", str(repo), "eval/unitxt"])
+        assert result.exit_code == 1
+        assert "names step 'eval/other'" in result.stderr
+
+    def test_refuses_two_implementations_of_the_same_environment(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _repo(tmp_path)
+        _write_step_yaml(
+            repo,
+            "bash-again",
+            {
+                "name": "unitxt",
+                "implements": "eval/unitxt@1",
+                "config": {},
+                "environment_configs": {"Bash": {}},
+            },
+        )
+        result = _invoke(["check", str(repo), "eval/unitxt"])
+        assert result.exit_code == 1
+        assert "both admit environment 'Bash'" in result.stderr
+
+    def test_refuses_an_implementation_config_key_the_definition_lacks(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _repo(tmp_path)
+        _write_step_yaml(
+            repo,
+            "skypilot",
+            {
+                "name": "unitxt",
+                "implements": "eval/unitxt@1",
+                "config": {"missing": 1},
+                "environment_configs": {"Skypilot": {}},
+            },
+        )
+        result = _invoke(["check", str(repo), "eval/unitxt"])
+        assert result.exit_code == 1
+        assert "not declared in the definition" in result.stderr
 
 
 class TestStepRelease:
@@ -267,6 +458,11 @@ class TestStepRelease:
             (out / "eval/unitxt/1.0.0.json").read_bytes()
         )
         assert record.description.implementations == (
+            ImplementationDescription(
+                dir="bash",
+                environments={"Bash": ()},
+                requires_environment_variables=(),
+            ),
             ImplementationDescription(
                 dir="skypilot",
                 environments={"Skypilot": ("slurm",)},
@@ -469,6 +665,141 @@ class TestStepRelease:
         assert "no --source" in result.stderr
 
 
+class TestStepReleaseWorktree:
+    """The release takes the committed content of HEAD, not the worktree."""
+
+    def test_ignored_secret_is_not_released_or_packaged(self, tmp_path: Path) -> None:
+        repo = _repo(tmp_path)
+        (repo / ".gitignore").write_text("eval/unitxt/.env\n", encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "ignore the secret")
+        (repo / "eval/unitxt/.env").write_text("TOKEN=secret\n", encoding="utf-8")
+        private, public = new_keypair(tmp_path, "sign")
+        out = tmp_path / "records"
+        result = _invoke(
+            [
+                "release",
+                str(repo),
+                "eval/unitxt",
+                "--key",
+                str(private),
+                "--out",
+                str(out),
+                "--source",
+                _SOURCE,
+            ]
+        )
+        assert result.exit_code == 0, result.output
+        record_path = out / "eval/unitxt/1.0.0.json"
+        signature_path = out / "eval/unitxt/1.0.0.sig"
+        record = StepReleaseRecord.from_json(record_path.read_bytes())
+        assert record.commit == git(repo, "rev-parse", "HEAD")
+
+        # The record verifies against a git export of the release commit.
+        export = tmp_path / "export"
+        export.mkdir()
+        _export_commit(repo, record.commit, export)
+        verify_step_release(
+            record_path.read_bytes(),
+            signature_path.read_text(encoding="ascii").strip(),
+            public.read_bytes(),
+            export,
+        )
+
+        packaged = _invoke(
+            [
+                "package",
+                str(repo),
+                "eval/unitxt",
+                "--record",
+                str(record_path),
+                "--signature",
+                str(signature_path),
+                "--channel",
+                "acme",
+                "--out",
+                str(tmp_path / "dist"),
+            ]
+        )
+        assert packaged.exit_code == 0, packaged.output
+        wheel = tmp_path / "dist/acme_eval_unitxt-1.0.0-py3-none-any.whl"
+        bundle = unpack_step_wheel(wheel, tmp_path / "unpacked")
+        assert not (bundle.tree / "eval/unitxt/.env").exists()
+
+    def test_local_pycache_does_not_block_a_release_or_ride_along(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _repo(tmp_path)
+        cache = repo / "eval/unitxt" / "__pycache__"
+        cache.mkdir()
+        (cache / "main.cpython-311.pyc").write_bytes(b"\x00bytecode")
+        private, _public = new_keypair(tmp_path, "sign")
+        out = tmp_path / "records"
+        result = _invoke(
+            [
+                "release",
+                str(repo),
+                "eval/unitxt",
+                "--key",
+                str(private),
+                "--out",
+                str(out),
+                "--source",
+                _SOURCE,
+            ]
+        )
+        assert result.exit_code == 0, result.output
+        packaged = _invoke(
+            [
+                "package",
+                str(repo),
+                "eval/unitxt",
+                "--record",
+                str(out / "eval/unitxt/1.0.0.json"),
+                "--signature",
+                str(out / "eval/unitxt/1.0.0.sig"),
+                "--channel",
+                "acme",
+                "--out",
+                str(tmp_path / "dist"),
+            ]
+        )
+        assert packaged.exit_code == 0, packaged.output
+        wheel = tmp_path / "dist/acme_eval_unitxt-1.0.0-py3-none-any.whl"
+        bundle = unpack_step_wheel(wheel, tmp_path / "unpacked")
+        assert not (bundle.tree / "eval/unitxt/__pycache__").exists()
+
+    def test_tag_failure_leaves_no_record_and_a_second_run_works(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _repo(tmp_path)
+        git(repo, "config", "gpg.program", "/nonexistent-gpg-for-the-test")
+        git(repo, "config", "tag.gpgsign", "true")
+        private, _public = new_keypair(tmp_path, "sign")
+        out = tmp_path / "records"
+        args = [
+            "release",
+            str(repo),
+            "eval/unitxt",
+            "--key",
+            str(private),
+            "--out",
+            str(out),
+            "--source",
+            _SOURCE,
+        ]
+        result = _invoke(args)
+        assert result.exit_code == 1
+        assert not (out / "eval/unitxt/1.0.0.json").exists()
+        assert not git(repo, "tag", "--list", "eval/unitxt/v1.0.0")
+
+        git(repo, "config", "tag.gpgsign", "false")
+        retried = _invoke(args)
+        assert retried.exit_code == 0, retried.output
+        assert (out / "eval/unitxt/1.0.0.json").is_file()
+        assert git(repo, "tag", "--list", "eval/unitxt/v1.0.0")
+
+
 class TestStepReleaseImage:
     """``gb step release --image``."""
 
@@ -529,6 +860,65 @@ class TestStepReleaseImage:
         assert "step-template.yaml" in result.stderr
         assert "pass --image" in result.stderr
         assert not (tmp_path / "records/eval/unitxt/1.0.0.json").exists()
+        assert not git(repo, "tag", "--list", "eval/unitxt/v1.0.0")
+
+    def test_second_release_of_a_step_that_needs_an_image(self, tmp_path: Path) -> None:
+        repo = _repo(tmp_path)
+        impl = repo / "eval/unitxt" / "bash" / "step.yaml"
+        data = yaml.safe_load(impl.read_text(encoding="utf-8"))
+        impl.unlink()
+        data["docker"] = {"image": "${IMAGE_REF}"}
+        impl.with_name("step-template.yaml").write_text(
+            yaml.safe_dump(data, sort_keys=False), encoding="utf-8"
+        )
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "take the image from the release")
+        checked = _invoke(["check", str(repo), "eval/unitxt"])
+        assert checked.exit_code == 0, checked.output
+        first = self._release(tmp_path, repo, "--image", self._IMAGE)
+        assert first.exit_code == 0, first.output
+        _write_definition(repo, _definition(version="1.0.1"))
+        second = self._release(tmp_path / "second", repo, "--image", self._IMAGE)
+        assert second.exit_code == 0, second.output
+
+    def test_release_with_a_symlink_elsewhere_in_the_repository(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _repo(tmp_path)
+        (repo / "latest").symlink_to("eval")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "add a link")
+        result = self._release(tmp_path, repo)
+        assert result.exit_code == 0, result.output
+
+    def test_release_refuses_a_file_that_was_not_added(self, tmp_path: Path) -> None:
+        repo = _repo(tmp_path)
+        (repo / "eval/unitxt" / "forgotten.py").write_text("x = 1\n", encoding="utf-8")
+        result = self._release(tmp_path, repo)
+        assert result.exit_code == 1
+        assert "forgotten.py" in result.stderr
+
+    def test_check_refuses_a_committed_name_the_hash_skips(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _repo(tmp_path)
+        cache = repo / "eval/unitxt" / "__pycache__"
+        cache.mkdir()
+        (cache / "main.pyc").write_bytes(b"code")
+        git(repo, "add", "-A", "-f")
+        git(repo, "commit", "-q", "-m", "add a cache")
+        result = _invoke(["check", str(repo), "eval/unitxt"])
+        assert result.exit_code == 1
+        assert "__pycache__" in result.stderr
+
+    def test_a_record_that_cannot_be_written_leaves_no_tag(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _repo(tmp_path)
+        (tmp_path / "records").mkdir()
+        (tmp_path / "records/eval").write_text("not a directory", encoding="utf-8")
+        result = self._release(tmp_path, repo)
+        assert result.exit_code == 1
         assert not git(repo, "tag", "--list", "eval/unitxt/v1.0.0")
 
     def test_release_reports_a_contract_date_without_a_traceback(
@@ -632,16 +1022,20 @@ class TestStepPackage:
     ) -> None:
         repo = _repo(tmp_path)
         out = self._release(tmp_path, repo)
-        # Dirty the step tree after the release: the content hash no longer
-        # verifies, so nothing is packaged.
-        (repo / "eval/unitxt/main.py").write_text("print('tampered')\n")
+        # The package verifies the release commit's tree, so a later dirty
+        # working tree is irrelevant.  A record naming another content hash
+        # is refused, and nothing is packaged.
+        record_path = out / "eval/unitxt/1.0.0.json"
+        record = json.loads(record_path.read_bytes())
+        record["content_hash"] = "sha256:" + "00" * 32
+        record_path.write_text(json.dumps(record), encoding="utf-8")
         result = _invoke(
             [
                 "package",
                 str(repo),
                 "eval/unitxt",
                 "--record",
-                str(out / "eval/unitxt/1.0.0.json"),
+                str(record_path),
                 "--signature",
                 str(out / "eval/unitxt/1.0.0.sig"),
                 "--channel",

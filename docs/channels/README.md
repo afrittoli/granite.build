@@ -117,10 +117,20 @@ gb step check REPO_ROOT STEP_DIR
 ```
 
 Checks that the step at `STEP_DIR` is ready to release. It loads the step's
-definition, requires its version, finds the highest previous release tag of
-the step in the local git repository, checks the version bump the contract
-change requires, and checks that the release tag does not exist yet. This
-command runs without a gbserver.
+definition, requires its version, finds the previous release of the same
+major in the local git repository, checks the version bump the contract
+change requires, and checks that the release tag does not exist yet. A new
+major with no release yet is compared against the highest lower major, and a
+release of a higher major is ignored, so an older major can keep receiving
+patch releases. This command runs without a gbserver.
+
+The checks run on the committed tree at HEAD. They require at least one
+implementation of the released step and major; every implementation either
+names this step at this major, names another major of this step and is
+ignored, or is refused for naming another step. No two implementations may
+admit the same environment class and subtype, and every config key an
+implementation sets by default must exist in the definition. A release that
+drops an environment the previous release admitted requires a major bump.
 
 ### `gb step release`
 
@@ -145,9 +155,12 @@ Options:
   characters>`. It is stored in the signed record and its content hash, and
   it fills a template's `${IMAGE_REF}` placeholder. Give it at most once.
 
-The command refuses a working tree that is dirty for the step directory or any
-of the step's declared shared files, because the record names the HEAD commit
-but hashes the tree as it stands.
+The record hashes the committed tree at HEAD, never the working tree, so an
+ignored file is neither signed nor shipped. The command refuses a modification
+or an untracked file in the step directory or any of the step's declared shared
+files, so a file the author forgot to add stops the release. Names the content
+hash skips, such as `__pycache__`, do not stop a release while they are
+uncommitted, and are refused once committed.
 
 A release is refused when a `step.yaml` in the step directory cannot be used.
 A release is refused when a template includes a file outside the step
@@ -200,6 +213,11 @@ step supports from the record alone, without fetching the tree. Its parts:
 Whenever the record is verified against a tree (on every channel refresh),
 the description is derived again from the tree and compared with the
 record's; a difference refuses the record, as a content hash difference does.
+Verification also refuses a tree that holds, inside the step directory or a
+shared path, a name the content hash skips (such as `__pycache__` or
+`*.pyc`), so an archive cannot plant code the hash does not cover. Build and
+packaging skip those names, so a developer's local cache does not block a
+release.
 
 ## Channel index
 
@@ -341,13 +359,14 @@ gb step push-oci LAYOUT --registry REGISTRY --repository REPOSITORY --tag TAG
 gb step publish-pypi WHEEL --upload-url URL --username USER --password-env VAR
 ```
 
-`gb step package` verifies the working tree against the signed release
-record first (the step directory and the shared files its definition
-declares must hash to the record's content hash — package from a clean
-checkout of the release tag), then builds artifacts carrying that tree, the
-record and its signature: a wheel (`<channel>-<step-with-dashes>` at the
-release's version) and an OCI image layout (a config blob and three layers:
-the deterministic tree tar+gzip, the signed record, the base64 signature).
+`gb step package` exports the release commit named by the signed record and
+verifies that tree first (the step directory and the shared files its
+definition declares must hash to the record's content hash), then builds
+artifacts carrying that tree, the record and its signature: a wheel
+(`<channel>-<step-with-dashes>` at the release's version) and an OCI image
+layout (a config blob and three layers: the deterministic tree tar+gzip, the
+signed record, the base64 signature). Ignored and untracked working-tree
+files are never shipped.
 Nothing in the tree is imported or executed; the archives only extract
 regular files, and absolute paths, `..` components, links and device nodes
 are rejected before anything is written.
@@ -358,7 +377,10 @@ commands refuse the public registries and indexes (`pypi.org`,
 `upload.pypi.org`, `test.pypi.org`, `docker.io`, `ghcr.io`, `quay.io`,
 `gcr.io`, `public.ecr.aws`, `mcr.microsoft.com`) and their subdomains, so a
 release is only ever pushed to a registry or index the publisher names.
-Plain HTTP is only accepted for `localhost` and `127.0.0.1`.
+Plain HTTP is only accepted for `localhost` and `127.0.0.1`. A link or
+redirect a remote index or registry supplies is followed to a loopback host
+only when the configured base is itself loopback, and an HTTP error reports
+the status, never the remote response body.
 
 ### Publishing a channel index
 
@@ -369,11 +391,14 @@ gb channel push-oci LAYOUT --registry REGISTRY --repository REPOSITORY [--tag TA
 gb channel publish-pypi WHEEL --upload-url URL --username USER --password-env VAR
 ```
 
-`gb channel package` builds the same artifacts for the channel repository's
-tree — `channel.yaml`, its signature and the `keys/` it carries, minus git
-metadata and the maintainer's private `.keys/` — so a server that cannot
-reach git accepts the channel from an OCI registry or a package index and
-verifies the index exactly as it does a git checkout. `gb channel push-oci`
+`gb channel package` builds the same artifacts for a fixed list of the
+channel repository's files: `channel.yaml`, `channel.yaml.sig`, the public
+keys under `keys/`, and the root's `README*` and `LICENSE*` files. Nothing
+else is packaged, so git metadata, the maintainer's private `.keys/` and any
+stray file stay out; a PEM under `keys/` that holds a private key is refused.
+A server that cannot reach git accepts the channel from an OCI registry or a
+package index and verifies the index exactly as it does a git checkout.
+`gb channel push-oci`
 defaults its tag to `index`, the convention a server reads. The commands
 require a signed index (`gb channel sign` first).
 
@@ -479,8 +504,9 @@ refresh. Its four rules:
    version waits for an approval or is rejected.
 2. **`hold_majors`** (default true) holds back a version whose major is
    greater than every major already admitted. With nothing admitted yet, the
-   baseline is the major of the range's lower bound, so a channel cannot be
-   initialised at an arbitrary high major.
+   baseline is the major of the range's lower bound, or 1 when the range has
+   no lower bound, so a channel cannot be initialised at an arbitrary high
+   major.
 3. **`checks`** names required checks. A version the range admits but whose
    gate names checks is pending until the checks pass. The checks are a stub
    registry for now.

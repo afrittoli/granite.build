@@ -32,6 +32,7 @@ import datetime
 import fnmatch
 import json
 import math
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -1090,6 +1091,91 @@ def _step_description(
     )
 
 
+def describe_step(
+    repo_root: Path,
+    step_dir: str,
+    images: tuple[str, ...] = (),
+) -> StepDescription:
+    """Derive the step description from the tree at ``repo_root``.
+
+    Args:
+        repo_root: The repository root directory.
+        step_dir: The step directory, relative to ``repo_root``.
+        images: The image references declared for the step.
+
+    Returns:
+        The description of the step's contract and implementations.
+
+    Raises:
+        ReleaseError: If the definition cannot be loaded or the description
+            cannot be derived.
+    """
+    definition = load_step_definition(repo_root, step_dir)
+    return _step_description(repo_root, step_dir, definition, tuple(images))
+
+
+def dropped_environments(old: StepDescription, new: StepDescription) -> list[str]:
+    """Return the environments ``new`` no longer admits that ``old`` did.
+
+    An implementation's empty subtype list means it admits every subtype of
+    the class.  Environments are merged across implementations, so a class
+    stays admitted while any implementation admits it.  Class names are
+    compared case-insensitively, as step resolution compares them.
+
+    Args:
+        old: The previous release's description.
+        new: The description being released.
+
+    Returns:
+        The dropped environments, named ``Class`` when the class is gone and
+        ``Class/subtype`` when only that subtype is gone, sorted.
+    """
+    merged_old = _merged_environments(old)
+    merged_new = _merged_environments(new)
+    dropped: list[str] = []
+    for key, (name, old_subtypes) in merged_old.items():
+        if key not in merged_new:
+            dropped.append(name)
+            continue
+        new_subtypes = merged_new[key][1]
+        if new_subtypes is None:
+            continue
+        if old_subtypes is None:
+            dropped.append(name)
+        else:
+            dropped.extend(
+                f"{name}/{subtype}" for subtype in sorted(old_subtypes - new_subtypes)
+            )
+    return sorted(dropped)
+
+
+def _merged_environments(
+    description: StepDescription,
+) -> dict[str, tuple[str, "set[str] | None"]]:
+    """Merge a description's environments by class.
+
+    Returns:
+        Class key (lower case) to ``(class name, subtypes)``; ``None``
+        subtypes means every subtype.
+    """
+    merged: dict[str, tuple[str, "set[str] | None"]] = {}
+    for implementation in description.implementations:
+        for name, subtypes in implementation.environments.items():
+            key = name.lower()
+            existing = merged.get(key)
+            display = existing[0] if existing is not None else name
+            if not subtypes:
+                merged[key] = (display, None)
+            elif existing is not None and existing[1] is None:
+                merged[key] = (display, None)
+            else:
+                union = set(subtypes)
+                if existing is not None and existing[1] is not None:
+                    union |= existing[1]
+                merged[key] = (display, union)
+    return merged
+
+
 def build_step_release_record(
     repo_root: Path,
     step_dir: str,
@@ -1294,6 +1380,73 @@ def _contract_changes(recorded: StepDescription, actual: StepDescription) -> str
     return listed or "the config schema, inputs or outputs differ"
 
 
+def refuse_excluded_names(
+    repo_root: Path, step_dir: str, shared_files: "list[str] | tuple[str, ...]"
+) -> None:
+    """Refuse an excluded name inside the step directory or a shared path.
+
+    The content hash skips :data:`~gbcommon.catalogue.contenthash.DEFAULT_EXCLUDES`
+    names such as ``__pycache__`` and ``*.pyc``.  A tree that carries one
+    cannot be fully described by its content hash, so verification refuses
+    it instead of accepting code the hash does not cover.
+
+    Args:
+        repo_root: The repository root directory.
+        step_dir: The step directory, relative to ``repo_root``.
+        shared_files: The step's declared shared paths.
+
+    Raises:
+        ReleaseError: If a path inside the step directory or a shared path
+            matches an exclude pattern.  The message names the path.
+    """
+    root = Path(repo_root)
+    for raw in (step_dir, *shared_files):
+        relative = PurePosixPath(raw)
+        if has_excluded_name(raw):
+            raise ReleaseError(
+                f"step tree holds {relative.as_posix()!r}, a name the "
+                "content hash skips"
+            )
+        path = root.joinpath(*relative.parts)
+        if path.is_dir() and not path.is_symlink():
+            _scan_for_excluded(path, relative)
+
+
+def has_excluded_name(path: str) -> bool:
+    """Return whether a part of the POSIX ``path`` is a name the hash skips."""
+    return any(_is_excluded_name(part) for part in PurePosixPath(path).parts)
+
+
+def _is_excluded_name(name: str) -> bool:
+    """Return whether ``name`` matches a content-hash exclude pattern."""
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in DEFAULT_EXCLUDES)
+
+
+def _scan_for_excluded(directory: Path, relative: PurePosixPath) -> None:
+    """Walk ``directory`` and refuse the first excluded child name."""
+    try:
+        children = sorted(os.scandir(directory), key=lambda entry: entry.name)
+    except OSError as exc:
+        raise ReleaseError(
+            f"cannot read directory {relative.as_posix()!r}: {exc}"
+        ) from exc
+    for child in children:
+        child_relative = relative / child.name
+        if _is_excluded_name(child.name):
+            raise ReleaseError(
+                f"step tree holds {child_relative.as_posix()!r}, a name the "
+                "content hash skips"
+            )
+        try:
+            is_dir = child.is_dir(follow_symlinks=False)
+        except OSError as exc:
+            raise ReleaseError(
+                f"cannot inspect path {child_relative.as_posix()!r}: {exc}"
+            ) from exc
+        if is_dir:
+            _scan_for_excluded(Path(child.path), child_relative)
+
+
 def verify_step_tree(repo_root: Path, record: StepReleaseRecord) -> None:
     """Verify that the working tree matches a step release record.
 
@@ -1321,6 +1474,7 @@ def verify_step_tree(repo_root: Path, record: StepReleaseRecord) -> None:
             f"step {record.step}: the tree's definition names version "
             f"{definition.version!r}, the record says {record.version!r}"
         )
+    refuse_excluded_names(repo_root, record.dir, definition.shared_files)
     actual_description = _step_description(
         repo_root, record.dir, definition, record.images
     )

@@ -196,9 +196,7 @@ def test_parse_full_example() -> None:
             records="",
             steps={
                 "eval/score": ChannelStep(versions=("2.3.0", "2.4.1")),
-                "eval/judge": ChannelStep(
-                    range=">=1.2,<2", withdrawn=("1.3.0",)
-                ),
+                "eval/judge": ChannelStep(range=">=1.2,<2", withdrawn=("1.3.0",)),
             },
         ),
     )
@@ -237,9 +235,7 @@ def test_parse_accepts_records_uri_schemes(records: str) -> None:
     # layer policy knows: it prefixes them with git+ and applies its own
     # rules (plain-HTTP git stays loopback-only).
     index = parse_channel_index(
-        _index(
-            repositories=[{"uri": _URI, "signer": _SIGNER, "records": records}]
-        )
+        _index(repositories=[{"uri": _URI, "signer": _SIGNER, "records": records}])
     )
     assert index.repositories[0].records == records
 
@@ -261,9 +257,7 @@ def test_parse_accepts_records_uri_schemes(records: str) -> None:
 def test_parse_refuses_bad_records_uri(records: str) -> None:
     # The records URI is the one URL-shaped field a channel signer can
     # point anywhere, so it is validated like any URI the server fetches.
-    data = _index(
-        repositories=[{"uri": _URI, "signer": _SIGNER, "records": records}]
-    )
+    data = _index(repositories=[{"uri": _URI, "signer": _SIGNER, "records": records}])
     with pytest.raises(ChannelError, match="records:"):
         parse_channel_index(data)
 
@@ -306,9 +300,7 @@ def test_parse_distributions_default_to_empty() -> None:
     index = parse_channel_index(_index(repositories=[_repository()]))
     assert index.repositories[0].distributions == ()
     # An explicit null is the same as absence.
-    index = parse_channel_index(
-        _index(repositories=[_repository(distributions=None)])
-    )
+    index = parse_channel_index(_index(repositories=[_repository(distributions=None)]))
     assert index.repositories[0].distributions == ()
 
 
@@ -331,6 +323,12 @@ def test_distributions_are_signed_with_the_index() -> None:
         ([{"type": "oci", "base": _OCI_BASE, "extra": 1}], "extra: unknown key"),
         ([{"base": _OCI_BASE}], "must hold exactly a type and a base"),
         ([{"type": "http", "base": _OCI_BASE}], "type: must be one of oci, pypi"),
+        ([{"type": ["oci"], "base": _OCI_BASE}], "type: must be one of oci, pypi"),
+        ([{"type": None, "base": _OCI_BASE}], "type: must be one of oci, pypi"),
+        (
+            [{"type": {"oci": True}, "base": _OCI_BASE}],
+            "type: must be one of oci, pypi",
+        ),
         ([{"type": "oci", "base": ""}], "base: must be a non-empty string"),
         ([{"type": "oci", "base": 7}], "base: must be a non-empty string"),
         ([{"type": "oci", "base": "ftp://registry.acme.io"}], "unsupported scheme"),
@@ -338,9 +336,18 @@ def test_distributions_are_signed_with_the_index() -> None:
         ([{"type": "oci", "base": "https://reg.acme.io/ac me"}], "whitespace"),
         ([{"type": "oci", "base": "https://reg.acme.io/ac\\me"}], "backslash"),
         ([{"type": "oci", "base": "https://reg.acme.io/ac\x01me"}], "whitespace"),
-        ([{"type": "oci", "base": "https://user:pw@reg.acme.io/acme"}], "user information"),
-        ([{"type": "oci", "base": "https://reg.acme.io/acme?x=1"}], "query or fragment"),
-        ([{"type": "oci", "base": "https://reg.acme.io/acme#frag"}], "query or fragment"),
+        (
+            [{"type": "oci", "base": "https://user:pw@reg.acme.io/acme"}],
+            "user information",
+        ),
+        (
+            [{"type": "oci", "base": "https://reg.acme.io/acme?x=1"}],
+            "query or fragment",
+        ),
+        (
+            [{"type": "oci", "base": "https://reg.acme.io/acme#frag"}],
+            "query or fragment",
+        ),
         ([{"type": "oci", "base": "https://reg.acme.io"}], None),  # no path is fine
         (
             [
@@ -357,6 +364,23 @@ def test_parse_distribution_errors(distributions: object, match: "str | None") -
         assert parse_channel_index(data).repositories[0].distributions
         return
     with pytest.raises(ChannelError, match=match):
+        parse_channel_index(data)
+
+
+def test_parse_refuses_two_steps_with_the_same_distribution_name() -> None:
+    # Both names give the OCI repository and PyPI package component
+    # ``eval-score``, so one artifact would have to serve two steps.
+    data = _index(
+        repositories=[
+            _repository(
+                steps={
+                    "eval/score": {"versions": ["1.0.0"]},
+                    "eval-score": {"versions": ["1.0.0"]},
+                }
+            )
+        ]
+    )
+    with pytest.raises(ChannelError, match="distribution name 'eval-score' collides"):
         parse_channel_index(data)
 
 
@@ -399,9 +423,7 @@ def test_channel_index_package() -> None:
 
 def test_parse_refuses_duplicate_repository_uri(tmp_path: Path) -> None:
     data = _index()
-    data["repositories"].append(
-        {"uri": _URI, "signer": _SIGNER, "steps": {}}
-    )
+    data["repositories"].append({"uri": _URI, "signer": _SIGNER, "steps": {}})
     with pytest.raises(ChannelError, match="uri: .*already listed"):
         parse_channel_index(data)
 
@@ -461,7 +483,10 @@ def test_parse_index_level_errors(data: object, match: "str | None") -> None:
         ({"uri": "", "signer": _SIGNER}, "uri: must be a non-empty string"),
         ({"uri": _URI}, "signer: missing"),
         ({"uri": _URI, "signer": "xyz"}, "signer: must be a public key fingerprint"),
-        ({"uri": _URI, "signer": "AB" * 32}, "signer: must be a public key fingerprint"),
+        (
+            {"uri": _URI, "signer": "AB" * 32},
+            "signer: must be a public key fingerprint",
+        ),
         ({"uri": _URI, "signer": _SIGNER, "records": 1}, "records: must be a string"),
         ({"uri": _URI, "signer": _SIGNER, "records": "  "}, "records:"),
         ({"uri": _URI, "signer": _SIGNER, "steps": []}, "steps: must be a mapping"),
@@ -491,7 +516,10 @@ def test_parse_repository_errors(repository: dict, match: str) -> None:
         ({"range": ""}, "must be a non-empty string"),
         ({"range": 7}, "range: must be a string"),
         ({"range": ">=1", "withdrawn": "1.0.0"}, "withdrawn: must be a list"),
-        ({"range": ">=1", "withdrawn": ["1.0"]}, "withdrawn: must be MAJOR.MINOR.PATCH"),
+        (
+            {"range": ">=1", "withdrawn": ["1.0"]},
+            "withdrawn: must be MAJOR.MINOR.PATCH",
+        ),
     ],
 )
 def test_parse_step_errors(spec: object, match: str) -> None:
@@ -551,12 +579,9 @@ def test_canonical_json_is_deterministic() -> None:
     # Steps are ordered by name regardless of the file's order.
     reordered = _index()
     steps = reordered["repositories"][0]["steps"]
-    reordered["repositories"][0]["steps"] = dict(
-        reversed(list(steps.items()))
-    )
+    reordered["repositories"][0]["steps"] = dict(reversed(list(steps.items())))
     assert (
-        parse_channel_index(reordered).to_canonical_json()
-        == index.to_canonical_json()
+        parse_channel_index(reordered).to_canonical_json() == index.to_canonical_json()
     )
 
 
@@ -667,6 +692,25 @@ def test_cli_check_refuses_bad_index(tmp_path: Path) -> None:
     result = _invoke(["check", str(root)])
     assert result.exit_code == 1
     assert "channel: must match" in result.stderr
+
+
+def test_cli_check_refuses_a_distribution_name_collision(tmp_path: Path) -> None:
+    root = _channel_dir(
+        tmp_path,
+        _index(
+            repositories=[
+                _repository(
+                    steps={
+                        "eval/score": {"versions": ["1.0.0"]},
+                        "eval-score": {"versions": ["1.0.0"]},
+                    }
+                )
+            ]
+        ),
+    )
+    result = _invoke(["check", str(root)])
+    assert result.exit_code == 1
+    assert "distribution name 'eval-score' collides" in result.stderr
 
 
 def test_cli_sign_and_verify(tmp_path: Path) -> None:
@@ -789,8 +833,9 @@ def test_cli_push_oci_round_trip(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_cli_publish_pypi_uploads_the_wheel(tmp_path: Path, monkeypatch) -> None:
-    import gbcommon.catalogue.distribution as distribution
     from libgbtest.oci import FakeResponse
+
+    import gbcommon.catalogue.distribution as distribution
 
     root, _private, _public = _signed_channel(tmp_path)
     assert (
