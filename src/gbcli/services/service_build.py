@@ -1570,6 +1570,23 @@ def build_log(
         return displayed_logs_ids
 
 
+def short_failure_reason(reason: str) -> str:
+    """The sentence of a stored failure reason, on one line.
+
+    A build that failed in a step stores the status message: a fenced block
+    with the build's id, an introduction, the reason, and the stack trace in
+    a ``<details>`` section.
+    """
+    text = re.sub(r"\A\s*```.*?```", "", reason, flags=re.DOTALL)
+    text = text.split("<details>", 1)[0]
+    text = re.sub(
+        r"\A\s*The run failed due to exception\(s\):\s*(Exception Details:\s*)?",
+        "",
+        text,
+    )
+    return " ".join(text.split())
+
+
 def build_status(
     github_token: str,
     build_id: str,
@@ -1718,7 +1735,7 @@ def build_status(
         "description": build_status["build"]["description"],
     }
     if reason := build_status["build"].get("failure_reason"):
-        build_details["failure_reason"] = reason
+        build_details["failure_reason"] = short_failure_reason(reason)
     if resolution := build_status["build"].get("channel_resolution"):
         build_details["channel_steps"] = {
             ref: entry["version"] for ref, entry in sorted(resolution.items())

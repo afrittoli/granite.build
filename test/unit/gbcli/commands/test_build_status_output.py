@@ -5,6 +5,7 @@
 """``gb build status`` shows why a build failed and the channel steps it ran."""
 
 from gbcli.commands.command_build import execution_status_plain_output
+from gbcli.services.service_build import short_failure_reason
 
 DETAILS = {
     "build_id": "b-1",
@@ -32,3 +33,18 @@ def test_a_build_without_them_shows_neither() -> None:
     output = execution_status_plain_output(DETAILS, {}, [], False)
     assert "Failure reason" not in output
     assert "Channel steps" not in output
+
+
+def test_the_reason_of_a_failed_step_is_one_line() -> None:
+    """The server stores the status message; its header and trace are left out."""
+    stored = (
+        "```\nStatus      : ❌ FAILED\nBuild ID    : b-1\n```\n\n\n"
+        "The run failed due to exception(s):\n"
+        "Exception Details: bash launch 7b29 exited with code 1\n\n"
+        "<details>\n\n<summary>See more details</summary>\n\n```\nTraceback\n```\n"
+        "</details>\n"
+    )
+    assert short_failure_reason(stored) == "bash launch 7b29 exited with code 1"
+    assert short_failure_reason("acme: 1.0.0 was withdrawn") == (
+        "acme: 1.0.0 was withdrawn"
+    )
