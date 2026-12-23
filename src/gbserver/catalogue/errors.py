@@ -20,7 +20,11 @@ class CatalogueError(ValueError):
         version: The version concerned ("" when unknown).
         commit: The commit concerned ("" when unknown).
         reason: What went wrong.
+        explains_cause: The message says what the cause means, so a build's
+            failure reason is this message and not that of the cause.
     """
+
+    explains_cause = True
 
     def __init__(
         self,

@@ -19,7 +19,7 @@ def simple_unwrap_errors(e: BaseException) -> str:
             err_strs.append(simple_unwrap_errors(exc))
         child_error = "\n".join(err_strs)
         return f"{prefix} {e.message}:\n{child_error}"
-    if e.__cause__ is not None:
+    if e.__cause__ is not None and not getattr(e, "explains_cause", False):
         return simple_unwrap_errors(e.__cause__)
         # child_error = simple_unwrap_errors(e.__cause__)
         # return f"{prefix}: {child_error}"

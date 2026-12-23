@@ -187,7 +187,8 @@ def unwrap_errors(e: BaseException, fetch_logs: bool = True) -> str:
         if real_exceptions:
             return "\n".join(unwrap_errors(exc, fetch_logs) for exc in real_exceptions)
         return str(e)
-    if e.__cause__ is not None:
+    # An exception marked explains_cause has the cause in its own message.
+    if e.__cause__ is not None and not getattr(e, "explains_cause", False):
         return unwrap_errors(e.__cause__, fetch_logs)
     if isinstance(e, KeyError):
         return "key error: " + str(e)

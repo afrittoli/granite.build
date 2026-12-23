@@ -544,3 +544,23 @@ def test_a_recipe_without_a_lock_names_its_unlocked_references(subscribed, tmp_p
     assert any(
         "has no lock for" in warning and ref in warning for warning in warnings
     ), warnings
+
+
+def test_a_failure_reason_keeps_the_explanation() -> None:
+    """The reason a build stores is the message, not the error underneath."""
+    from gbserver.catalogue.errors import NoSuchStep
+    from gbserver.utils.errors import simple_unwrap_errors
+    from gbserver.utils.unwrap_errors import format_failure_reason
+
+    try:
+        try:
+            try:
+                raise KeyError("eval/scor")
+            except KeyError as exc:
+                raise NoSuchStep("acme", "the channel has no step") from exc
+        except ValueError as exc:
+            raise ValueError("Build failed on creation") from exc
+    except ValueError as exc:
+        error = exc
+    assert format_failure_reason(error) == "value error: acme: the channel has no step"
+    assert simple_unwrap_errors(error) == "NoSuchStep: acme: the channel has no step"
