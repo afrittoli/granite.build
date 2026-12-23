@@ -727,6 +727,52 @@ class CatalogueStore:
             shutil.rmtree(work, ignore_errors=True)
         return target
 
+    def replace_tree(
+        self, uri: str, key: str, tree: Path, scope: str = SHARED_SCOPE
+    ) -> Path:
+        """Copy ``tree`` into the store under ``key``, replacing what is there.
+
+        The replacement is staged next to its final place; the tree it
+        replaces is renamed aside before the new one is renamed in and
+        deleted after, so a reader sees the old tree or the new one, never a
+        partial one.  A caller replaces a stored tree that no longer
+        verifies with one that does.
+
+        Args:
+            uri: The uri the tree is stored under.
+            key: The store key of the tree.
+            tree: the fetched tree (not changed).
+            scope: The store scope.
+
+        Returns:
+            The installed tree's directory.
+        """
+        target = self.tree_dir(uri, key, scope)
+        base = self._base(uri, scope)
+        base.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(dir=base, prefix=".install-"))
+        try:
+            staged = work / "tree"
+            shutil.copytree(tree, staged, symlinks=True)
+            stale: Optional[Path] = None
+            if target.is_dir():
+                stale = work / "stale"
+                try:
+                    os.rename(target, stale)
+                except OSError:
+                    # Another process replaced it first: keep theirs.
+                    stale = None
+            try:
+                os.rename(staged, target)
+            except OSError:
+                if not target.is_dir():
+                    raise
+            if stale is not None:
+                shutil.rmtree(stale, ignore_errors=True)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        return target
+
     @staticmethod
     def _atomic_write(target: Path, data: bytes) -> None:
         fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")

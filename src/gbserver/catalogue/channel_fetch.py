@@ -27,8 +27,10 @@ The verification a caller does on what this module returns is unchanged: a
 channel index tree is read with
 :func:`gbcommon.catalogue.channel.load_channel_index` and its signature
 checked as from git; a step release comes back as a tree in the catalogue
-store, under the ``(repository uri, commit)`` key a git fetch would have
-used, so resolution finds it there whatever location served the copy.
+store that verified against the record — a git fetch's tree under the
+``(repository uri, commit)`` key, or, from a distribution copy, the files
+the record's content hash covers under a key of that one release, so two
+steps of one commit never share a tree.
 """
 
 import hashlib
@@ -36,7 +38,7 @@ import os
 import shutil
 import tempfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import List, Optional, Tuple
 from urllib.parse import urlsplit
 
@@ -62,6 +64,7 @@ from gbcommon.catalogue.source import same_source
 from gbcommon.catalogue.steprelease import (
     ReleaseError,
     StepReleaseRecord,
+    load_step_definition,
     verify_step_release,
 )
 from gbserver.catalogue.channels_config import ChannelMirror, channel_mirrors
@@ -119,8 +122,10 @@ class FetchedStepRelease:
 
     Attributes:
         record: The verified release record.
-        tree: The release's tree in the catalogue store, under the
-            ``(repository uri, commit)`` key a git fetch would have used.
+        tree: The release's tree in the catalogue store, verified against
+            the record: the git fetch's tree under the ``(repository uri,
+            commit)`` key, or the covered files a distribution copy
+            installed under a key of that one release.
         location: The location that served the copy, for lineage.
         record_json: The record's bytes, exactly as signed.
         signature: The base64 signature over ``record_json``.
@@ -256,9 +261,7 @@ def fetch_channel_index(
             try:
                 package = channel_index_package(name)
                 wheel = fetch_latest_wheel(candidate, package, work)
-                identity = "sha256-" + hashlib.sha256(
-                    wheel.read_bytes()
-                ).hexdigest()
+                identity = "sha256-" + hashlib.sha256(wheel.read_bytes()).hexdigest()
                 target = index_dir / identity
                 if target.is_dir():
                     tree = target
@@ -292,8 +295,7 @@ def _check_record_identity(
     """
     if record.step != step or record.version != version:
         raise ReleaseError(
-            f"the record names {record.step} {record.version}, not "
-            f"{step} {version}"
+            f"the record names {record.step} {record.version}, not " f"{step} {version}"
         )
     if not same_source(record.source, repository.uri):
         raise ReleaseError(
@@ -322,6 +324,79 @@ def _verify_step_copy(
     return verify_step_release(record_json, signature, pem, tree_root)
 
 
+def _step_tree_key(record: StepReleaseRecord) -> str:
+    """The store key of a step's tree installed from a distribution copy.
+
+    The key names the commit and the content hash of exactly one verified
+    release, so two steps released at one commit never share a stored tree
+    (a copy of one step cannot plant files under another step's directory),
+    while a git fetch of the same commit, keyed by the commit alone, works
+    next to it.
+    """
+    return f"{record.commit}+{record.content_hash[len('sha256:') :]}"
+
+
+def _stage_step_tree(source: Path, record: StepReleaseRecord, work: Path) -> Path:
+    """Stage the files a step release's content hash covers, and nothing else.
+
+    Only the step directory and the shared files the step's definition
+    declares are staged, at their repository-relative paths: those are the
+    files the record's content hash covers, so a file a distribution copy
+    carries besides them (a planted copy of another step, say) is never
+    installed in the store.
+
+    Args:
+        source: The verified distribution copy's tree (a repository root).
+        record: The release record verified against ``source``.
+        work: A scratch directory the staged tree is created in.
+
+    Returns:
+        The staged tree's directory.
+
+    Raises:
+        ReleaseError: If the step's definition cannot be loaded from the
+            verified tree.
+    """
+    definition = load_step_definition(source, record.dir)
+    staged = work / "covered"
+    staged.mkdir()
+    step_posix = PurePosixPath(record.dir)
+    shutil.copytree(
+        source.joinpath(*step_posix.parts),
+        staged.joinpath(*step_posix.parts),
+        symlinks=True,
+    )
+    for shared in definition.shared_files:
+        relative = PurePosixPath(shared)
+        if relative == step_posix or step_posix in relative.parents:
+            continue  # staged with the step directory already
+        origin = source.joinpath(*relative.parts)
+        target = staged.joinpath(*relative.parts)
+        if origin.is_dir():
+            shutil.copytree(origin, target, symlinks=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(origin, target)
+    return staged
+
+
+def _stored_trees(
+    store: CatalogueStore, repo_uri: str, record: StepReleaseRecord
+) -> List[Path]:
+    """The store's candidate trees of a record: the git fetch, then the copy.
+
+    A git fetch of the record's commit lands under the commit key; a
+    distribution copy lands under the per-step key.  Either may hold the
+    verified tree, so both are candidates, in that order.
+    """
+    trees = []
+    for key in (record.commit, _step_tree_key(record)):
+        tree = store.tree_dir(repo_uri, key)
+        if tree.is_dir():
+            trees.append(tree)
+    return trees
+
+
 def verify_stored_release(
     stored: StoredStepRelease,
     repository: ChannelRepository,
@@ -334,7 +409,8 @@ def verify_stored_release(
 
     The checks are those of a fetched copy: the signature under the
     repository's signer key, the record's identity, and the content hash of
-    the tree the catalogue store holds at the record's commit.
+    a tree the catalogue store holds for the record's commit (the git
+    fetch's, or the one a distribution copy installed).
 
     Args:
         stored: The stored release.
@@ -345,29 +421,38 @@ def verify_stored_release(
         store: The catalogue store holding the tree.
 
     Returns:
-        The verified release.
+        The verified release, its tree the one that verified.
 
     Raises:
-        FetchError: If the store no longer holds the tree.
-        ReleaseError: If the record names another release, or the tree does
-            not match it.
+        FetchError: If the store holds no tree of the record's commit.
+        OSError: If a stored tree cannot be read and no other matches.
+        ReleaseError: If the record names another release, or no stored
+            tree matches it.
         SignatureError: If the signature does not verify under the key.
     """
     verify_blob(stored.record_json, stored.signature, pem)
     record = StepReleaseRecord.from_json(stored.record_json)
     _check_record_identity(record, repository, step, version)
     repo_uri = fetch_uri(repository.uri)
-    if not store.has_tree(repo_uri, record.commit):
+    trees = _stored_trees(store, repo_uri, record)
+    if not trees:
         raise FetchError(f"the store holds no tree of {record.commit}")
-    tree = store.tree_dir(repo_uri, record.commit)
-    verify_step_release(stored.record_json, stored.signature, pem, tree)
-    return FetchedStepRelease(
-        record=record,
-        tree=tree,
-        location=stored.location,
-        record_json=stored.record_json,
-        signature=stored.signature,
-    )
+    failure: Optional[Exception] = None
+    for tree in trees:
+        try:
+            verify_step_release(stored.record_json, stored.signature, pem, tree)
+        except (OSError, ReleaseError) as exc:
+            failure = exc
+            continue
+        return FetchedStepRelease(
+            record=record,
+            tree=tree,
+            location=stored.location,
+            record_json=stored.record_json,
+            signature=stored.signature,
+        )
+    assert failure is not None
+    raise failure
 
 
 def fetch_step_release(
@@ -389,9 +474,11 @@ def fetch_step_release(
     before the location itself.  A copy that cannot be fetched, or whose
     record does not verify against the repository's signer key or whose
     tree's content hash does not match the record, is refused and the next
-    location tried; the first verifiable copy wins and its tree is installed
-    in the store under the ``(repository uri, commit)`` key a git fetch
-    would have used.
+    location tried; the first verifiable copy wins.  A git copy's tree lands
+    in the store under the ``(repository uri, commit)`` key; a distribution
+    copy installs only the files the record's content hash covers, under a
+    key of that one release.  The installed tree is verified before it is
+    returned, and a stored tree that no longer verifies is replaced.
 
     Args:
         repository: The repository the channel distributes the step from.
@@ -429,19 +516,34 @@ def fetch_step_release(
             answered = True
             checked = StepReleaseRecord.from_json(record_json)
             _check_record_identity(checked, repository, step, version)
-            store.fetch(
-                repo_uri,
-                checked.commit,
-                locations=[fetch_uri(c) for c in _candidates(repository.uri, mirrors)],
-            )
-            record = verify_step_release(
-                record_json,
-                signature,
-                pem,
-                store.tree_dir(repo_uri, checked.commit),
-            )
-        except (DistributionError, FetchError, ReleaseError, SignatureError) as exc:
+            locations = [fetch_uri(c) for c in _candidates(repository.uri, mirrors)]
+            store.fetch(repo_uri, checked.commit, locations=locations)
+            tree = store.tree_dir(repo_uri, checked.commit)
+            try:
+                record = verify_step_release(record_json, signature, pem, tree)
+            except (OSError, ReleaseError):
+                # Either the stored tree is damaged or the record is wrong.
+                # Fetch the commit again into a scratch store, and replace
+                # the stored tree only by one that verifies: other steps
+                # released at this commit use it too.
+                with tempfile.TemporaryDirectory(
+                    prefix="gb-step-tree-", ignore_cleanup_errors=True
+                ) as scratch:
+                    fresh = CatalogueStore(Path(scratch))
+                    fresh.fetch(repo_uri, checked.commit, locations=locations)
+                    source = fresh.tree_dir(repo_uri, checked.commit)
+                    record = verify_step_release(record_json, signature, pem, source)
+                    tree = store.replace_tree(repo_uri, checked.commit, source)
+        except (
+            DistributionError,
+            FetchError,
+            OSError,
+            ReleaseError,
+            SignatureError,
+        ) as exc:
             errors.append(f"{label}: {exc}")
+            # An error of this server's disk says nothing about the release.
+            answered = answered and not isinstance(exc, OSError)
             refused = refused or answered or isinstance(exc, NoRecord)
             continue
         return FetchedStepRelease(
@@ -480,17 +582,27 @@ def fetch_step_release(
                 record = _verify_step_copy(
                     record_json, signature, pem, source, repository, step, version
                 )
-                tree = store.install_tree(repo_uri, record.commit, source)
+                # Only the files the record's content hash covers are
+                # installed, under a key of this one release, and the
+                # installed tree is verified before it is returned: a
+                # stored tree that no longer verifies is replaced.
+                staged = _stage_step_tree(source, record, work)
+                key = _step_tree_key(record)
+                tree = store.install_tree(repo_uri, key, staged)
+                try:
+                    verify_step_release(record_json, signature, pem, tree)
+                except (OSError, ReleaseError):
+                    tree = store.replace_tree(repo_uri, key, staged)
+                    verify_step_release(record_json, signature, pem, tree)
             except (
                 DistributionError,
                 FetchError,
+                OSError,
                 ReleaseError,
                 SignatureError,
             ) as exc:
                 errors.append(f"{label}: {exc}")
-                refused = refused or isinstance(
-                    exc, (ReleaseError, SignatureError)
-                )
+                refused = refused or isinstance(exc, (ReleaseError, SignatureError))
                 continue
             finally:
                 shutil.rmtree(work, ignore_errors=True)

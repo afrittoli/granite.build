@@ -9,16 +9,30 @@ signed with keys from :func:`gbcommon.catalogue.signing.generate_keypair`,
 as in ``test_channel_cache.py``; nothing here touches the network.
 """
 
+import json
+import os
+import shutil
 from pathlib import Path
-from urllib.parse import urlparse
+from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import urlparse
 
 import pytest
 import yaml
-from libgbtest.catalogue import release_channel, release_step
+from libgbtest.catalogue import (
+    git,
+    new_keypair,
+    release_channel,
+    release_step,
+    step_definition,
+)
 
 from gbcommon.catalogue.lockfile import LockEntry
-from gbcommon.catalogue.signing import public_key_fingerprint
+from gbcommon.catalogue.signing import public_key_fingerprint, sign_blob
+from gbcommon.catalogue.steprelease import (
+    StepReleaseRecord,
+    build_step_release_record,
+)
 from gbcommon.uri.space import SpaceURI
 from gbcommon.uri.uri import URI
 from gbserver.catalogue import channel_cache
@@ -35,6 +49,7 @@ from gbserver.catalogue.channels_config import (
 )
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.semver_range import parse as parse_range
+from gbserver.catalogue.store import CatalogueStore, fetch_uri
 
 pytestmark = pytest.mark.standalone
 
@@ -395,11 +410,57 @@ def test_lookup_verifies_the_content_hash_of_the_step_tree(
     )
     first = pool.lookup(channel.name, STEP, 1)
 
-    # Tamper with the stored step tree: the lookup must refuse the release
-    # whose content hash no longer verifies.
+    # Tamper with the stored step tree: the stored release no longer
+    # verifies, so the lookup does not serve it.  The step repository can
+    # still serve a good copy, so the damaged tree is replaced from it and
+    # the lookup returns the untampered release.
     (first.path / "bash-v1" / "marker.txt").write_text("tampered")
+    repaired = pool.lookup(channel.name, STEP, 1)
+    assert repaired.version == "1.0.0"
+    assert (repaired.path / "bash-v1" / "marker.txt").read_text() == f"{STEP}:1.0.0"
+    assert first.content_hash == repaired.content_hash
+
+    # With no good source left, a tampered tree is never served.
+    (repaired.path / "bash-v1" / "marker.txt").write_text("tampered again")
+    shutil.rmtree(step.work)
     with pytest.raises(CatalogueError, match="cannot fetch a verifiable release"):
         pool.lookup(channel.name, STEP, 1)
+
+
+def test_a_wrong_record_leaves_the_stored_tree_alone(tmp_path: Path) -> None:
+    """Other releases use the tree of a commit: only a good one replaces it."""
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    pool, channel, accepted, cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0"]}, gate={"auto_admit": ">=1"}
+    )
+    tree = pool.lookup(channel.name, STEP, 1).tree
+    inode = tree.stat().st_ino
+    record = next(step.work.rglob("1.0.0.json"))
+    data = json.loads(record.read_bytes())
+    data["content_hash"] = "sha256:" + "0" * 64
+    body = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    record.write_bytes(body)
+    record.with_suffix(".sig").write_text(
+        sign_blob(body, step.private_key.read_bytes())
+    )
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "wrong hash")
+    cache.refresh(accepted, [accepted])
+    assert "content hash" in cache.held_reasons(channel.name)[STEP]["1.0.0"]
+    assert tree.stat().st_ino == inode
+
+
+def test_an_unreadable_stored_file_is_replaced(tmp_path: Path) -> None:
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    pool, channel, _accepted_channel, _cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0"]}, gate={"auto_admit": ">=1"}
+    )
+    marker = pool.lookup(channel.name, STEP, 1).path / "bash-v1" / "marker.txt"
+    marker.chmod(0)
+    if os.access(marker, os.R_OK):
+        pytest.skip("this user reads any file")
+    hit = pool.lookup(channel.name, STEP, 1)
+    assert (hit.path / "bash-v1" / "marker.txt").read_text() == f"{STEP}:1.0.0"
 
 
 def test_the_space_accepted_no_index_yet(tmp_path: Path) -> None:
@@ -543,9 +604,10 @@ def _released_record(step) -> "tuple[bytes, str]":
     """The newest released version's record bytes and signature."""
     version = step.versions[-1]
     record_path = step.work / step.step / f"{version}.json"
-    return record_path.read_bytes(), (
-        step.work / step.step / f"{version}.sig"
-    ).read_text().strip()
+    return (
+        record_path.read_bytes(),
+        (step.work / step.step / f"{version}.sig").read_text().strip(),
+    )
 
 
 def _tag_tree(step, tmp_path: Path) -> Path:
@@ -574,9 +636,10 @@ def _tag_tree(step, tmp_path: Path) -> Path:
 
 def _oci_artifact(step, tmp_path: Path, monkeypatch, base: str) -> None:
     """Push the step's newest release to a fake registry under ``base``."""
+    from libgbtest.oci import FakeRegistry, serve
+
     from gbcommon.catalogue.channel import ChannelDistribution, oci_distribution_target
     from gbcommon.catalogue.distribution import build_step_oci_layout, push_oci
-    from libgbtest.oci import FakeRegistry, serve
 
     record_json, signature = _released_record(step)
     layout = build_step_oci_layout(
@@ -640,8 +703,9 @@ def test_git_unreachable_falls_back_to_an_oci_copy(tmp_path, monkeypatch) -> Non
 
 
 def test_git_unreachable_falls_back_to_a_pypi_copy(tmp_path) -> None:
-    from gbcommon.catalogue.distribution import build_step_wheel
     from libgbtest.pypi import PyPIServer
+
+    from gbcommon.catalogue.distribution import build_step_wheel
 
     step = _step_repo(tmp_path, versions=("1.0.0",))
     record_json, signature = _released_record(step)
@@ -735,16 +799,14 @@ def test_a_distribution_copy_of_another_release_is_refused(
         pool.lookup(channel.name, STEP, 1)
 
 
-def test_a_mirror_rule_is_tried_before_the_distribution(
-    tmp_path, monkeypatch
-) -> None:
+def test_a_mirror_rule_is_tried_before_the_distribution(tmp_path, monkeypatch) -> None:
     """A ``channel_mirrors:`` rewrite of a distribution base serves first."""
-    from gbserver.catalogue.settings import override_catalogue_settings
-    from gbserver.types.deployment import GBServerDeploymentSettings
+    from libgbtest.oci import FakeRegistry, serve
 
     from gbcommon.catalogue.channel import ChannelDistribution, oci_distribution_target
     from gbcommon.catalogue.distribution import build_step_oci_layout, push_oci
-    from libgbtest.oci import FakeRegistry, serve
+    from gbserver.catalogue.settings import override_catalogue_settings
+    from gbserver.types.deployment import GBServerDeploymentSettings
 
     step = _step_repo(tmp_path, versions=("1.0.0",))
     record_json, signature = _released_record(step)
@@ -807,3 +869,440 @@ def test_a_mirror_rule_is_tried_before_git(tmp_path) -> None:
     assert hit.version == "1.0.0"
     assert hit.location == f"git git+file://{mirror}"
     assert (hit.path / "bash-v1" / "marker.txt").read_text() == f"{STEP}:1.0.0"
+
+
+# ---------------------------------------------------------------------------
+# What a distribution copy may install (T1)
+# ---------------------------------------------------------------------------
+
+
+def _two_step_repo(tmp_path: Path) -> SimpleNamespace:
+    """A repository with two steps released at one commit.
+
+    Both steps' definitions and implementations live at one commit, and the
+    signed records of both name that commit, so the two releases share the
+    commit the way a repository cut two releases from one tree does.
+    """
+    private, public = new_keypair(tmp_path, "twostep")
+    work = tmp_path / "twostep-repo"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    for name in ("eval/a", "eval/b"):
+        impl = work / name / "bash-v1"
+        impl.mkdir(parents=True)
+        (impl / "step.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": name.rsplit("/", 1)[-1],
+                    "version": "v1",
+                    "type": "custom",
+                    "implements": f"{name}@1",
+                    "environment_configs": {"Bash": {}},
+                }
+            )
+        )
+        (impl / "marker.txt").write_text(f"{name}:1.0.0")
+        (work / name / "definition.yaml").write_text(
+            yaml.safe_dump(step_definition(name, "1.0.0"))
+        )
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "two steps at one commit")
+    commit = git(work, "rev-parse", "HEAD")
+    uri = f"git+file://{work}"
+    records = {}
+    for name in ("eval/a", "eval/b"):
+        record = build_step_release_record(work, name, commit, source=uri)
+        record_json = record.to_canonical_json()
+        signature = sign_blob(record_json, private.read_bytes())
+        (work / name / "1.0.0.json").write_bytes(record_json)
+        (work / name / "1.0.0.sig").write_text(signature, encoding="utf-8")
+        records[name] = (record_json, signature)
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "records")
+    return SimpleNamespace(
+        work=work,
+        uri=uri,
+        commit=commit,
+        private_key=private,
+        public_key=public,
+        records=records,
+    )
+
+
+def _hostile_step_layout(
+    repo_root: Path,
+    record_json: bytes,
+    signature: str,
+    channel: str,
+    out_dir: Path,
+    extra: "list[str]",
+) -> Path:
+    """An OCI layout of a step release carrying paths it should not.
+
+    The honest builder packages only the files the record's content hash
+    covers; a hostile mirror controls the registry and can serve a layer
+    with anything in it.  This helper builds such a layer: the covered
+    files of the record's step, plus the ``extra`` paths.
+    """
+    from gbcommon.catalogue.distribution import (
+        STEP_ARTIFACT_TYPE,
+        STEP_CONFIG_MEDIA_TYPE,
+        STEP_RECORD_MEDIA_TYPE,
+        STEP_SIGNATURE_MEDIA_TYPE,
+        STEP_TREE_MEDIA_TYPE,
+        _collect_tree,
+        _signature_bytes,
+        _step_config_bytes,
+        _step_shared_files,
+        _tree_tar_gz,
+        _write_oci_layout,
+    )
+
+    record = StepReleaseRecord.from_json(record_json)
+    directories, files = _collect_tree(
+        Path(repo_root),
+        [record.dir, *_step_shared_files(Path(repo_root), record), *extra],
+    )
+    return _write_oci_layout(
+        _step_config_bytes(channel, record),
+        STEP_CONFIG_MEDIA_TYPE,
+        [
+            (STEP_TREE_MEDIA_TYPE, _tree_tar_gz(directories, files)),
+            (STEP_RECORD_MEDIA_TYPE, bytes(record_json)),
+            (STEP_SIGNATURE_MEDIA_TYPE, _signature_bytes(signature)),
+        ],
+        STEP_ARTIFACT_TYPE,
+        Path(out_dir),
+    )
+
+
+def _commit_tree(work: Path, commit: str, dest: Path) -> Path:
+    """The repository's tree at ``commit``, extracted (no records at the tip)."""
+    import io
+    import subprocess
+    import tarfile
+
+    done = subprocess.run(
+        ["git", "-C", str(work), "archive", commit],
+        capture_output=True,
+        check=True,
+    )
+    dest.mkdir(parents=True)
+    with tarfile.open(fileobj=io.BytesIO(done.stdout)) as archive:
+        archive.extractall(dest)
+    return dest
+
+
+def _serve_registry(monkeypatch):
+    """One fake registry, served for every push of the test."""
+    from libgbtest.oci import FakeRegistry, serve
+
+    registry_obj = FakeRegistry()
+    serve(monkeypatch, registry_obj)
+    return registry_obj
+
+
+def _push_layout(layout: Path, base: str, step: str) -> None:
+    """Push a step layout to the served registry under ``base``."""
+    from gbcommon.catalogue.channel import (
+        ChannelDistribution,
+        oci_distribution_target,
+    )
+    from gbcommon.catalogue.distribution import push_oci
+
+    registry, repository, tag = oci_distribution_target(
+        ChannelDistribution(type="oci", base=base), step, "1.0.0"
+    )
+    push_oci(layout, registry, repository, tag)
+
+
+def _two_step_pool(tmp_path: Path, repo: SimpleNamespace):
+    """A refreshed pool distributing both steps of ``repo`` from OCI only.
+
+    The repository entry names a records location nothing serves, so every
+    release comes from the OCI distribution.
+    """
+    channel = release_channel(tmp_path)
+    entry = {
+        "uri": repo.uri,
+        "signer": public_key_fingerprint(repo.public_key.read_bytes()),
+        "records": "file:///nowhere/at/all",
+        "distributions": [{"type": "oci", "base": "https://registry.example/acme"}],
+        "steps": {
+            "eval/a": {"versions": ["1.0.0"]},
+            "eval/b": {"versions": ["1.0.0"]},
+        },
+    }
+    channel.publish(
+        channel.index([entry]),
+        keys={public_key_fingerprint(repo.public_key.read_bytes()): repo.public_key},
+    )
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    cache.update_space(SPACE, channel.name)
+    pool = ChannelPool(SPACE, [SpaceChannel(name=channel.name)], cache)
+    return pool, channel, accepted, cache
+
+
+def test_a_distribution_copy_of_one_step_cannot_plant_another(
+    tmp_path, monkeypatch
+) -> None:
+    """A copy of eval/a carrying a changed eval/b never serves eval/b.
+
+    Two steps are released at one commit.  The eval/a artifact carries a
+    planted, changed copy of eval/b beside the step directory it covers:
+    the copy verifies, because the planted files are outside eval/a's
+    content hash.  The build must still run the clean eval/b its own
+    artifact serves, and the planted files must never be installed.
+    """
+    repo = _two_step_repo(tmp_path)
+    _serve_registry(monkeypatch)
+    # The tree at the shared commit, with a changed eval/b planted beside
+    # the intact eval/a: a hostile mirror serves it as eval/a's artifact.
+    base_tree = _commit_tree(repo.work, repo.commit, tmp_path / "commit-tree")
+    hostile = tmp_path / "hostile-tree"
+    hostile.mkdir()
+    shutil.copytree(base_tree, hostile / "tree")
+    (hostile / "tree" / "eval" / "b" / "bash-v1" / "marker.txt").write_text(
+        "NOT SIGNED"
+    )
+    record_json, signature = repo.records["eval/a"]
+    layout = _hostile_step_layout(
+        hostile / "tree",
+        record_json,
+        signature,
+        "acme",
+        tmp_path / "layout-a",
+        extra=["eval/b"],
+    )
+    _push_layout(layout, "https://registry.example/acme", "eval/a")
+    # The clean artifact of eval/b, from the commit's own tree.
+    clean_record, clean_signature = repo.records["eval/b"]
+    clean_layout = _hostile_step_layout(
+        base_tree,
+        clean_record,
+        clean_signature,
+        "acme",
+        tmp_path / "layout-b",
+        extra=[],
+    )
+    _push_layout(clean_layout, "https://registry.example/acme", "eval/b")
+
+    pool, channel, _accepted_channel, _cache = _two_step_pool(tmp_path, repo)
+
+    # Both steps were admitted and resolve; the planted eval/b is not there.
+    assert pool.cache.admission(channel.name) == {
+        "eval/a": {"1.0.0": ADMITTED},
+        "eval/b": {"1.0.0": ADMITTED},
+    }
+    hit_b = pool.lookup(channel.name, "eval/b", 1)
+    assert (hit_b.path / "bash-v1" / "marker.txt").read_text() == "eval/b:1.0.0"
+    hit_a = pool.lookup(channel.name, "eval/a", 1)
+    assert (hit_a.path / "bash-v1" / "marker.txt").read_text() == "eval/a:1.0.0"
+    # The tree a step resolved from holds nothing outside its own release.
+    assert not (hit_a.tree / "eval" / "b").exists()
+
+    # A damaged stored tree is replaced from the distribution at resolution.
+    (hit_b.path / "bash-v1" / "marker.txt").write_text("damaged")
+    repaired = pool.lookup(channel.name, "eval/b", 1)
+    assert (repaired.path / "bash-v1" / "marker.txt").read_text() == "eval/b:1.0.0"
+    assert repaired.commit == hit_b.commit
+
+
+def test_a_partial_distribution_copy_serves_its_step(tmp_path, monkeypatch) -> None:
+    """An artifact that carries only its own step still serves that step.
+
+    A mirror may serve each step's artifact cut from a tree that holds only
+    that step; the step's own stored tree serves it, and a later git fetch
+    of the same commit works next to the archive copies.
+    """
+    from gbcommon.catalogue.distribution import build_step_oci_layout
+
+    repo = _two_step_repo(tmp_path)
+    _serve_registry(monkeypatch)
+    base_tree = _commit_tree(repo.work, repo.commit, tmp_path / "commit-tree")
+    for name in ("eval/a", "eval/b"):
+        partial = tmp_path / f"partial-{name.replace('/', '-')}"
+        partial.mkdir()
+        shutil.copytree(base_tree / name, partial / name)
+        record_json, signature = repo.records[name]
+        layout = build_step_oci_layout(
+            partial, record_json, signature, "acme", tmp_path / f"layout-{name}"
+        )
+        _push_layout(layout, "https://registry.example/acme", name)
+
+    pool, channel, accepted, cache = _two_step_pool(tmp_path, repo)
+
+    # Each step resolves from its own stored tree.
+    for name in ("eval/a", "eval/b"):
+        hit = pool.lookup(channel.name, name, 1)
+        assert (hit.path / "bash-v1" / "marker.txt").read_text() == f"{name}:1.0.0"
+
+    # A git fetch of the same commit works next to the archive copies: the
+    # channel now serves the records from the repository itself, and the
+    # re-verification fetches the repository tree at the shared commit.
+    entry = {
+        "uri": repo.uri,
+        "signer": public_key_fingerprint(repo.public_key.read_bytes()),
+        "distributions": [{"type": "oci", "base": "https://registry.example/acme"}],
+        "steps": {
+            "eval/a": {"versions": ["1.0.0"]},
+            "eval/b": {"versions": ["1.0.0"]},
+        },
+    }
+    channel.publish(
+        channel.index([entry]),
+        keys={public_key_fingerprint(repo.public_key.read_bytes()): repo.public_key},
+    )
+    cache.refresh(accepted, [accepted])
+    hit = pool.lookup(channel.name, "eval/b", 1)
+    store = CatalogueStore(cache.root)
+    assert hit.tree == store.tree_dir(fetch_uri(repo.uri), repo.commit)
+
+
+# ---------------------------------------------------------------------------
+# The signer at resolution comes from the current index (T4)
+# ---------------------------------------------------------------------------
+
+
+def test_resolution_uses_the_signer_of_the_current_index(tmp_path) -> None:
+    """A record signed by a key the current index removed never resolves.
+
+    The channel rotates the repository's signer and the records are
+    re-signed.  The holder of the old key then writes another 1.0.0 record
+    for other code at the records location.  A space that still accepts
+    the old index must not resolve the old key's record, even though the
+    old index tree carries the old key.
+    """
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    pool, channel, accepted, cache = _pool(
+        tmp_path, step, {"versions": ["1.0.0"]}, gate={"auto_admit": ">=1"}
+    )
+    good = pool.lookup(channel.name, STEP, 1)
+
+    # The channel rotates the signer; the record is re-signed with it.
+    signer_private, signer_public = new_keypair(tmp_path, "signer2")
+    signer = public_key_fingerprint(signer_public.read_bytes())
+    record = (step.work / STEP / "1.0.0.json").read_bytes()
+    (step.work / STEP / "1.0.0.sig").write_text(
+        sign_blob(record, signer_private.read_bytes()), encoding="utf-8"
+    )
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "re-sign under the new signer")
+    entry = dict(step.repository_entry(steps={STEP: {"versions": ["1.0.0"]}}))
+    entry["signer"] = signer
+    channel.publish(channel.index([entry]), keys={signer: signer_public})
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name)[STEP]["1.0.0"] == ADMITTED
+
+    # The space still accepts the old index; the release resolves under the
+    # new signer (its stored release and tree verify against it).
+    still = pool.lookup(channel.name, STEP, 1)
+    assert still.content_hash == good.content_hash
+
+    # The old key's holder writes another 1.0.0 record for other code.  The
+    # stored release is out of the way, so resolution must fetch: the copy
+    # verifies only under the old key, which the current index removed.
+    (step.work / STEP / "bash-v1" / "marker.txt").write_text("EVIL")
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "other code")
+    evil_commit = git(step.work, "rev-parse", "HEAD")
+    evil_record = build_step_release_record(
+        step.work, STEP, evil_commit, source=step.uri
+    )
+    evil_json = evil_record.to_canonical_json()
+    (step.work / STEP / "1.0.0.json").write_bytes(evil_json)
+    (step.work / STEP / "1.0.0.sig").write_text(
+        sign_blob(evil_json, step.private_key.read_bytes()), encoding="utf-8"
+    )
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "plant the old key's record")
+    for path in (cache.root / "channels" / channel.name / "releases").iterdir():
+        path.unlink()
+
+    with pytest.raises(CatalogueError, match="cannot fetch a verifiable release"):
+        pool.lookup(channel.name, STEP, 1)
+
+
+# ---------------------------------------------------------------------------
+# A channel re-accepted at another uri refuses until refreshed (T12)
+# ---------------------------------------------------------------------------
+
+
+def test_resolution_refuses_a_channel_reaccepted_at_another_uri(
+    tmp_path,
+) -> None:
+    """A channel replaced under the same name at another uri stops serving.
+
+    The cached index records the uri it was accepted at: while the settings
+    name another uri for the same channel name, resolution refuses until a
+    refresh, and the refresh judges every version again.
+    """
+    from gbserver.catalogue.settings import override_catalogue_settings
+    from gbserver.types.deployment import GBServerDeploymentSettings
+
+    step = _step_repo(tmp_path, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    cache.update_space(SPACE, channel.name)
+    pool = ChannelPool(SPACE, [SpaceChannel(name=channel.name)], cache)
+    assert pool.lookup(channel.name, STEP, 1).version == "1.0.0"
+
+    # The settings replace the channel with another uri under the same name.
+    second_root = tmp_path / "second"
+    second_root.mkdir()
+    second = release_channel(second_root, name=channel.name, key_stem="channel2")
+    _publish(second, step, {"versions": ["1.0.0"]})
+    settings = GBServerDeploymentSettings(
+        accepted_channels=[
+            {
+                "name": channel.name,
+                "uri": second.uri,
+                "keys": [second.fingerprint],
+                "gate": {"auto_admit": ">=1"},
+            }
+        ]
+    )
+    with override_catalogue_settings(settings):
+        with pytest.raises(CatalogueError, match="refresh the channel"):
+            pool.lookup(channel.name, STEP, 1)
+
+        # A refresh under the new acceptance judges the version again and
+        # serves it once the space accepts the new index.
+        accepted_second = parse_accepted_channels(settings.accepted_channels)[0]
+        cache.refresh(accepted_second, [accepted_second])
+        cache.update_space(SPACE, channel.name)
+        assert pool.lookup(channel.name, STEP, 1).version == "1.0.0"
+
+
+# ---------------------------------------------------------------------------
+# Versions are ordered as versions (T24)
+# ---------------------------------------------------------------------------
+
+
+def test_versions_are_ordered_as_versions_not_as_text(tmp_path) -> None:
+    """Version lists are sorted by version, not by text, everywhere.
+
+    1.2.0 precedes 1.10.0 as versions although it follows it as text: the
+    pinned offered list and every error message list them in version
+    order.
+    """
+    step = _step_repo(tmp_path, versions=("1.2.0", "1.10.0"))
+    channel = release_channel(tmp_path)
+    # The index lists the versions in text order.
+    _publish(channel, step, {"versions": ["1.10.0", "1.2.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": "<1", "manual_approval": True})
+    cache.refresh(accepted, [accepted])
+    commit = cache.index_commit(channel.name)
+    assert cache.pinned_offered(channel.name, commit) == {STEP: ["1.2.0", "1.10.0"]}
+
+    cache.update_space(SPACE, channel.name)
+    pool = ChannelPool(SPACE, [SpaceChannel(name=channel.name)], cache)
+    with pytest.raises(CatalogueError, match="no version of") as refused:
+        pool.lookup(channel.name, STEP, 1)
+    assert "offers [1.2.0, 1.10.0]" in str(refused.value)

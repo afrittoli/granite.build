@@ -18,21 +18,31 @@ version the requirement, when the recipe states one for the reference,
 still admits.  The release a lookup picks is the one the last refresh
 verified and stored: its signature and the content hash of its tree are
 checked again before the hit is returned, without the network.  A release
-that is not stored, or no longer verifies, is fetched and verified.
+that is not stored, or no longer verifies, is fetched and verified.  The
+signer and repository a release is verified against come from the server's
+current cached index, whatever index the space accepted: a key the current
+index removed is never used, and a step it no longer lists does not
+resolve.
 """
 
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from gbcommon.catalogue.channel import ChannelError, load_channel_index
+from gbcommon.catalogue.channel import (
+    ChannelError,
+    ChannelRepository,
+    load_channel_index,
+)
 from gbcommon.catalogue.lockfile import LockEntry
 from gbcommon.catalogue.signing import SignatureError
+from gbcommon.catalogue.source import same_source
 from gbcommon.catalogue.steprelease import ReleaseError, StepReleaseRecord
 from gbserver.catalogue.channel_cache import (
     ADMITTED,
     WITHDRAWN,
     ChannelCache,
+    ChannelCacheError,
     _carried_keys,
 )
 from gbserver.catalogue.channel_fetch import (
@@ -40,12 +50,12 @@ from gbserver.catalogue.channel_fetch import (
     fetch_step_release,
     verify_stored_release,
 )
-from gbserver.catalogue.channels_config import SpaceChannel
+from gbserver.catalogue.channels_config import SpaceChannel, accepted_channels
 from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.semver_range import Range
 from gbserver.catalogue.semver_range import parse as parse_range
 from gbserver.catalogue.semver_range import parse_version
-from gbserver.catalogue.store import CatalogueStore, FetchError, fetch_uri
+from gbserver.catalogue.store import CatalogueStore, FetchError
 from gbserver.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -209,11 +219,28 @@ class ChannelPool:
                 the release record of the chosen version cannot be fetched
                 or verified.
         """
+        try:
+            return self._lookup(channel, step, major, requirement, locked)
+        except ChannelCacheError as exc:
+            # A damaged channel state file stops the channel's resolution;
+            # reported like any other resolution failure.
+            raise CatalogueError(channel, str(exc)) from exc
+
+    def _lookup(
+        self,
+        channel: str,
+        step: str,
+        major: Optional[int] = None,
+        requirement: Optional[str] = None,
+        locked: Optional[LockEntry] = None,
+    ) -> ChannelHit:
+        """:meth:`lookup` without the damaged-state error mapping."""
         subscription = self._subscription(channel)
         index, index_tree = self._index(channel)
         states = self.cache.admission(channel).get(step, {})
         admitted = sorted(
-            version for version, state in states.items() if state == ADMITTED
+            (version for version, state in states.items() if state == ADMITTED),
+            key=parse_version,
         )
         offered = self._offered(channel, index, index_tree, step)
         candidates = [
@@ -224,9 +251,7 @@ class ChannelPool:
         ]
         if major is not None:
             candidates = [
-                version
-                for version in candidates
-                if parse_version(version)[0] == major
+                version for version in candidates if parse_version(version)[0] == major
             ]
         range_: Optional[Range] = None
         if requirement is not None:
@@ -252,10 +277,8 @@ class ChannelPool:
                 channel, step, major, requirement, offered, admitted
             )
         version = max(matched, key=parse_version)
-        record, _tree, location = self._release(
-            channel, index, index_tree, step, version
-        )
-        return self._hit(channel, index, record, location=location)
+        record, tree, repository, location = self._release(channel, step, version)
+        return self._hit(channel, record, tree, repository, location=location)
 
     # ── lookup pieces ────────────────────────────────────────────────────
 
@@ -280,9 +303,12 @@ class ChannelPool:
         """The channel's index at the commit the space accepted, and its tree.
 
         Raises:
-            CatalogueError: When the space accepted no index of the channel,
-                or the accepted tree is missing or unreadable.
+            CatalogueError: When the settings name another source for the
+                channel than the one its cached index was accepted at, the
+                space accepted no index of the channel, or the accepted
+                tree is missing or unreadable.
         """
+        self._check_source(channel)
         commit = self.cache.space_commit(self.space, channel)
         if not commit:
             raise CatalogueError(
@@ -309,6 +335,32 @@ class ChannelPool:
                 commit,
             ) from exc
         return index, tree
+
+    def _check_source(self, channel: str) -> None:
+        """Refuse resolution while the settings name another source.
+
+        The cached index records the uri the channel was accepted at.  When
+        the deployment's settings now name another uri for the same channel
+        name, the cached index and admission state belong to a channel the
+        deployment no longer accepts, so resolution refuses until a refresh
+        verifies the channel at the uri now in force.
+
+        Raises:
+            CatalogueError: When the recorded uri and the settings' uri for
+                the channel's name differ.
+        """
+        recorded = self.cache.index_uri(channel)
+        if not recorded:
+            return
+        accepted = {entry.name: entry.uri for entry in accepted_channels()}.get(channel)
+        if accepted is None or recorded == accepted or same_source(recorded, accepted):
+            return
+        raise CatalogueError(
+            channel,
+            f"the channel was accepted at {recorded!r}, but the deployment "
+            f"now names {accepted!r} for it; refresh the channel "
+            "(gb channel refresh)",
+        )
 
     def _offered(
         self, channel: str, index: Any, index_tree: Path, step: str
@@ -338,16 +390,14 @@ class ChannelPool:
         if step in pinned:
             return pinned[step]
         if entry.versions:
-            return sorted(entry.versions)
+            return sorted(entry.versions, key=parse_version)
         raise CatalogueError(
             channel,
             f"the accepted index pins no offered versions of {step}; "
             "refresh the channel (gb channel refresh) to record them",
         )
 
-    def _within(
-        self, subscription: SpaceChannel, step: str, version: str
-    ) -> bool:
+    def _within(self, subscription: SpaceChannel, step: str, version: str) -> bool:
         """Whether the space's narrowing admits ``version`` of ``step``."""
         narrow = subscription.narrow
         if narrow is None:
@@ -411,9 +461,7 @@ class ChannelPool:
                 f"the lock pins {step} {version}, outside the recipe's "
                 f"requirement {requirement}; update the lock",
             )
-        record, _tree, location = self._release(
-            channel, index, index_tree, step, version
-        )
+        record, tree, repository, location = self._release(channel, step, version)
         if record.content_hash != locked.content_hash:
             raise CatalogueError(
                 channel,
@@ -421,7 +469,9 @@ class ChannelPool:
                 f"{locked.content_hash}, but its release record has "
                 f"{record.content_hash}; update the lock",
             )
-        return self._hit(channel, index, record, location=location, locked=True)
+        return self._hit(
+            channel, record, tree, repository, location=location, locked=True
+        )
 
     @staticmethod
     def _index_withdrawn(index: Any, step: str, version: str) -> bool:
@@ -435,37 +485,59 @@ class ChannelPool:
     def _release(
         self,
         channel: str,
-        index: Any,
-        index_tree: Path,
         step: str,
         version: str,
-    ) -> "Tuple[StepReleaseRecord, Path, str]":
+    ) -> "Tuple[StepReleaseRecord, Path, ChannelRepository, str]":
         """The verified step release of one version.
 
-        The release the last refresh verified and stored is used when it
-        still verifies against the index the space accepted; this reads no
-        network.  Otherwise the release is read from the repository the channel's index
-        distributes the step from (or its ``records`` location), or — when
-        git cannot be reached — from the distributions the index lists for
-        the repository, in order.  Every copy is verified the same way,
-        with the repository's signer key — carried by the channel repo
-        whose index the space accepted — and against the step tree at the
-        commit the record names, which lands in the shared catalogue store.
+        The repository and signer the release is verified against come from
+        the server's *current* cached index, never the one the space
+        accepted: a key the current index removed, or a repository it no
+        longer lists, is never used at resolution.  The release the last
+        refresh verified and stored is used when it still verifies against
+        them; this reads no network.  Otherwise the release is read from the
+        repository the current index distributes the step from (or its
+        ``records`` location), or — when git cannot be reached — from the
+        distributions the index lists for the repository, in order.  Every
+        copy is verified the same way, with the repository's signer key —
+        carried by the current index's tree — and against the step tree at
+        the commit the record names, which lands in the shared catalogue
+        store.
 
         Returns:
-            ``(record, tree, location)``: the verified record, its tree in
-            the store, and the location that served the copy.
+            ``(record, tree, repository, location)``: the verified record,
+            the tree that verified, the repository the current index
+            distributes the step from, and the location that served the
+            copy.
 
         Raises:
-            CatalogueError: If no location serves a copy that verifies.
+            CatalogueError: If the server holds no current index of the
+                channel, the current index no longer distributes the step,
+                or no location serves a copy that verifies.
         """
+        current = self.cache.cached_index(channel)
+        commit = self.cache.index_commit(channel)
+        if current is None or not commit:
+            raise CatalogueError(
+                channel,
+                "the server holds no current index of the channel; "
+                "refresh the channel (gb channel refresh)",
+            )
         try:
-            repository, _entry = index.step(step)
+            repository, _entry = current.step(step)
         except KeyError as exc:
             raise CatalogueError(
-                channel, f"the channel offers no step {step!r}"
+                channel,
+                f"the channel's current index no longer distributes the "
+                f"step {step!r}; refresh the channel and update the space's "
+                "channels",
             ) from exc
-        keys = {fingerprint: pem for pem, fingerprint in _carried_keys(index_tree)}
+        keys = {
+            fingerprint: pem
+            for pem, fingerprint in _carried_keys(
+                self.cache.index_tree(channel, commit)
+            )
+        }
         pem = keys.get(repository.signer)
         if pem is None:
             raise CatalogueError(
@@ -479,8 +551,8 @@ class ChannelPool:
                 kept = verify_stored_release(
                     stored, repository, step, version, pem, self._store
                 )
-                return kept.record, kept.tree, kept.location
-            except (FetchError, ReleaseError, SignatureError) as exc:
+                return kept.record, kept.tree, repository, kept.location
+            except (FetchError, OSError, ReleaseError, SignatureError) as exc:
                 logger.warning(
                     "channel %r: the stored release of %s %s is not used: %s",
                     channel,
@@ -497,19 +569,18 @@ class ChannelPool:
                 channel,
                 f"cannot fetch a verifiable release of {step} {version}: {exc}",
             ) from exc
-        return fetched.record, fetched.tree, fetched.location
+        return fetched.record, fetched.tree, repository, fetched.location
 
     def _hit(
         self,
         channel: str,
-        index: Any,
         record: StepReleaseRecord,
+        tree: Path,
+        repository: ChannelRepository,
         location: str = "",
         locked: bool = False,
     ) -> ChannelHit:
-        """The hit of a verified release record."""
-        repository, _entry = index.step(record.step)
-        tree = self._store.tree_dir(fetch_uri(repository.uri), record.commit)
+        """The hit of a verified release record, on the tree that verified."""
         return ChannelHit(
             channel=channel,
             step=record.step,

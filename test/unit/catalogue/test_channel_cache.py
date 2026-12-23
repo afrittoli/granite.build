@@ -11,6 +11,7 @@ the channel repo carries its own key and its repositories' signer keys as
 """
 
 import json
+import shutil
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -34,6 +35,7 @@ from gbserver.catalogue.channel_cache import (
     ADMITTED,
     HELD,
     PENDING,
+    REJECTED,
     WITHDRAWN,
     ChannelCache,
     ChannelCacheError,
@@ -43,6 +45,7 @@ from gbserver.catalogue.channels_config import (
     SpaceChannel,
     parse_accepted_channels,
 )
+from gbserver.catalogue.errors import CatalogueError
 from gbserver.catalogue.store import FetchError
 
 pytestmark = pytest.mark.standalone
@@ -293,9 +296,7 @@ def test_pending_then_approve(tmp_path: Path) -> None:
     _publish(channel, step, {"versions": ["1.0.0"]})
     cache = ChannelCache(tmp_path / "store")
     # The version is outside the auto-admit range and waits for an approval.
-    accepted = _accepted(
-        channel, gate={"auto_admit": ">=2", "manual_approval": True}
-    )
+    accepted = _accepted(channel, gate={"auto_admit": ">=2", "manual_approval": True})
 
     result = cache.refresh(accepted, [accepted])
     assert result.versions == {STEP: {"1.0.0": PENDING}}
@@ -400,7 +401,9 @@ def test_due_reads_the_schedule(tmp_path: Path) -> None:
     assert due(hourly, None, now)
     assert not due(hourly, now - timedelta(minutes=59), now)
     assert due(hourly, now - timedelta(hours=1), now)
-    assert due(SpaceChannel(name="acme", schedule="@daily"), now - timedelta(days=1), now)
+    assert due(
+        SpaceChannel(name="acme", schedule="@daily"), now - timedelta(days=1), now
+    )
     assert not due(
         SpaceChannel(name="acme", schedule="@daily"), now - timedelta(hours=23), now
     )
@@ -530,12 +533,8 @@ def test_a_head_commit_that_is_not_hex_is_refused(tmp_path: Path) -> None:
 
 
 def test_a_step_moving_to_another_repository_is_reverified(tmp_path: Path) -> None:
-    first = release_step(
-        tmp_path, step=STEP, versions=("1.0.0",), key_stem="score-a"
-    )
-    second = release_step(
-        tmp_path, step=STEP, versions=("1.0.0",), key_stem="score-b"
-    )
+    first = release_step(tmp_path, step=STEP, versions=("1.0.0",), key_stem="score-a")
+    second = release_step(tmp_path, step=STEP, versions=("1.0.0",), key_stem="score-b")
     channel = release_channel(tmp_path)
     cache = ChannelCache(tmp_path / "store")
     accepted = _accepted(channel, gate={"auto_admit": ">=1"})
@@ -546,15 +545,17 @@ def test_a_step_moving_to_another_repository_is_reverified(tmp_path: Path) -> No
 
     # The channel moves the step to a second repository whose release
     # record does not verify (a stale signature): the admitted state
-    # decided under the first repository must not carry over.
-    (second.work / STEP / "1.0.0.sig").write_text(
-        "not a signature", encoding="utf-8"
-    )
+    # decided under the first repository is held for an approval, not
+    # dropped, and not admitted from the new repository.
+    (second.work / STEP / "1.0.0.sig").write_text("not a signature", encoding="utf-8")
     git(second.work, "add", "-A")
     git(second.work, "commit", "-q", "-m", "stale signature")
     _publish(channel, second, {"versions": ["1.0.0"]})
-    cache.refresh(accepted, [accepted])
-    assert cache.admission(channel.name) == {}
+    result = cache.refresh(accepted, [accepted])
+    assert result.versions == {STEP: {"1.0.0": HELD}}
+    (reason,) = result.held[STEP].values()
+    assert "moved to another repository" in reason
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": HELD}}
 
 
 def test_refresh_holds_a_version_whose_record_no_longer_verifies(
@@ -648,9 +649,7 @@ def test_approve_and_withdraw_wait_for_the_channel_lock(tmp_path: Path) -> None:
     channel = release_channel(tmp_path)
     _publish(channel, step, {"versions": ["1.0.0"]})
     cache = ChannelCache(tmp_path / "store")
-    accepted = _accepted(
-        channel, gate={"auto_admit": ">=2", "manual_approval": True}
-    )
+    accepted = _accepted(channel, gate={"auto_admit": ">=2", "manual_approval": True})
     cache.refresh(accepted, [accepted])
     assert cache.admission(channel.name) == {STEP: {"1.0.0": PENDING}}
 
@@ -821,9 +820,7 @@ def test_an_offered_list_inside_the_fetched_tree_is_ignored(
     assert not (tree / "offered.json").samefile(
         cache._offered_path(channel.name, commit)
     )
-    assert cache.pinned_offered(channel.name, commit) == {
-        STEP: ["1.0.0", "1.1.0"]
-    }
+    assert cache.pinned_offered(channel.name, commit) == {STEP: ["1.0.0", "1.1.0"]}
 
 
 def test_refresh_writes_the_index_before_the_admission_state(
@@ -937,9 +934,10 @@ def test_refresh_accepts_a_channel_at_a_pypi_location(tmp_path: Path) -> None:
     # The index's identity is the digest of the wheel served.
     import hashlib as _hashlib
 
-    assert result.index_commit == "sha256-" + _hashlib.sha256(
-        wheel.read_bytes()
-    ).hexdigest()
+    assert (
+        result.index_commit
+        == "sha256-" + _hashlib.sha256(wheel.read_bytes()).hexdigest()
+    )
     assert result.versions == {STEP: {"1.0.0": ADMITTED}}
     assert cache.cached_index(channel.name).channel == channel.name
 
@@ -1063,3 +1061,505 @@ def test_refresh_refuses_a_channel_location_no_copy_serves(
     with pytest.raises(ChannelCacheError, match="cannot fetch"):
         cache.refresh(accepted, [accepted])
     assert cache.index_commit(channel.name) == ""
+
+
+# ---------------------------------------------------------------------------
+# A withdrawal the index lists for a version it no longer offers (T3)
+# ---------------------------------------------------------------------------
+
+
+def test_a_withdrawal_applies_to_a_version_the_index_no_longer_offers(
+    tmp_path: Path,
+) -> None:
+    """A version moved from ``versions:`` to ``withdrawn:`` is withdrawn.
+
+    The maintainer withdraws 1.1.0 by moving it out of the offered list: the
+    withdrawal must reach the admission state even though the refresh's
+    offered loop never sees the version, or a space that keeps the older
+    index would keep resolving it.
+    """
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0", "1.1.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name)[STEP]["1.1.0"] == ADMITTED
+
+    _publish(channel, step, {"versions": ["1.0.0"], "withdrawn": ["1.1.0"]})
+    result = cache.refresh(accepted, [accepted])
+
+    assert result.versions == {STEP: {"1.0.0": ADMITTED, "1.1.0": WITHDRAWN}}
+
+
+def test_a_withdrawal_applies_when_the_tags_cannot_be_listed(
+    tmp_path: Path,
+) -> None:
+    """A ``range:`` entry's withdrawal applies even without a tag listing.
+
+    The repository whose tags cannot be listed leaves the step out of the
+    refresh's offered versions; the index entry's ``withdrawn`` list still
+    reaches the admission state, so the version stops resolving even for a
+    space that keeps the older index.
+    """
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"range": ">=1"})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {
+        STEP: {"1.0.0": ADMITTED, "1.1.0": ADMITTED}
+    }
+
+    _publish(channel, step, {"range": ">=1", "withdrawn": ["1.1.0"]})
+    away = tmp_path / "away"
+    shutil.move(step.work, away)
+    result = cache.refresh(accepted, [accepted])
+    shutil.move(away, step.work)
+
+    # 1.0.0 stays admitted on its stored release (the repository was away);
+    # 1.1.0 is withdrawn by the index although no tag listing offered it.
+    assert result.versions == {STEP: {"1.0.0": ADMITTED, "1.1.0": WITHDRAWN}}
+
+
+# ---------------------------------------------------------------------------
+# A repository or step the refreshed index no longer lists (T4)
+# ---------------------------------------------------------------------------
+
+
+def test_a_step_the_index_no_longer_lists_is_held(tmp_path: Path) -> None:
+    """Removing a repository from the index holds its admitted versions.
+
+    A version the channel stopped distributing must not keep resolving on
+    the strength of the index that still listed it, and an approval is
+    refused while the index does not list the step.
+    """
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0", "1.1.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {
+        STEP: {"1.0.0": ADMITTED, "1.1.0": ADMITTED}
+    }
+
+    # The channel drops the repository (and its key) from its index.
+    channel.publish(channel.index([]), keys={})
+    result = cache.refresh(accepted, [accepted])
+
+    assert result.versions == {STEP: {"1.0.0": HELD, "1.1.0": HELD}}
+    for reason in result.held[STEP].values():
+        assert "no longer distributes" in reason
+    # An approval is refused while the index does not list the step.
+    with pytest.raises(ChannelCacheError, match="no longer distributes"):
+        cache.approve(accepted, STEP, "1.0.0")
+    assert cache.admission(channel.name)[STEP]["1.0.0"] == HELD
+
+
+# ---------------------------------------------------------------------------
+# A damaged state file stops the channel (T5)
+# ---------------------------------------------------------------------------
+
+
+def _json_state(data: object) -> bytes:
+    """The bytes a refresh would have written for ``data``."""
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["index.json", "admission.json", "sources.json", "held.json"],
+)
+def test_a_damaged_state_file_stops_the_refresh(tmp_path: Path, filename: str) -> None:
+    """A state file that cannot be parsed is an error, never an empty state.
+
+    Reading a damaged ``admission.json`` as empty would let the next
+    refresh admit withdrawn versions again and lose approvals, so the
+    refresh refuses, naming the file.
+    """
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    commit = _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": ADMITTED}}
+
+    path = cache._channel_dir(channel.name) / filename
+    path.write_bytes(b"{ truncated json")
+    with pytest.raises(ChannelCacheError, match=filename):
+        cache.refresh(accepted, [accepted])
+    # A file with the wrong shape is refused the same way.
+    path.write_bytes(b"[]")
+    with pytest.raises(ChannelCacheError, match=filename):
+        cache.refresh(accepted, [accepted])
+    # The damaged file was never rewritten by the refused refresh.
+    assert path.read_bytes() == b"[]"
+
+
+def test_a_damaged_offered_file_stops_the_refresh(tmp_path: Path) -> None:
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    commit = _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    # A re-refresh of the same commit reads the pinned offered list.
+    path = cache._offered_path(channel.name, commit)
+    path.write_bytes(b"{ truncated json")
+    with pytest.raises(ChannelCacheError, match=path.name):
+        cache.refresh(accepted, [accepted])
+
+
+def test_a_damaged_state_file_stops_withdraw_approve_and_resolution(
+    tmp_path: Path,
+) -> None:
+    """A damaged state file stops the channel's admin actions and lookups."""
+    from gbserver.catalogue.channel_pool import ChannelPool
+
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+    cache.update_space("demo", channel.name)
+
+    path = cache._channel_dir(channel.name) / "admission.json"
+    path.write_bytes(b"{ truncated json")
+    with pytest.raises(ChannelCacheError, match="admission.json"):
+        cache.withdraw(channel.name, STEP, "1.0.0", "broken upstream")
+    with pytest.raises(ChannelCacheError, match="admission.json"):
+        cache.approve(accepted, STEP, "1.0.0")
+
+    # The pool reports the same failure as a CatalogueError.
+    pool = ChannelPool("demo", [SpaceChannel(name=channel.name)], cache)
+    with pytest.raises(CatalogueError, match="admission.json"):
+        pool.lookup(channel.name, STEP, 1)
+
+    # A damaged reasons file stops a withdrawal the same way.
+    path.write_bytes(_json_state({STEP: {"1.0.0": ADMITTED}}))
+    (cache._channel_dir(channel.name) / "reasons.json").write_bytes(b"{")
+    with pytest.raises(ChannelCacheError, match="reasons.json"):
+        cache.withdraw(channel.name, STEP, "1.0.0", "broken upstream")
+
+
+def test_a_missing_state_file_means_empty(tmp_path: Path) -> None:
+    """A state file that does not exist is the empty state, not an error."""
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+
+    # Nothing was refreshed: every reader is empty, none raises.
+    assert cache.index_commit(channel.name) == ""
+    assert cache.admission(channel.name) == {}
+    assert cache.sources(channel.name) == {}
+    assert cache.held_reasons(channel.name) == {}
+    assert cache.reasons(channel.name) == {}
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": ADMITTED}}
+
+
+# ---------------------------------------------------------------------------
+# A signer or repository change keeps the states (T7)
+# ---------------------------------------------------------------------------
+
+
+def test_a_signer_change_keeps_approvals_and_held_states(tmp_path: Path) -> None:
+    """A rotated signer keeps every state; only re-verification decides.
+
+    An approval is not lost to a signer change: the admitted version is
+    re-verified against the new signer and stays admitted when its record
+    was re-signed.  A held version stays held, and comes back only through
+    an approval.
+    """
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0", "1.2.0"))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0", "1.1.0", "1.2.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(
+        channel, gate={"auto_admit": ">=1,<1.1", "manual_approval": True}
+    )
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {
+        STEP: {"1.0.0": ADMITTED, "1.1.0": PENDING, "1.2.0": PENDING}
+    }
+    # An admin approval of 1.2.0, then a broken record that holds it; the
+    # pending 1.1.0 keeps waiting.
+    cache.approve(accepted, STEP, "1.2.0")
+    (step.work / STEP / "1.2.0.sig").write_text("not a signature", encoding="utf-8")
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "break the 1.2.0 record")
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {
+        STEP: {"1.0.0": ADMITTED, "1.1.0": PENDING, "1.2.0": HELD}
+    }
+
+    # The channel rotates the repository's signer and re-signs the good
+    # records with it; 1.2.0's record stays broken.
+    signer_private, signer_public = new_keypair(tmp_path, "signer2")
+    signer = public_key_fingerprint(signer_public.read_bytes())
+    for version in ("1.0.0", "1.1.0"):
+        record = (step.work / STEP / f"{version}.json").read_bytes()
+        (step.work / STEP / f"{version}.sig").write_text(
+            sign_blob(record, signer_private.read_bytes()), encoding="utf-8"
+        )
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "re-sign under the new signer")
+    entry = dict(
+        step.repository_entry(steps={STEP: {"versions": ["1.0.0", "1.1.0", "1.2.0"]}})
+    )
+    entry["signer"] = signer
+    channel.publish(channel.index([entry]), keys={signer: signer_public})
+
+    result = cache.refresh(accepted, [accepted])
+
+    # The admitted version was re-verified under the new signer and stayed
+    # admitted, the pending version stayed pending, and the held version
+    # stayed held instead of being silently re-admitted.
+    assert result.versions == {
+        STEP: {"1.0.0": ADMITTED, "1.1.0": PENDING, "1.2.0": HELD}
+    }
+    # The pending version is approved under the new signer, and the held
+    # one comes back only through an approval.
+    assert cache.approve(accepted, STEP, "1.1.0") == ADMITTED
+    with pytest.raises(ChannelCacheError, match="still does not verify"):
+        cache.approve(accepted, STEP, "1.2.0")
+    record = (step.work / STEP / "1.2.0.json").read_bytes()
+    (step.work / STEP / "1.2.0.sig").write_text(
+        sign_blob(record, signer_private.read_bytes()), encoding="utf-8"
+    )
+    git(step.work, "add", "-A")
+    git(step.work, "commit", "-q", "-m", "fix the 1.2.0 record")
+    assert cache.approve(accepted, STEP, "1.2.0") == ADMITTED
+
+
+def test_a_repository_move_holds_admitted_versions_for_an_approval(
+    tmp_path: Path,
+) -> None:
+    """A step that moved repository is held even when it verifies there."""
+    first = release_step(tmp_path, step=STEP, versions=("1.0.0",), key_stem="score-a")
+    second = release_step(tmp_path, step=STEP, versions=("1.0.0",), key_stem="score-b")
+    channel = release_channel(tmp_path)
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+
+    _publish(channel, first, {"versions": ["1.0.0"]})
+    cache.refresh(accepted, [accepted])
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": ADMITTED}}
+
+    # The channel moves the step to a second repository whose release
+    # verifies: the admitted version is held for an approval anyway.
+    _publish(channel, second, {"versions": ["1.0.0"]})
+    result = cache.refresh(accepted, [accepted])
+    assert result.versions == {STEP: {"1.0.0": HELD}}
+    (reason,) = result.held[STEP].values()
+    assert "moved to another repository" in reason
+    # The approval re-verifies against the new repository and admits it.
+    assert cache.approve(accepted, STEP, "1.0.0") == ADMITTED
+
+
+# ---------------------------------------------------------------------------
+# A slow refresh does not roll a newer index back (T8)
+# ---------------------------------------------------------------------------
+
+
+def test_a_refresh_starts_again_when_the_cached_index_changed(
+    tmp_path: Path,
+) -> None:
+    """A refresh that fetched an older index restarts instead of rolling back.
+
+    The cached commit is read before the fetch and compared under the lock:
+    when another refresh landed a newer index meanwhile, this one starts
+    again from the new cached commit.
+    """
+    from gbserver.catalogue.channel_fetch import FetchedIndex
+
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    first = _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+
+    step.release("1.1.0")
+    second = _publish(channel, step, {"versions": ["1.0.0", "1.1.0"]})
+
+    real_fetch = channel_cache.fetch_channel_index
+    calls = []
+
+    def slow_fetch(name, uri, index_dir, mirrors):
+        calls.append(name)
+        if len(calls) == 1:
+            # A concurrent refresh lands the newer index while this one,
+            # which fetched the older tip, is still working.
+            channel_cache._atomic_write(
+                cache._channel_dir(name) / "index.json",
+                channel_cache._json_bytes({"index_commit": second}),
+            )
+            return FetchedIndex(
+                tree=cache._index_tree(name, first),
+                identity=first,
+                location="git stale",
+            )
+        return real_fetch(name, uri, index_dir, mirrors)
+
+    with patch.object(channel_cache, "fetch_channel_index", new=slow_fetch):
+        result = cache.refresh(accepted, [accepted])
+
+    # The refresh started again and recorded the newer index.
+    assert len(calls) == 2
+    assert result.index_commit == second
+    assert cache.index_commit(channel.name) == second
+    assert cache.admission(channel.name) == {
+        STEP: {"1.0.0": ADMITTED, "1.1.0": ADMITTED}
+    }
+
+
+def test_a_refresh_that_keeps_losing_the_race_errors(tmp_path: Path) -> None:
+    """A refresh that never sees a stable cached index errors after three runs."""
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted = _accepted(channel, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted, [accepted])
+
+    real_fetch = channel_cache.fetch_channel_index
+    calls = []
+
+    def racing_fetch(name, uri, index_dir, mirrors):
+        calls.append(name)
+        channel_cache._atomic_write(
+            cache._channel_dir(name) / "index.json",
+            channel_cache._json_bytes({"index_commit": f"race-{len(calls)}"}),
+        )
+        return real_fetch(name, uri, index_dir, mirrors)
+
+    with patch.object(channel_cache, "fetch_channel_index", new=racing_fetch):
+        with pytest.raises(ChannelCacheError, match="changed 3 times"):
+            cache.refresh(accepted, [accepted])
+    assert len(calls) == 3
+
+
+# ---------------------------------------------------------------------------
+# A changed gate judges pending and rejected versions again (T10)
+# ---------------------------------------------------------------------------
+
+
+def test_a_changed_gate_judges_rejected_versions_again(tmp_path: Path) -> None:
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0", "1.1.0"]})
+    cache = ChannelCache(tmp_path / "store")
+
+    strict = _accepted(channel, gate={"auto_admit": "<1"})
+    cache.refresh(strict, [strict])
+    assert cache.admission(channel.name) == {
+        STEP: {"1.0.0": REJECTED, "1.1.0": REJECTED}
+    }
+
+    # The administrator widens the range: the rejected versions are judged
+    # again with the new gate, without an approval each.
+    wide = _accepted(channel, gate={"auto_admit": ">=1"})
+    result = cache.refresh(wide, [wide])
+    assert result.versions == {STEP: {"1.0.0": ADMITTED, "1.1.0": ADMITTED}}
+
+
+def test_a_changed_gate_admits_only_a_version_that_verifies(tmp_path: Path) -> None:
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0",))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    waiting = _accepted(channel, gate={"auto_admit": "<1", "manual_approval": True})
+    cache.refresh(waiting, [waiting])
+
+    signature = next(step.work.rglob("1.0.0.sig"))
+    good = signature.read_text()
+    signature.write_text("bm90IGEgc2lnbmF0dXJl")
+    git(step.work, "commit", "-qam", "damage the signature")
+    wide = _accepted(channel, gate={"auto_admit": ">=1"})
+    assert cache.refresh(wide, [wide]).versions == {STEP: {"1.0.0": PENDING}}
+
+    # Verified later: the new gate still has to judge it.
+    signature.write_text(good)
+    git(step.work, "commit", "-qam", "restore the signature")
+    assert cache.refresh(wide, [wide]).versions == {STEP: {"1.0.0": ADMITTED}}
+
+
+def test_an_approved_version_stays_admitted_when_the_gate_changes(
+    tmp_path: Path,
+) -> None:
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    channel = release_channel(tmp_path)
+    _publish(channel, step, {"versions": ["1.0.0", "1.1.0"]})
+    cache = ChannelCache(tmp_path / "store")
+
+    waiting = _accepted(channel, gate={"auto_admit": "<1", "manual_approval": True})
+    cache.refresh(waiting, [waiting])
+    assert cache.admission(channel.name) == {STEP: {"1.0.0": PENDING, "1.1.0": PENDING}}
+    cache.approve(waiting, STEP, "1.0.0")
+    assert cache.admission(channel.name)[STEP]["1.0.0"] == ADMITTED
+
+    # The gate turns to rejecting what it held back: the approved version
+    # stays admitted, the pending one is judged again and rejected.
+    strict = _accepted(channel, gate={"auto_admit": "<1"})
+    result = cache.refresh(strict, [strict])
+    assert result.versions == {STEP: {"1.0.0": ADMITTED, "1.1.0": REJECTED}}
+
+
+# ---------------------------------------------------------------------------
+# A channel re-accepted at another uri (T12)
+# ---------------------------------------------------------------------------
+
+
+def test_a_channel_reaccepted_at_another_uri_is_judged_again(
+    tmp_path: Path,
+) -> None:
+    """A channel replaced under the same name at another uri starts over.
+
+    The cached state names the uri it was accepted at: when the settings
+    name another uri for the same channel name, a refresh keeps the
+    withdrawals and judges every other version again, as if the channel
+    was never refreshed.
+    """
+    step = release_step(tmp_path, step=STEP, versions=("1.0.0", "1.1.0"))
+    first = release_channel(tmp_path, name="acme")
+    _publish(first, step, {"versions": ["1.0.0", "1.1.0"]})
+    cache = ChannelCache(tmp_path / "store")
+    accepted_first = _accepted(first, gate={"auto_admit": ">=1"})
+    cache.refresh(accepted_first, [accepted_first])
+    cache.withdraw("acme", STEP, "1.0.0", "known bad in the first channel")
+    assert cache.admission("acme") == {STEP: {"1.0.0": WITHDRAWN, "1.1.0": ADMITTED}}
+    cache.update_space("demo", "acme")
+
+    # Another channel under the same name, at another uri with other keys.
+    second_root = tmp_path / "second"
+    second_root.mkdir()
+    second = release_channel(second_root, name="acme", key_stem="channel2")
+    _publish(second, step, {"versions": ["1.0.0", "1.1.0"]})
+    accepted_second = parse_accepted_channels(
+        [
+            {
+                "name": "acme",
+                "uri": second.uri,
+                "keys": [second.fingerprint],
+                "gate": {"auto_admit": ">=1,<1.1", "manual_approval": True},
+            }
+        ]
+    )[0]
+
+    # The refresh under the new uri keeps the withdrawal and judges 1.1.0
+    # again with the new gate (it waits for an approval instead of staying
+    # admitted).
+    result = cache.refresh(accepted_second, [accepted_second])
+    assert result.versions == {STEP: {"1.0.0": WITHDRAWN, "1.1.0": PENDING}}
+    assert cache.index_uri("acme") == second.uri
+    assert cache.reasons("acme") == {f"{STEP}/1.0.0": "known bad in the first channel"}
+
+    # The version is admitted by an approval under the new gate.
+    assert cache.approve(accepted_second, STEP, "1.1.0") == ADMITTED
