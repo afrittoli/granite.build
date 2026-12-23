@@ -48,7 +48,7 @@ from gbserver.catalogue.channels_config import (
     parse_space_channels,
     project_channel,
 )
-from gbserver.catalogue.errors import CatalogueError
+from gbserver.catalogue.errors import CatalogueError, NoSuchStep
 from gbserver.catalogue.semver_range import parse as parse_range
 from gbserver.catalogue.settings import override_catalogue_settings
 from gbserver.catalogue.store import CatalogueStore, fetch_uri
@@ -202,8 +202,8 @@ def test_lookup_honours_the_space_narrowing(tmp_path: Path) -> None:
     with pytest.raises(CatalogueError, match="no version of"):
         pool.lookup(channel.name, STEP, 2)
 
-    # A step outside the narrowing's steps list is no candidate either.
-    with pytest.raises(CatalogueError, match="no version of"):
+    # A step the channel does not have is reported with those it has.
+    with pytest.raises(NoSuchStep, match=f"no step 'train/other'; .*{STEP}"):
         pool.lookup(channel.name, "train/other", 1)
 
 

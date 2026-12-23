@@ -57,7 +57,7 @@ from gbserver.catalogue.channels_config import (
     SpaceChannel,
     accepted_channels,
 )
-from gbserver.catalogue.errors import CatalogueError
+from gbserver.catalogue.errors import CatalogueError, NoSuchStep
 from gbserver.catalogue.semver_range import Range
 from gbserver.catalogue.semver_range import parse as parse_range
 from gbserver.catalogue.semver_range import parse_version
@@ -216,7 +216,10 @@ class ChannelPool:
             None when the version is still admitted; the withdrawal reason
             when it was withdrawn; a message naming the state otherwise.
         """
-        states = self.cache.admission(channel).get(step, {})
+        try:
+            states = self.cache.admission(channel).get(step, {})
+        except ChannelCacheError as exc:
+            return str(exc)
         state = states.get(version)
         if state == ADMITTED:
             return None
@@ -290,6 +293,17 @@ class ChannelPool:
                 "it can resolve",
             )
         index, index_tree = self._index(channel)
+        try:
+            index.step(step)
+        except KeyError as exc:
+            steps = sorted(
+                name for repository in index.repositories for name in repository.steps
+            )
+            raise NoSuchStep(
+                channel,
+                f"the channel has no step {step!r}; its steps, in the index this "
+                f"space accepted, are: {', '.join(steps)}",
+            ) from exc
         states = self.cache.admission(channel).get(step, {})
         admitted = sorted(
             (version for version, state in states.items() if state == ADMITTED),
@@ -508,10 +522,8 @@ class ChannelPool:
         if version not in candidates:
             raise CatalogueError(
                 channel,
-                f"the lock pins {step} {version}, which the channel no "
-                "longer offers this space as an admitted version; update "
-                "the lock or approve with: gb space channels update / "
-                "gb channel approve",
+                f"the lock pins {step} {version}, which the channel no longer "
+                "offers this space as an admitted version; update the lock",
             )
         if requirement is not None and not _requirement_range(
             channel, requirement

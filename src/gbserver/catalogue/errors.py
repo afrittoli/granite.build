@@ -47,3 +47,7 @@ class CatalogueError(ValueError):
         if self.commit:
             subject += f" (commit {self.commit})"
         super().__init__(f"{subject}: {reason}" if subject else reason)
+
+
+class NoSuchStep(CatalogueError):
+    """The channel has no step of the name a reference asks for."""

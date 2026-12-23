@@ -274,6 +274,9 @@ class SpaceURI(URI):
                 versions.  A ``CatalogueError`` from the pool's lookup
                 propagates as-is (it is already a ``ValueError``).
         """
+        # Local import: the catalogue package imports this module.
+        from gbserver.catalogue.errors import CatalogueError, NoSuchStep
+
         failure: Optional[ValueError] = None
         for name, major, rest in SpaceURI._iter_step_name_major_rest(after, uristr):
             requirement, pin, from_recorded = SpaceURI._recipe_channel_pin(
@@ -288,37 +291,27 @@ class SpaceURI(URI):
                 )
             try:
                 hit = pool.lookup(channel, name, major, requirement, pin)
-            except ValueError as exc:
-                # A shorter name is tried only when the channel serves no
-                # step of this name; any other failure (a withdrawn or
-                # unadmitted version, a refused lock) names a problem with
-                # the name the reference wrote, so it is raised as-is.
-                if not SpaceURI._channel_serves_no_step(exc):
-                    raise
+            except NoSuchStep as exc:
+                # Only then is a shorter name tried.  Any other failure is
+                # about the step the reference names.
                 if failure is None:
                     failure = exc
                 continue
+            except CatalogueError as exc:
+                if not from_recorded or pin is None:
+                    raise
+                # The reason may advise on a lock, which this build may not have.
+                reason = exc.reason.removesuffix("; update the lock")
+                raise CatalogueError(
+                    channel,
+                    f"this build ran {name} {pin.version} at its first attempt "
+                    f"and cannot run it again: {reason}; start a new build "
+                    "to resolve the step again",
+                ) from exc
             return SpaceURI._channel_hit_uri(hit, rest, uristr, from_recorded)
         if failure is not None:
             raise failure
         raise ValueError(f"Unresolvable space uri : {uristr}")
-
-    @staticmethod
-    def _channel_serves_no_step(exc: ValueError) -> bool:
-        """Whether ``exc`` says the channel offers no step of the tried name.
-
-        The pool's "no candidate" error names the versions the channel
-        offers; an empty offered list means it serves no step of the name
-        the lookup asked for, so a shorter name may be tried.  A non-empty
-        offered list means the step exists and something else refused it.
-        """
-        from gbserver.catalogue.errors import CatalogueError
-
-        return (
-            isinstance(exc, CatalogueError)
-            and exc.reason.startswith("no version of")
-            and "offers []" in exc.reason
-        )
 
     @staticmethod
     def _recipe_channel_pin(

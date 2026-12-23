@@ -390,6 +390,8 @@ class TestChannelResolutionBuilds(AbstractBuildTest):
         assert isinstance(failed, StoredBuild)
         assert "withdrawn" in failed.failure_reason, failed.failure_reason
         assert WITHDRAWAL_REASON in failed.failure_reason, failed.failure_reason
+        assert "start a new build" in failed.failure_reason, failed.failure_reason
+        assert "update the lock" not in failed.failure_reason
 
     def test_a_version_withdrawn_while_the_build_runs_refuses_the_next_target(
         self, tmp_path
