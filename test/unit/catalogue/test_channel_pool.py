@@ -583,8 +583,8 @@ def test_a_space_loads_with_a_subscription_the_server_does_not_accept(
     with pytest.raises(CatalogueError, match="does not accept"):
         pool.lookup("acme", STEP, 1)
     # gb is accepted (built in), so its lookup gets as far as the missing
-    # accepted index, not the server's refusal.
-    with pytest.raises(CatalogueError, match="accepted no index"):
+    # index, not the server's refusal.
+    with pytest.raises(CatalogueError, match="gb channel refresh gb, then"):
         pool.lookup("gb", STEP, 1)
 
 

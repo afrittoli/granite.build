@@ -75,15 +75,29 @@ def test_a_build_without_a_recipe_copies_nothing(tmp_path) -> None:
     assert list(out.iterdir()) == []
 
 
-def test_a_recipe_name_that_cannot_name_one_has_no_lock_file(tmp_path) -> None:
-    # A name outside the recipe-name pattern never names a lock file, so a
-    # crafted ``name`` cannot make the copy pick up (or escape to) another
-    # file: only ``<name>.lock.yaml`` of a well-formed name is carried.
+def test_a_renamed_recipe_sends_the_lock_of_the_old_name(tmp_path) -> None:
+    """The server refuses the build, which would otherwise run unlocked."""
+    build_dir = _build_dir(tmp_path, recipe={"name": "saturday"})
+    (build_dir / "friday.lock.yaml").write_text("version: 1\nsteps: {}\n")
+    (build_dir / "conda.lock.yaml").write_text("packages: []\n")
+    out = tmp_path / "out"
+    out.mkdir()
+
+    copy_recipe_files(str(build_dir / "build.yaml"), str(out))
+
+    assert sorted(path.name for path in out.iterdir()) == [
+        "friday.lock.yaml",
+        "recipe.yaml",
+    ]
+
+
+def test_a_recipe_name_cannot_reach_a_file_elsewhere(tmp_path) -> None:
+    # Only files beside the recipe are carried, whatever its name says.
     build_dir = tmp_path / "build"
     build_dir.mkdir()
     (build_dir / "build.yaml").write_text("granite.build: {name: b, targets: {}}\n")
     (build_dir / "recipe.yaml").write_text(yaml.safe_dump({"name": "../escape"}))
-    (build_dir / "escape.lock.yaml").write_text("version: 1\nsteps: {}\n")
+    (tmp_path / "escape.lock.yaml").write_text("version: 1\nsteps: {}\n")
     out = tmp_path / "out"
     out.mkdir()
 
@@ -131,9 +145,7 @@ def test_the_validation_archive_carries_the_recipe_and_its_lock(tmp_path) -> Non
             {"name": "eval-gate", "steps": {"acme:eval/toy-accuracy@4": ">=4,<5"}}
         )
     )
-    (experiment_folder / "eval-gate.lock.yaml").write_text(
-        "version: 1\nsteps: {}\n"
-    )
+    (experiment_folder / "eval-gate.lock.yaml").write_text("version: 1\nsteps: {}\n")
 
     response = MagicMock(status_code=200)
     response.json.return_value = {"errors": [], "warnings": []}

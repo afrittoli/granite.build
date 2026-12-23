@@ -141,6 +141,14 @@ def execution_status_plain_output(
         for target in targets
     ]
     source_pr = f"<{details['source_pr']}>" if details["source_pr"] else "-"
+    extra = ""
+    if details.get("failure_reason"):
+        extra += f"\n- **Failure reason**: {details['failure_reason']}"
+    if details.get("channel_steps"):
+        steps = ", ".join(
+            f"{ref} ran {version}" for ref, version in details["channel_steps"].items()
+        )
+        extra += f"\n- **Channel steps**: {steps}"
     details_output = f"""
 # Build {details['build_id']}
 
@@ -150,7 +158,7 @@ def execution_status_plain_output(
 - **Started**: {datetime_to_string(details['started_at'])}
 - **Updated**: {datetime_to_string(details['updated_at'])}
 - **Status page**: <{(cli_config().web_ui_url or "")}/builds/{details['build_id']}>
-- **Build PR**: {source_pr}
+- **Build PR**: {source_pr}{extra}
 - **Targets**
 {"".join(targets_overview)}
     """
@@ -1235,7 +1243,9 @@ def _fetch_withdrawn_versions(token: str, lineage_rows: List[Dict]) -> Dict:
     for channel in step_lineage_channels(lineage_rows):
         try:
             state = channel_withdrawn(token, channel)
-        except Exception as exc:  # noqa: BLE001 - a decoration must not fail the command
+        except (
+            Exception
+        ) as exc:  # noqa: BLE001 - a decoration must not fail the command
             reason = (
                 gbserver_error_reason(exc.status_code, exc.detail)
                 if isinstance(exc, GBServerHTTPError)

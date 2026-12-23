@@ -467,10 +467,7 @@ class TestCopyCatalogueSharedFiles:
         step.step_uri = STEP_URI
         step.catalogue_reference_key = STEP_URI
         step.catalogue_definition = SimpleNamespace(shared_files=shared)
-        monkeypatch.setattr(
-            "gbserver.build.targetstep.SpaceURI.catalogue_root",
-            classmethod(lambda cls, uristr: str(root)),
-        )
+        step._shared_files_root = str(root)
         return step
 
     def test_shared_dir_lands_next_to_step_yaml(self, tmp_path: Path, monkeypatch):

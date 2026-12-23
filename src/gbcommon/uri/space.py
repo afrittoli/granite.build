@@ -187,7 +187,13 @@ class SpaceURI(URI):
                 "(channels-only); an unqualified step reference resolves "
                 "only from the builtins, and no builtin holds this step"
             )
-        raise ValueError(f"Unresolvable space uri : {uristr}")
+        hint = ""
+        if after and re.search(r"@\d+(/|$)", after):
+            hint = (
+                " (the reference names a major but no channel; a channel step is "
+                f"written space://steps/<channel>:{after})"
+            )
+        raise ValueError(f"Unresolvable space uri : {uristr}{hint}")
 
     @staticmethod
     def _resolve_qualified_channel_step(uri_suffix: str, uristr: str) -> URI:

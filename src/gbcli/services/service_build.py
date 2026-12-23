@@ -1717,6 +1717,12 @@ def build_status(
         "source_pr": build_status["build"]["source_uri"],
         "description": build_status["build"]["description"],
     }
+    if reason := build_status["build"].get("failure_reason"):
+        build_details["failure_reason"] = reason
+    if resolution := build_status["build"].get("channel_resolution"):
+        build_details["channel_steps"] = {
+            ref: entry["version"] for ref, entry in sorted(resolution.items())
+        }
 
     return build_details, targets, build_history, None
 
@@ -2746,29 +2752,36 @@ def ignore_build_files(directory, contents):
     ]
 
 
-def _recipe_lock_file(recipe: Path) -> Optional[Path]:
-    """The lock file ``recipe``'s ``name:`` names, or None.
+def _recipe_lock_files(recipe: Path) -> List[Path]:
+    """The recipe lock files beside ``recipe``.
 
-    The lock file is named by the recipe's name; a name that could not
-    name a recipe (or a recipe.yaml that does not parse) has no lock file
-    to carry — the server reports the malformed recipe itself.
+    A lock named for another recipe is included, so the server refuses the
+    build: after a rename of the recipe the build would otherwise run without
+    the versions its lock pins.  A ``*.lock.yaml`` without the keys of a
+    recipe lock belongs to another tool, unless it has the recipe's name.
     """
     try:
         raw = yaml.safe_load(recipe.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        return None
+        raw = None
     name = raw.get("name") if isinstance(raw, dict) else None
-    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
-        return None
-    lock = recipe.parent / f"{name}.lock.yaml"
-    return lock if lock.is_file() else None
+    found = []
+    for path in sorted(recipe.parent.glob("*.lock.yaml")):
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            data = None
+        is_lock = isinstance(data, dict) and {"version", "steps"} <= data.keys()
+        if path.is_file() and (is_lock or path.name == f"{name}.lock.yaml"):
+            found.append(path)
+    return found
 
 
 def recipe_archive_files(experiment_folder: str) -> List[Path]:
     """The recipe.yaml and its lock file in the build folder, for an archive.
 
     The same files :func:`copy_recipe_files` copies: the folder's
-    ``recipe.yaml`` and the ``<recipe-name>.lock.yaml`` its ``name:`` names.
+    ``recipe.yaml`` and the recipe lock files beside it.
     The validation archive carries them the way the submission archive does
     (``create_build_folder_archive`` zips the whole folder), so the server
     validates the build the way ``gb build start`` would: through the
@@ -2784,11 +2797,7 @@ def recipe_archive_files(experiment_folder: str) -> List[Path]:
     recipe = Path(experiment_folder, RECIPE_FILE)
     if not recipe.is_file():
         return []
-    files = [recipe]
-    lock = _recipe_lock_file(recipe)
-    if lock is not None:
-        files.append(lock)
-    return files
+    return [recipe, *_recipe_lock_files(recipe)]
 
 
 def copy_recipe_files(build_file_path: str, experiment_folder: str) -> None:
@@ -2807,8 +2816,7 @@ def copy_recipe_files(build_file_path: str, experiment_folder: str) -> None:
     if not recipe.is_file():
         return
     shutil.copy(recipe, Path(experiment_folder) / RECIPE_FILE)
-    lock = _recipe_lock_file(recipe)
-    if lock is not None:
+    for lock in _recipe_lock_files(recipe):
         shutil.copy(lock, Path(experiment_folder) / lock.name)
 
 

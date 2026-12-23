@@ -805,6 +805,12 @@ steps — one still being developed, not yet cut as a release — are tested
 on a development server, where the `any` policy admits them by `git://`
 URI or by `file://` path.
 
+A `file://` step is the path of an implementation in a clone of its repository,
+for example `file:///work/eval-steps/eval/score/bash`. When its `step.yaml`
+names the step it `implements`, the step runs as its release will: the config
+is checked against the definition and exported, and the `shared_files` are
+copied. It carries no version and no channel in the build record.
+
 ## Lock files
 
 A recipe refers to steps by reference, `<namespace>:<step>@<major>`, where the
@@ -869,7 +875,8 @@ its lock file travel with the build archive; a
 restart of the build serves the lock copy the server stored on the first
 run, never one read from the archive again.
 
-`gb build lineage` prints a channel step's record — its channel, version,
+`gb build status` prints the version each channel reference of the build ran,
+and the reason when the build failed. `gb build lineage` prints a channel step's record — its channel, version,
 commit, content hash, that it verified, whether a lock entry pinned it, and
 which location served the verified copy; `--show-withdrawn` decorates a
 record whose version the channel has since withdrawn (see

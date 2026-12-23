@@ -15,7 +15,7 @@ from enum import Enum
 from glob import glob
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Self, Set, Tuple
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import yaml
 
@@ -458,19 +458,26 @@ class TargetStep(BuildEntity):
                 )
             )
             # The definition.yaml contract, when the step came from a
-            # catalogue; its config is validated in validate() and exported
-            # to the launch env. None for a base_uris step.
+            # catalogue or from a file:// path; its config is validated in
+            # validate() and exported to the launch env. None for a base_uris
+            # step.
             self.catalogue_definition: Optional[StepDefinition] = None
             self.catalogue_config: Dict[str, Any] = {}
             self.catalogue_config_env: Dict[str, str] = {}
             # Reported by validate(), so a missing definition fails validation
             # like an unknown step, before anything launches.
             self._catalogue_definition_error = ""
-            if self.catalogue_lineage:
-                try:
+            self._shared_files_root: Optional[str] = None
+            try:
+                if self.catalogue_lineage:
                     self.catalogue_definition = self._load_catalogue_definition()
-                except ValueError as exc:
-                    self._catalogue_definition_error = str(exc)
+                    self._shared_files_root = SpaceURI.catalogue_root(
+                        self.catalogue_reference_key
+                    )
+                else:
+                    self._load_local_definition()
+            except ValueError as exc:
+                self._catalogue_definition_error = str(exc)
             self.target_name = target_name
             self.target_step_index = target_step_index
             self.environment = environment
@@ -853,10 +860,9 @@ class TargetStep(BuildEntity):
         defn = self.catalogue_definition
         if defn is None or not defn.shared_files:
             return
-        root_str = SpaceURI.catalogue_root(self.catalogue_reference_key)
-        if root_str is None:
+        if self._shared_files_root is None:
             return
-        root = Path(root_str).resolve()
+        root = Path(self._shared_files_root).resolve()
         # The launch copies the directory holding step.yaml (see
         # merge_handle_configs), and the working copy can hold more than one,
         # so the shared files go next to each of them.
@@ -956,6 +962,51 @@ class TargetStep(BuildEntity):
             )
         return defn
 
+    def _load_local_definition(self: Self) -> None:
+        """Load the definition of a ``file://`` step that has one.
+
+        An author runs a step from its repository before releasing it.  The
+        step then behaves as its release will: its config is checked against
+        the definition and exported, and its ``shared_files`` are copied.
+        Only an implementation whose ``step.yaml`` names the step it
+        ``implements`` is treated this way.
+
+        Raises:
+            ValueError: If the definition is missing or broken, or the step
+                shares files and is not at ``<repository>/<step name>``.
+        """
+        resolved = getattr(self.step.stepasset.uri, "uri", None)
+        if resolved is None or resolved.scheme != "file":
+            return
+        if urlparse(self.catalogue_reference_key).scheme != "file":
+            return
+        implementation = Path(unquote(resolved.path))
+        try:
+            data = yaml.safe_load((implementation / STEP_FILE_NAME).read_text("utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            return
+        target = data.get("implements") if isinstance(data, dict) else None
+        if not isinstance(target, str):
+            return
+        name, _, major = target.rpartition("@")
+        step_dir = implementation.parent
+        defn = (
+            load_definition_for_step(step_dir, name, int(major))
+            if name and major.isdigit()
+            else None
+        )
+        if defn is None:
+            raise ValueError(f"no definition.yaml for {target} in {step_dir}")
+        if defn.shared_files:
+            parts = Path(name).parts
+            if step_dir.parts[-len(parts) :] != parts:
+                raise ValueError(
+                    f"{target} shares files with other steps of its repository; "
+                    f"run it from <repository>/{name}/{implementation.name}"
+                )
+            self._shared_files_root = str(step_dir.parents[len(parts) - 1])
+        self.catalogue_definition = defn
+
     def _merged_config_for_catalogue(self: Self) -> Dict[str, Any]:
         """Return the step's merged ``config:`` mapping for validation.
 
@@ -987,7 +1038,8 @@ class TargetStep(BuildEntity):
         kept for the launch, and the lineage gains ``config_sha256`` of the
         effective (converted) values.
 
-        A ``base_uris`` step has no definition and is not checked.
+        A ``base_uris`` step has no definition and is not checked.  A
+        ``file://`` step with one is (:meth:`_load_local_definition`).
 
         Returns:
             The validation errors; empty when the step is not from a

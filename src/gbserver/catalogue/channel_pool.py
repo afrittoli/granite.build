@@ -385,10 +385,17 @@ class ChannelPool:
         self._check_source(channel)
         commit = self.cache.space_commit(self._state_key, channel)
         if not commit:
+            update = f"gb space channels update {self.space} {channel}"
+            if not self.cache.index_commit(channel):
+                raise CatalogueError(
+                    channel,
+                    "the server never refreshed the channel; a system admin runs: "
+                    f"gb channel refresh {channel}, then a space admin runs: {update}",
+                )
             raise CatalogueError(
                 channel,
                 f"space {self.space!r} accepted no index of the channel yet; "
-                "run: gb space channels update",
+                f"run: {update}",
             )
         tree = self.cache.index_tree(channel, commit)
         if not tree.is_dir():

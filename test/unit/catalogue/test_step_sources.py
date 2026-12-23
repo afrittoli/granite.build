@@ -525,3 +525,56 @@ def test_the_resolution_record_carries_the_policy_in_force():
             "step_sources": CHANNELS_ONLY,
         }
     }
+
+
+# ── a file:// step behaves as its release will ───────────────────────────────
+
+
+def _local_step(tmp_path: Path, config: dict):
+    """``(build dir, space dir)`` of a build of the demo step in a clone."""
+    shutil.copytree(_DEMO_STEPS, tmp_path / "clone")
+    base = tmp_path / "base"
+    base.mkdir()
+    uri = (tmp_path / "clone" / _TOY_ACCURACY / "bash").resolve().as_uri()
+    return _build_dir(tmp_path, uri, config), _space_dir(tmp_path, base)
+
+
+def test_a_file_step_gets_its_shared_files_and_config(tmp_path):
+    build_dir, space_dir = _local_step(tmp_path, {"limit": 100})
+    with override_catalogue_settings(_settings()):
+        build = Build(
+            build_dir=build_dir,
+            space=Space(space_dir.resolve().as_uri()),
+            workspace_dir=tmp_path / "ws",
+        )
+        assert build.validate().errors == []
+    step = build.targets["t"].targetsteps[0]
+
+    assert step.catalogue_config_env["GB_CONFIG_LIMIT"] == "100"
+    assert list(Path(step.dir).glob("**/shared/acme_eval/*.py"))
+    # It is still a local step: no channel lineage.
+    assert step.catalogue_lineage is None
+
+
+def test_a_file_step_is_checked_against_its_definition(tmp_path):
+    errors = _validate(tmp_path, *_local_step(tmp_path, {"limmit": 100}))
+
+    assert any("unknown field `limmit`" in error for error in errors), errors
+
+
+def test_a_file_step_away_from_its_repository_says_where_to_run_it(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    shutil.copytree(_DEMO_STEPS / _TOY_ACCURACY, tmp_path / "copied")
+    uri = (tmp_path / "copied" / "bash").resolve().as_uri()
+    errors = _validate(tmp_path, _build_dir(tmp_path, uri), _space_dir(tmp_path, base))
+    assert any(f"run it from <repository>/{_TOY_ACCURACY}/bash" in e for e in errors)
+
+
+def test_a_missing_step_directory_is_named(tmp_path: Path) -> None:
+    """A ``file:`` step that does not exist says so."""
+    from gbserver.build.step import Step
+
+    missing = (tmp_path / "steps" / "score").as_uri()
+    with pytest.raises(Exception, match="no step found at .*steps/score"):
+        Step(missing)
